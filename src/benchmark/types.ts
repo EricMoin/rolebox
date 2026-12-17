@@ -1,7 +1,9 @@
 import type { JsonScalar, JsonSchemaDocument, JsonValue } from "./json-schema.ts";
 import type { BenchmarkObservations } from "./observations.ts";
+import type { BenchmarkObservedCondition } from "./observed.ts";
 
 export type { BenchmarkObservations } from "./observations.ts";
+export type { BenchmarkObservedCondition } from "./observed.ts";
 export type { JsonScalar, JsonSchemaDocument, JsonValue } from "./json-schema.ts";
 
 /** v2 assertion union. All assertions must pass for a `pass` verdict. */
@@ -10,7 +12,7 @@ export type BenchmarkAssertion =
   | { kind: "contains"; value: string; turn?: number }
   | { kind: "regex"; pattern: string; flags?: string; turn?: number }
   | { kind: "json_schema"; schema: JsonSchemaDocument; turn?: number }
-  | { kind: "observed"; selector: string; equals?: JsonScalar; gte?: number; lte?: number; contains?: string }
+  | { kind: "observed"; selector: string; equals?: JsonScalar; gte?: number; lte?: number; contains?: string; where?: BenchmarkObservedCondition[] }
   | { kind: "llm_judge"; rubric: string; minScore: number; includeWorkspace: boolean; turn?: number; role?: string; preset?: string }
   | { kind: "file_exists"; path: string }
   | { kind: "file_equals"; path: string; value: string }

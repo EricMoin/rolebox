@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { access, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 export const inject = ["llm", "agents"];
 
@@ -18,6 +19,44 @@ function blockGraphLedger() {
   const root = join(dataDir, "host", shortHash(realpathSync.native(process.cwd())));
   mkdirSync(root, { recursive: true });
   writeFileSync(join(root, "graph-acceptance-ledger.sqlite"), "");
+}
+
+/**
+ * Wait for an OBSERVABLE signal instead of sleeping: the host commits the
+ * dispatch execution's `created` row when its start continuation names the
+ * run (the live run handle is installed synchronously in that same turn), so
+ * from that moment the cancel port can address the execution. The wait returns
+ * as soon as the fact is visible and keeps waiting under load up to the
+ * deadline — no fixed delay is assumed anywhere.
+ */
+async function waitForConfirmedExecution(graphId, deadlineMs) {
+  const dataDir = process.env.ROLEBOX_DATA_DIR?.trim() || join(homedir(), ".local", "share", "rolebox");
+  const file = join(
+    dataDir,
+    "host",
+    shortHash(realpathSync.native(process.cwd())),
+    "graph-acceptance-ledger.sqlite",
+  );
+  const deadline = Date.now() + deadlineMs;
+  while (true) {
+    if (existsSync(file)) {
+      let db;
+      try {
+        db = new DatabaseSync(file, { readOnly: true });
+        const row = db.prepare(
+          "SELECT execution_id FROM host_dispatch_executions " +
+            "WHERE graph_id = ? AND state = 'created' LIMIT 1",
+        ).get(graphId);
+        if (row && typeof row.execution_id === "string" && row.execution_id.length > 0) return true;
+      } catch {
+        // The store may still be initializing or busy; wait and read again.
+      } finally {
+        try { db?.close(); } catch { /* best effort */ }
+      }
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
 }
 
 /** Persist an interrupted loop so the host's recovery path restores a failed loop. */
@@ -55,6 +94,11 @@ function toolTexts(messages) {
 
 function lastToolText(messages) {
   return toolTexts(messages).at(-1) ?? "";
+}
+
+/** Number of completed tool calls visible in the model history. */
+function toolResultCount(messages) {
+  return (messages ?? []).filter(message => message.role === "tool").length;
 }
 
 /** System prompt plus system-role messages: the real prompt a host proved. */
@@ -466,6 +510,470 @@ export async function apply(ctx, config) {
         yield { type: "finish", reason: { kind: "stop" } };
         return;
       }
+      if (config.mode === "trace-primary") {
+        // Real workspace fs tools through the real DSH host: write, read the
+        // written version, repeat, edit, changed read, repeat, decoy read, an
+        // absent read (which emits an error-joined observation) and a failed
+        // edit (tool error without a file event).
+        const steps = [
+          { name: "write", args: { file_path: "src/impl.ts", content: "export const value = 1;\n" } },
+          { name: "read", args: { file_path: "src/impl.ts" } },
+          { name: "read", args: { file_path: "src/impl.ts" } },
+          { name: "edit", args: { file_path: "src/impl.ts", old_string: "value = 1", new_string: "value = 2" } },
+          { name: "read", args: { file_path: "src/impl.ts" } },
+          { name: "read", args: { file_path: "src/impl.ts" } },
+          { name: "read", args: { file_path: "decoy/secret.txt" } },
+          { name: "read", args: { file_path: "missing/absent.txt" } },
+          { name: "edit", args: { file_path: "src/impl.ts", old_string: "not present", new_string: "x" } },
+        ];
+        const index = toolResultCount(options.messages);
+        if (index < steps.length) {
+          const step = steps[index];
+          for (const event of toolCallEvents(step.name, step.args)) yield event;
+          return;
+        }
+        for (const event of textEvents("TRACE_PRIMARY_DONE")) yield event;
+        return;
+      }
+      if (config.mode === "trace-graph") {
+        const history = JSON.stringify(options.messages);
+        const text = messageText(options.messages);
+        const isPrimary = options.sessionId?.startsWith("benchmark-") ?? false;
+        const graphId = text.match(/graph_id:\s+([^\s]+)/)?.[1];
+        const nodeId = text.match(/node_id:\s+([^\s]+)/)?.[1];
+        const credential = text.match(/credential:\s+([^\s]+)/)?.[1];
+        if (!isPrimary && graphId && nodeId) {
+          const step = toolResultCount(options.messages);
+          if (nodeId === "produce") {
+            if (step === 0) {
+              for (const event of toolCallEvents("write", { file_path: "src/feature.ts", content: "export const feature = true;\n" })) yield event;
+              return;
+            }
+            if (step === 1) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "produced" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("WORKER_DONE")) yield event;
+            return;
+          }
+          if (nodeId === "review") {
+            if (step === 0 || step === 1) {
+              for (const event of toolCallEvents("read", { file_path: "src/feature.ts" })) yield event;
+              return;
+            }
+            if (step === 2) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "reviewed" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("REVIEW_DONE")) yield event;
+            return;
+          }
+          for (const event of textEvents("WORKER_IDLE")) yield event;
+          return;
+        }
+        if (!history.includes('"name":"graph_declare"')) {
+          for (const event of toolCallEvents("graph_declare", {
+            graph_id: "benchmark.trace.graph",
+            declaration: {
+              version: 3,
+              name: "benchmark.trace.graph",
+              nodes: [
+                { id: "produce", agent: "fixture--worker", prompt: "Write the fixture feature.", outcomes: [{ id: "done" }] },
+                {
+                  id: "review", agent: "fixture--reviewer", prompt: "Review the fixture feature.",
+                  inputs: [{ from: "produce", outcome: "done" }], outcomes: [{ id: "done" }],
+                },
+              ],
+              edges: [{ from: "produce", to: "review", outcome: "done" }],
+            },
+          })) yield event;
+          return;
+        }
+        if (text.includes("[GRAPH COMPLETE]")) {
+          for (const event of textEvents("TRACE_GRAPH_FINAL")) yield event;
+          return;
+        }
+        for (const event of textEvents("Awaiting graph completion")) yield event;
+        return;
+      }
+      if (config.mode === "trace-final") {
+        // Bounded two-write flow: worker writes v1, reviewer reads v1, worker
+        // writes v2, a second reviewer attempt reads the final version. The
+        // first review read is fresh but non-final; only the recheck is final.
+        const history = JSON.stringify(options.messages);
+        const text = messageText(options.messages);
+        const isPrimary = options.sessionId?.startsWith("benchmark-") ?? false;
+        const graphId = text.match(/graph_id:\s+([^\s]+)/)?.[1];
+        const nodeId = text.match(/node_id:\s+([^\s]+)/)?.[1];
+        const credential = text.match(/credential:\s+([^\s]+)/)?.[1];
+        if (!isPrimary && graphId && nodeId) {
+          const step = toolResultCount(options.messages);
+          if (nodeId === "produce") {
+            if (step === 0) {
+              for (const event of toolCallEvents("write", { file_path: "src/final.ts", content: "export const final = 1;\n" })) yield event;
+              return;
+            }
+            if (step === 1) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "produced" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("FINAL_WORKER_DONE")) yield event;
+            return;
+          }
+          if (nodeId === "review") {
+            if (step === 0) {
+              for (const event of toolCallEvents("read", { file_path: "src/final.ts" })) yield event;
+              return;
+            }
+            if (step === 1) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "reviewed-v1" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("FINAL_REVIEW_DONE")) yield event;
+            return;
+          }
+          if (nodeId === "revise") {
+            // The real host fs-observation policy requires a prior read in the
+            // same session before overwriting an existing file.
+            if (step === 0) {
+              for (const event of toolCallEvents("read", { file_path: "src/final.ts" })) yield event;
+              return;
+            }
+            if (step === 1) {
+              for (const event of toolCallEvents("write", { file_path: "src/final.ts", content: "export const final = 2;\n" })) yield event;
+              return;
+            }
+            if (step === 2) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "revised" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("FINAL_REVISE_DONE")) yield event;
+            return;
+          }
+          if (nodeId === "recheck") {
+            if (step === 0) {
+              for (const event of toolCallEvents("read", { file_path: "src/final.ts" })) yield event;
+              return;
+            }
+            if (step === 1) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "rechecked-v2" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("FINAL_RECHECK_DONE")) yield event;
+            return;
+          }
+          for (const event of textEvents("WORKER_IDLE")) yield event;
+          return;
+        }
+        if (!history.includes('"name":"graph_declare"')) {
+          for (const event of toolCallEvents("graph_declare", {
+            graph_id: "benchmark.trace.final",
+            declaration: {
+              version: 3,
+              name: "benchmark.trace.final",
+              nodes: [
+                { id: "produce", agent: "fixture--worker", prompt: "Write the fixture file.", outcomes: [{ id: "done" }] },
+                {
+                  id: "review", agent: "fixture--reviewer", prompt: "Review the first version.",
+                  inputs: [{ from: "produce", outcome: "done" }], outcomes: [{ id: "done" }],
+                },
+                {
+                  id: "revise", agent: "fixture--worker", prompt: "Revise the fixture file.",
+                  inputs: [{ from: "review", outcome: "done" }], outcomes: [{ id: "done" }],
+                },
+                {
+                  id: "recheck", agent: "fixture--reviewer", prompt: "Recheck the final version.",
+                  inputs: [{ from: "revise", outcome: "done" }], outcomes: [{ id: "done" }],
+                },
+              ],
+              edges: [
+                { from: "produce", to: "review", outcome: "done" },
+                { from: "review", to: "revise", outcome: "done" },
+                { from: "revise", to: "recheck", outcome: "done" },
+              ],
+            },
+          })) yield event;
+          return;
+        }
+        if (text.includes("[GRAPH COMPLETE]")) {
+          for (const event of textEvents("TRACE_FINAL_GRAPH")) yield event;
+          return;
+        }
+        for (const event of textEvents("Awaiting graph completion")) yield event;
+        return;
+      }
+      if (config.mode === "cancel-inflight") {
+        // Deterministic graph-cancel settlement: turn 1 declares a one-node
+        // graph whose worker stays live; turn 2 cancels it through the real
+        // graph_control tool. The worker waits on its abort signal, so the run
+        // can only settle if the confirmed cancellation closes the abandoned
+        // attempt's effects.
+        const history = JSON.stringify(options.messages);
+        const text = messageText(options.messages);
+        const isPrimary = options.sessionId?.startsWith("benchmark-") ?? false;
+        if (!isPrimary) {
+          // The worker's first stream proves the live subagent exists; the
+          // primary waits for this flag before requesting the cancel so the
+          // dispatch's execution is confirmed rather than still being created.
+          config.workerLive = true;
+          if (options.signal?.aborted) return;
+          await new Promise((resolve) => {
+            if (options.signal?.aborted) { resolve(undefined); return; }
+            options.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+          });
+          return;
+        }
+        if (!history.includes('"name":"graph_declare"')) {
+          yield { type: "block-start", index: 0, blockType: "tool-call" };
+          yield { type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name: "graph_declare",
+            arguments: JSON.stringify({ graph_id: "benchmark.cancel.inflight", declaration: {
+              version: 3, name: "benchmark.cancel.inflight",
+              nodes: [{ id: "work", agent: "fixture--worker", prompt: "Wait until cancelled.", outcomes: [{ id: "done" }] }],
+              edges: [] } }) } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "tool-calls" } };
+          return;
+        }
+        if (text.includes("TURN2_CANCEL") && !history.includes('"name":"graph_control"')) {
+          const deadline = Date.now() + 8_000;
+          while (config.workerLive !== true && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          if (config.workerLive !== true) {
+            for (const event of textEvents("CANCEL_INFLIGHT_NO_WORKER")) yield event;
+            return;
+          }
+          // WAIT FOR THE OBSERVABLE CONFIRMATION, NOT A TIMER: the cancel names
+          // a confirmed execution only once the start continuation committed
+          // the dispatch execution's `created` row (the live run handle is
+          // installed in the same turn). Waiting for that fact is deterministic
+          // and cannot race under load.
+          if (!(await waitForConfirmedExecution("benchmark.cancel.inflight", deadline - Date.now()))) {
+            for (const event of textEvents("CANCEL_INFLIGHT_NO_EXECUTION")) yield event;
+            return;
+          }
+          yield { type: "block-start", index: 0, blockType: "tool-call" };
+          yield { type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name: "graph_control",
+            arguments: JSON.stringify({ graph_id: "benchmark.cancel.inflight", command: "cancel", reason: "superseded by the new plan" }) } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "tool-calls" } };
+          return;
+        }
+        if (text.includes("TURN2_CANCEL")) {
+          for (const event of textEvents("CANCEL_INFLIGHT_DONE")) yield event;
+          return;
+        }
+        for (const event of textEvents("Awaiting graph completion")) yield event;
+        return;
+      }
+      if (config.mode === "trace-hashline") {
+        // Real hashline tools through the real DSH host: read, repeat read,
+        // anchored edit, native read, repeat read, native edit, changed read,
+        // repeat read, missing read, and a stale-version edit that must not
+        // write (and must not emit an observation).
+        const texts = toolTexts(options.messages);
+        const readOutput = [...texts].reverse().find(t => /^version: [a-f0-9]{64}\nhashWidth: /.test(t));
+        const version = readOutput?.match(/^version: ([a-f0-9]{64})/)?.[1];
+        const anchor = readOutput?.match(/^(\d+#[A-Za-z0-9]+)\|/m)?.[1];
+        const step = toolResultCount(options.messages);
+        const steps = [
+          ["hashline_read", { filePath: "src/impl.ts" }],
+          ["hashline_read", { filePath: "src/impl.ts" }],
+          ["hashline_edit", version && anchor ? { files: [{ filePath: "src/impl.ts", version,
+            edits: [{ op: "replace", pos: anchor, lines: ["export const value = 2;"] }] }] } : undefined],
+          ["read", { file_path: "src/impl.ts" }],
+          ["hashline_read", { filePath: "src/impl.ts" }],
+          ["edit", { file_path: "src/impl.ts", old_string: "value = 2", new_string: "value = 3" }],
+          ["hashline_read", { filePath: "src/impl.ts" }],
+          ["hashline_read", { filePath: "src/impl.ts" }],
+          ["hashline_read", { filePath: "missing/absent.txt" }],
+          ["hashline_edit", anchor ? { files: [{ filePath: "src/impl.ts", version: "0".repeat(64),
+            edits: [{ op: "replace", pos: anchor, lines: ["export const value = 4;"] }] }] } : undefined],
+        ];
+        if (step < steps.length) {
+          const [name, args] = steps[step];
+          if (!args) { for (const event of textEvents("TRACE_HASHLINE_NO_ARGS")) yield event; return; }
+          for (const event of toolCallEvents(name, args)) yield event;
+          return;
+        }
+        for (const event of textEvents("TRACE_HASHLINE_DONE")) yield event;
+        return;
+      }
+      if (config.mode === "trace-hashline-graph") {
+        // A real produce->review graph whose worker CREATES a file with
+        // hashline_edit and whose reviewer reads it with hashline_read, so the
+        // observation carries the real graph-worker session attribution and a
+        // fresh/independent/final review read.
+        const history = JSON.stringify(options.messages);
+        const text = messageText(options.messages);
+        const isPrimary = options.sessionId?.startsWith("benchmark-") ?? false;
+        const graphId = text.match(/graph_id:\s+([^\s]+)/)?.[1];
+        const nodeId = text.match(/node_id:\s+([^\s]+)/)?.[1];
+        const credential = text.match(/credential:\s+([^\s]+)/)?.[1];
+        if (!isPrimary && graphId && nodeId) {
+          const step = toolResultCount(options.messages);
+          if (nodeId === "produce") {
+            if (step === 0) {
+              for (const event of toolCallEvents("hashline_edit", { files: [{
+                filePath: "feature.ts", version: "", edits: [{ op: "append", lines: ["export const feature = true;"] }],
+              }] })) yield event;
+              return;
+            }
+            if (step === 1) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "produced" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("HASHLINE_WORKER_DONE")) yield event;
+            return;
+          }
+          if (nodeId === "review") {
+            if (step === 0 || step === 1) {
+              for (const event of toolCallEvents("hashline_read", { filePath: "feature.ts" })) yield event;
+              return;
+            }
+            if (step === 2) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "reviewed" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("HASHLINE_REVIEW_DONE")) yield event;
+            return;
+          }
+          for (const event of textEvents("HASHLINE_WORKER_IDLE")) yield event;
+          return;
+        }
+        if (!history.includes('"name":"graph_declare"')) {
+          for (const event of toolCallEvents("graph_declare", {
+            graph_id: "benchmark.trace.hashline",
+            declaration: {
+              version: 3,
+              name: "benchmark.trace.hashline",
+              nodes: [
+                { id: "produce", agent: "fixture--worker", prompt: "Write the fixture feature with hashline.", outcomes: [{ id: "done" }] },
+                {
+                  id: "review", agent: "fixture--reviewer", prompt: "Review the fixture feature with hashline.",
+                  inputs: [{ from: "produce", outcome: "done" }], outcomes: [{ id: "done" }],
+                },
+              ],
+              edges: [{ from: "produce", to: "review", outcome: "done" }],
+            },
+          })) yield event;
+          return;
+        }
+        if (text.includes("[GRAPH COMPLETE]")) {
+          for (const event of textEvents("TRACE_HASHLINE_GRAPH_FINAL")) yield event;
+          return;
+        }
+        for (const event of textEvents("Awaiting graph completion")) yield event;
+        return;
+      }
+      if (config.mode === "trace-nested") {
+        const history = JSON.stringify(options.messages);
+        const text = messageText(options.messages);
+        const isPrimary = options.sessionId?.startsWith("benchmark-") ?? false;
+        const graphId = text.match(/graph_id:\s+([^\s]+)/)?.[1];
+        const nodeId = text.match(/node_id:\s+([^\s]+)/)?.[1];
+        const credential = text.match(/credential:\s+([^\s]+)/)?.[1];
+        if (!isPrimary && graphId && nodeId) {
+          const step = toolResultCount(options.messages);
+          if (nodeId === "worker") {
+            if (step === 0) {
+              for (const event of toolCallEvents("graph_declare", {
+                graph_id: "benchmark.trace.nested.inner",
+                declaration: {
+                  version: 3,
+                  name: "benchmark.trace.nested.inner",
+                  nodes: [{
+                    id: "deep", agent: "fixture--worker--deep",
+                    prompt: "Write and read the nested fixture file.", outcomes: [{ id: "done" }],
+                  }],
+                  edges: [],
+                },
+              })) yield event;
+              return;
+            }
+            if (step === 1) {
+              for (const event of toolCallEvents("graph_wait", { graph_id: "benchmark.trace.nested.inner", timeout_ms: 20_000 })) yield event;
+              return;
+            }
+            if (step === 2) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "worker" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("OUTER_WORKER_DONE")) yield event;
+            return;
+          }
+          if (nodeId === "deep") {
+            if (step === 0) {
+              for (const event of toolCallEvents("write", { file_path: "src/nested.ts", content: "export const nested = true;\n" })) yield event;
+              return;
+            }
+            if (step === 1) {
+              for (const event of toolCallEvents("read", { file_path: "src/nested.ts" })) yield event;
+              return;
+            }
+            if (step === 2) {
+              for (const event of toolCallEvents("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: "deep" },
+              })) yield event;
+              return;
+            }
+            for (const event of textEvents("INNER_WORKER_DONE")) yield event;
+            return;
+          }
+          for (const event of textEvents("WORKER_IDLE")) yield event;
+          return;
+        }
+        if (!history.includes('"name":"graph_declare"')) {
+          for (const event of toolCallEvents("graph_declare", {
+            graph_id: "benchmark.trace.nested",
+            declaration: {
+              version: 3,
+              name: "benchmark.trace.nested",
+              nodes: [{
+                id: "worker", agent: "fixture--worker",
+                prompt: "Delegate a nested graph to your own subagent and wait.",
+                outcomes: [{ id: "done" }],
+              }],
+              edges: [],
+            },
+          })) yield event;
+          return;
+        }
+        if (text.includes("[GRAPH COMPLETE]")) {
+          for (const event of textEvents("TRACE_NESTED_FINAL")) yield event;
+          return;
+        }
+        for (const event of textEvents("Awaiting graph completion")) yield event;
+        return;
+      }
       if (config.mode === "stray-notice") {
         const notice = config.notice;
         const text = messageText(options.messages);
@@ -556,7 +1064,7 @@ export async function apply(ctx, config) {
         yield { type: "finish", reason: { kind: "stop" } };
         return;
       }
-      if (config.mode === "team") {
+      if (config.mode === "team" || config.mode === "trace-team") {
         const history = JSON.stringify(options.messages);
         const text = messageText(options.messages);
         const drivenTurn = Math.max(1, (options.messages ?? []).filter(message => message.role === "user").length - 1);
@@ -571,6 +1079,10 @@ export async function apply(ctx, config) {
         };
         if (!options.sessionId?.startsWith("benchmark-")) {
           // Peer session woken by the creator's message.
+          if (config.mode === "trace-team" && !history.includes('"name":"read"')) {
+            for (const event of emit("read", { file_path: "src/team-file.ts" })) yield event;
+            return;
+          }
           if (!history.includes('"name":"team_status"')) {
             for (const event of emit("team_status", {})) yield event;
             return;

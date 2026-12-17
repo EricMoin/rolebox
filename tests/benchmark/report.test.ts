@@ -127,7 +127,11 @@ describe("benchmark reports", () => {
       ],
       observations: observations({
         tools: { total: 2, errors: 1, byName: { read: 2 } },
-        graphs: [{ id: "g1", phase: "complete", attempts: 1, loops: 0, nodes: [{ id: "n1", status: "settled", outcome: "done" }] }],
+        graphs: [{
+          id: "g1", phase: "complete", attempts: 1, loops: 0,
+          nodes: [{ id: "n1", agent: "fixture", status: "settled", outcome: "done" }],
+          edges: [], loopGroups: [], terminalOutcomes: [],
+        }],
         loops: [{ phase: "complete", agent: "fixture", total: 2, current: 2, rounds: 2, failed: false }],
         functions: { active: ["checkpoint"], sessions: 1, states: { checkpoint: { phase: "active", turn: 1, evidence: ["CHECKPOINT_ACTIVE"], tools: ["read"] } } },
         hooks: { "record-tool": { roleId: "example-role", events: ["tool.execute.after"], invocations: 1, failures: 0 } },
@@ -356,7 +360,10 @@ describe("benchmark result validation", () => {
     expect(() => parseBenchmarkRunRecord(withObservations(unknownRole))).toThrow("unknown role");
 
     const tooManyGraphs = observations({
-      graphs: Array.from({ length: 33 }, (_, index) => ({ id: `g${index}`, phase: "complete", attempts: 0, loops: 0, nodes: [] })),
+      graphs: Array.from({ length: 33 }, (_, index) => ({
+        id: `g${index}`, phase: "complete", attempts: 0, loops: 0,
+        nodes: [], edges: [], loopGroups: [], terminalOutcomes: [],
+      })),
     });
     expect(() => parseBenchmarkRunRecord(withObservations(tooManyGraphs))).toThrow("schema");
   });
@@ -1337,25 +1344,13 @@ describe("benchmark observation version records", () => {
     return record([item], { caseIds: ["one"], repetitions: 1, plannedTrials: 1 });
   }
 
-  it("accepts and renders version 1 observations unchanged", () => {
-    const legacy = observations({
-      graphs: [{ id: "g", phase: "complete", attempts: 1, loops: 0, nodes: [{ id: "n", status: "settled", outcome: "done" }] }],
-    });
-    const parsed = parseBenchmarkRunRecord(observationsRecord(legacy));
-    const html = renderBenchmarkHtml(parsed);
-    expect(html).toContain("n=settled(done)");
-    expect(html).not.toContain("node agents");
-  });
-
-  it("accepts and renders version 2 graph topology", () => {
-    const modern = {
-      ...observations(),
-      version: 2 as const,
+  it("accepts and renders current graph topology", () => {
+    const modern = observations({
       graphs: [{
-        id: "g", phase: "complete" as const, attempts: 2, loops: 1,
+        id: "g", phase: "complete", attempts: 2, loops: 1,
         nodes: [
-          { id: "work", agent: "worker-role", status: "settled" as const, outcome: "done" },
-          { id: "review", agent: "reviewer-role", status: "settled" as const, outcome: "approve" },
+          { id: "work", agent: "worker-role", status: "settled", outcome: "done" },
+          { id: "review", agent: "reviewer-role", status: "settled", outcome: "approve" },
         ],
         edges: [{ from: "work", to: "review", outcome: "done" }],
         loopGroups: [{
@@ -1363,11 +1358,11 @@ describe("benchmark observation version records", () => {
           continuationOutcome: "revise", exitOutcome: "approve", traversals: 2,
         }],
         terminalOutcomes: [{ node: "review", outcome: "approve" }],
-        stopReason: "progress-stalled" as const,
+        stopReason: "progress-stalled",
       }],
-    };
+    });
     const parsed = parseBenchmarkRunRecord(observationsRecord(modern));
-    expect(parsed.trials[0]!.result.observations?.version).toBe(2);
+    expect(parsed.trials[0]!.result.observations?.version).toBe(3);
     const html = renderBenchmarkHtml(parsed);
     expect(html).toContain("work=settled(done)");
     expect(html).toContain("node agents work=worker-role, review=reviewer-role");
@@ -1377,13 +1372,123 @@ describe("benchmark observation version records", () => {
     expect(html).toContain("stop reason progress-stalled");
   });
 
-  it("rejects malformed or unknown observation versions", () => {
-    expect(() => parseBenchmarkRunRecord(observationsRecord({ ...observations(), version: 3 }))).toThrow();
+  it("accepts current trace observations and renders trace and graph origin evidence", () => {
+    const HASH = `v1:${"a".repeat(16)}`;
+    const modern = observations({
+      graphs: [{
+        id: "outer", phase: "complete", attempts: 1, loops: 0,
+        nodes: [{ id: "work", agent: "fixture--worker", status: "settled", outcome: "done" }],
+        edges: [], loopGroups: [], terminalOutcomes: [],
+        origin: { session: "primary-session", agent: "fixture", relation: "primary" },
+      }, {
+        id: "escaped", phase: "ready", attempts: 0, loops: 0, nodes: [], edges: [], loopGroups: [], terminalOutcomes: [],
+        origin: { session: "<script>alert(1)</script>", relation: "other" },
+      }],
+      sessions: [{
+        session: "primary-session", parent: null, primary: true, kind: "primary", relation: "primary",
+        roleId: "fixture", roleSource: "primary-role", agent: "fixture", agentSource: "primary-role",
+        lineageSource: "primary",
+        tools: { total: 1, errors: 0, byName: { read: 1 } },
+        files: { reads: 1, writes: 0, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+      }, {
+        session: "worker-session", parent: "primary-session", primary: false, kind: "subagent", relation: "descendant",
+        roleId: "fixture", roleSource: "graph-node", agent: "fixture--worker", agentSource: "graph-node",
+        lineageSource: "subagent-start",
+        tools: { total: 0, errors: 0, byName: {} },
+        files: { reads: 0, writes: 0, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+      }],
+      fileEvents: [{
+        seq: 1, at: 1,
+        actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+        tool: "read", op: "read", workspace: true, path: "src/impl.ts", version: HASH,
+        exists: true, result: "ok", readClass: "first", fresh: false, independent: false, final: false,
+      }],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 2, stored: 2 },
+        fileEvents: { total: 1, stored: 1 },
+      },
+    });
+    const parsed = parseBenchmarkRunRecord(observationsRecord(modern));
+    expect(parsed.trials[0]!.result.observations?.version).toBe(3);
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("<dt>Trace</dt>");
+    expect(html).toContain("Sessions 2 stored (2 total); File events 1 stored (1 total)");
+    expect(html).toContain("sources fsObserved=yes, subagentStart=yes, sessionCreated=yes, graphOrigin=yes; truncated no");
+    expect(html).toContain("origin primary-session (primary) as fixture");
+    expect(html).toContain("origin &lt;script&gt;alert(1)&lt;/script&gt; (other)");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    // Truncation is rendered visibly from the total/stored gap.
+    const truncated = observations({
+      ...modern,
+      trace: { ...modern.trace, fileEvents: { total: 300, stored: 1 } },
+    });
+    expect(renderBenchmarkHtml(parseBenchmarkRunRecord(observationsRecord(truncated)))).toContain("truncated yes");
+  });
+
+  it("rejects current trace counters that disagree with their stored arrays", () => {
+    const base = observations({
+      sessions: [{
+        session: "primary-session", parent: null, primary: true, kind: "primary", relation: "primary",
+        roleId: null, roleSource: "unknown", agent: null, agentSource: "unknown", lineageSource: "primary",
+        tools: { total: 0, errors: 0, byName: {} },
+        files: { reads: 0, writes: 0, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+      }],
+      trace: {
+        sources: { fsObserved: false, subagentStart: false, sessionCreated: false, graphOrigin: false },
+        sessions: { total: 1, stored: 1 },
+        fileEvents: { total: 0, stored: 0 },
+      },
+    });
+    expect(parseBenchmarkRunRecord(observationsRecord(base)).trials[0]!.result.observations?.version).toBe(3);
+    const withEvent = observations({
+      ...base,
+      fileEvents: [{
+        seq: 1, at: 1,
+        actor: { session: "primary-session", roleId: null, agent: null, relation: "primary" },
+        tool: "read", op: "read", workspace: true, path: "src/impl.ts", version: null,
+        exists: false, result: "ok", readClass: "first", fresh: false, independent: false, final: false,
+      }],
+      trace: { ...base.trace, fileEvents: { total: 1, stored: 1 } },
+    });
+    expect(parseBenchmarkRunRecord(observationsRecord(withEvent)).trials[0]!.result.observations?.version).toBe(3);
+    const mutations: Array<[string, unknown]> = [
+      ["stored sessions mismatch", { ...base, trace: { ...base.trace, sessions: { total: 1, stored: 0 } } }],
+      ["stored file events mismatch", { ...withEvent, trace: { ...withEvent.trace, fileEvents: { total: 1, stored: 0 } } }],
+      ["session total below stored", { ...base, trace: { ...base.trace, sessions: { total: 0, stored: 1 } } }],
+      ["file event total below stored", { ...withEvent, trace: { ...withEvent.trace, fileEvents: { total: 0, stored: 1 } } }],
+    ];
+    for (const [label, observationsValue] of mutations) {
+      expect(() => parseBenchmarkRunRecord(observationsRecord(observationsValue)), label).toThrow("Benchmark trace observation");
+    }
+  });
+
+  it("rejects legacy, unknown and old-shape observation records", () => {
+    for (const version of [1, 2, 4]) {
+      expect(() => parseBenchmarkRunRecord(observationsRecord({ ...observations(), version })), `version ${version}`)
+        .toThrow();
+    }
+    expect(() => parseBenchmarkRunRecord(observationsRecord({ ...observations(), version: undefined }))).toThrow();
+    // A version 2 tree that carries current graph topology but omits trace
+    // sections is still rejected: version and shape are both literal.
     expect(() => parseBenchmarkRunRecord(observationsRecord({
       ...observations(),
       version: 2,
+      graphs: [{
+        id: "g", phase: "complete", attempts: 1, loops: 0, nodes: [{ id: "n", agent: "a", status: "settled" }],
+        edges: [], loopGroups: [], terminalOutcomes: [],
+      }],
+    }))).toThrow();
+    // Old v1 graph shape is rejected even under the current version.
+    expect(() => parseBenchmarkRunRecord(observationsRecord({
+      ...observations(),
       graphs: [{ id: "g", phase: "complete", attempts: 1, loops: 0, nodes: [{ id: "n", status: "settled" }] }],
     }))).toThrow();
+    for (const missing of ["sessions", "fileEvents", "trace"] as const) {
+      const oldShape: Record<string, unknown> = { ...observations() };
+      delete oldShape[missing];
+      expect(() => parseBenchmarkRunRecord(observationsRecord(oldShape)), `missing ${missing}`).toThrow();
+    }
   });
 });
 

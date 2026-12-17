@@ -210,11 +210,13 @@ export function readGraphView(store: GraphStore, graphId: string) {
       outcome: terminal.outcome,
     })),
   };
+  const origin = store.readInvocationOrigin(graphId);
   return {
     graphId,
     planRevision: plan.planRevision,
     declaration,
     recordedAt,
+    ...(origin !== undefined ? { origin } : {}),
     topology,
     phase: current?.phase ?? "ready",
     updatedAt: current?.updatedAt ?? recordedAt,

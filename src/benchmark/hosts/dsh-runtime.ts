@@ -246,8 +246,38 @@ export interface DshStreamChunk { type: string; usage?: Record<string, unknown> 
 
 export interface DshToolExecutionLike {
   name: string;
+  callId?: string;
   arguments: unknown;
   agent?: { id?: string; session?: { id?: string } };
+}
+
+/** Structural view of the host `fs/observed` target (never stored verbatim). */
+export interface DshFsTargetLike {
+  targetKey?: unknown;
+  displayPath?: unknown;
+}
+
+/** Structural view of the host `fs/observed` observation. */
+export interface DshFsObservationLike {
+  kind?: unknown;
+  version?: unknown;
+}
+
+/** Structural view of the host `subagent/start` run info. */
+export interface DshSubagentRunInfoLike {
+  id?: unknown;
+  parentSessionId?: unknown;
+  provider?: unknown;
+  local?: unknown;
+}
+
+/** Structural view of the host `session/created` session (header only). */
+export interface DshSessionCreatedLike {
+  id: string;
+  header?: {
+    parentSession?: unknown;
+    origin?: unknown;
+  };
 }
 
 export interface DshToolResultLike {
@@ -300,6 +330,9 @@ export interface DshHostContext {
   on(event: "tools/post-execute", listener: (exec: DshToolExecutionLike, result: DshToolResultLike, next: () => Promise<unknown>) => Promise<unknown>): () => void;
   on(event: "agent/pre-step", listener: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void;
   on(event: "agent/inbox/claimed", listener: (payload: { agent: { id: string }; message: { id: string; source?: unknown }; turn: number }) => void): () => void;
+  on(event: "fs/observed", listener: (target: DshFsTargetLike, observation: DshFsObservationLike, actor: DshToolExecutionLike | undefined) => void): () => void;
+  on(event: "subagent/start", listener: (info: DshSubagentRunInfoLike) => void): () => void;
+  on(event: "session/created", listener: (session: DshSessionCreatedLike) => void): () => void;
   on(
     event: "user-questions/request",
     listener: (request: DshUserQuestionsRequest, next: () => Promise<unknown>) => Promise<unknown>,

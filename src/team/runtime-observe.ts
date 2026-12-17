@@ -11,6 +11,7 @@ export interface TeamRuntimeObservation {
   members: Array<{
     id: string;
     roleId: string;
+    sessionId?: string;
     managed: boolean;
     session: boolean;
     delivery: boolean;
@@ -49,6 +50,7 @@ export function observeTeamState(state: TeamState): TeamRuntimeObservation {
     members: state.members.map((member) => ({
       id: member.id,
       roleId: member.roleId,
+      ...(member.sessionId !== undefined ? { sessionId: member.sessionId } : {}),
       managed: member.managed,
       session: member.sessionId !== undefined,
       delivery: member.delivery !== undefined,

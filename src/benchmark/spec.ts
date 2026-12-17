@@ -12,7 +12,7 @@ import {
   validateInteractionScript,
 } from "./interaction.ts";
 import { assertJsonSchemaDocument } from "./json-schema.ts";
-import { parseObservedSelector } from "./observed.ts";
+import { parseObservedSelector, validateObservedConditions } from "./observed.ts";
 import { benchmarkObservationsSchema } from "./observations.ts";
 import {
   loadBenchmarkPresets,
@@ -241,8 +241,39 @@ const assertionSchema: z.ZodType<BenchmarkAssertion> = z.discriminatedUnion("kin
     gte: z.number().finite().optional(),
     lte: z.number().finite().optional(),
     contains: z.string().min(1).max(4_096).refine(validUnicode).optional(),
-  }).strict().refine((value) => [value.equals, value.gte, value.lte, value.contains]
-    .filter((entry) => entry !== undefined).length === 1, "observed requires exactly one comparator"),
+    where: z.array(z.object({
+      field: z.string().min(1).max(120).refine(validUnicode),
+      equals: scalar.optional(),
+      notEquals: scalar.optional(),
+      prefix: z.string().min(1).max(200).refine(validUnicode).optional(),
+      in: z.array(scalar).min(1).max(8).optional(),
+      gte: z.number().finite().optional(),
+      lte: z.number().finite().optional(),
+      exists: z.boolean().optional(),
+      equalsField: z.string().min(1).max(120).refine(validUnicode).optional(),
+      notEqualsField: z.string().min(1).max(120).refine(validUnicode).optional(),
+      equalsTarget: z.enum(["role", "session", "agent"]).optional(),
+      notEqualsTarget: z.enum(["role", "session", "agent"]).optional(),
+    }).strict().refine((condition) => [
+      condition.equals, condition.notEquals, condition.prefix, condition.in, condition.gte,
+      condition.lte, condition.exists, condition.equalsField, condition.notEqualsField,
+      condition.equalsTarget, condition.notEqualsTarget,
+    ].filter((entry) => entry !== undefined).length === 1, "observed condition requires exactly one operator")).min(1).max(8).optional(),
+  }).strict().refine((value) => {
+    if (value.where !== undefined) {
+      if (value.contains !== undefined) return false;
+      if ([value.equals, value.gte, value.lte].filter((entry) => entry !== undefined).length !== 1) return false;
+      return value.equals === undefined || typeof value.equals === "number";
+    }
+    return [value.equals, value.gte, value.lte, value.contains]
+      .filter((entry) => entry !== undefined).length === 1;
+  }, "observed requires exactly one comparator").superRefine((value, context) => {
+    if (value.where === undefined) return;
+    try { validateObservedConditions(value.where); }
+    catch (error) {
+      context.addIssue({ code: "custom", message: error instanceof Error ? error.message : "The observed conditions are invalid" });
+    }
+  }),
   z.object({
     kind: z.literal("llm_judge"),
     rubric: z.string().min(1).max(16_384).refine(validUnicode),
@@ -1186,6 +1217,10 @@ export async function loadBenchmarkSuite(path: string, options: LoadBenchmarkSui
       if (assertion.kind === "observed") {
         try { parseObservedSelector(assertion.selector); }
         catch { fail(`Case line ${index + 1} has an invalid observed selector`); }
+        if (assertion.where !== undefined) {
+          try { validateObservedConditions(assertion.where); }
+          catch { fail(`Case line ${index + 1} has an invalid observed condition`); }
+        }
       }
       if (assertion.kind === "llm_judge") {
         judgeAssertions++;
@@ -1367,6 +1402,10 @@ export async function loadBenchmarkSuite(path: string, options: LoadBenchmarkSui
       if (test.assertion.kind === "observed") {
         try { parseObservedSelector(test.assertion.selector); }
         catch { fail(`Grader line ${index + 1} has an invalid observed selector`); }
+        if (test.assertion.where !== undefined) {
+          try { validateObservedConditions(test.assertion.where); }
+          catch { fail(`Grader line ${index + 1} has an invalid observed condition`); }
+        }
       }
       const needsWorkspace = test.assertion.kind.startsWith("file_") || test.assertion.kind === "command";
       if (needsWorkspace && !test.input.workspace) {

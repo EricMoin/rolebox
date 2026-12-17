@@ -8,9 +8,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   cleanupReexecTempDirs,
+  makeTmpDir,
   openReexecFixture,
   withStore,
 } from "./run-reexecution-fixture.ts";
+import { GraphStore } from "../../src/graph/store/graph-store.ts";
+import { graphSnapshot } from "../../src/graph/query/render.ts";
 import { queryGraphs, readGraphView } from "../../src/graph/query/graph-query.ts";
 import { buildDeclaredOutcomeGraph } from "../../src/graph/tools/declare-graph.ts";
 import type { GraphDeclarationV3 } from "../../src/graph/compiler/declaration-v3.ts";
@@ -93,6 +96,48 @@ describe("graph query topology projection", () => {
     }
   });
 
+
+  it("projects the recorded declaration origin and omits it when the store has no origin row", async () => {
+    const fixture = await openReexecFixture({ declaration: DECLARATION });
+    try {
+      const view = withStore(fixture, (store) => readGraphView(store, fixture.graphId));
+      expect(view.origin).toEqual({ sessionId: fixture.declarer, agent: "agent.declarer" });
+      const inventory = queryGraphs(fixture.storeRoot);
+      const projected = inventory.graphs.find(graph => graph.graphId === fixture.graphId);
+      expect(projected?.origin).toEqual(view.origin);
+      // Status rendering stays prompt-free and does not add the origin field to
+      // its selected snapshot.
+      const snapshot = graphSnapshot(view, {});
+      expect("origin" in snapshot).toBe(false);
+      expect(JSON.stringify(snapshot)).not.toContain("session.declarer");
+      expect(JSON.stringify(snapshot)).not.toContain("PRIVATE");
+    } finally {
+      fixture.host.close();
+    }
+
+    // A persisted definition without an invocation-origin row exposes no origin
+    // property rather than fabricating one.
+    const root = makeTmpDir("query-origin-none-");
+    const store = GraphStore.openFile(root);
+    try {
+      const built = buildDeclaredOutcomeGraph({ declaration: DECLARATION });
+      const written = store.writeDefinition({
+        graphId: built.graphId,
+        declarationDigest: built.declarationDigest,
+        planRevision: built.plan.planRevision,
+        declaration: built.declaration,
+        plan: built.record,
+        recordedAt: 1,
+      });
+      expect(written.kind).not.toBe("changed");
+      const view = readGraphView(store, built.graphId);
+      expect(view.graphId).toBe(built.graphId);
+      expect("origin" in view).toBe(false);
+      expect(view.origin).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
   it("keeps topology stable across repeated reads", async () => {
     const fixture = await openReexecFixture({ declaration: DECLARATION });
     try {

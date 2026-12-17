@@ -187,10 +187,10 @@ describe.skipIf(!available)("dsh benchmark default final reply with a real host 
     expect(result.observations?.turns.count).toBeGreaterThanOrEqual(2);
   }, 60_000);
 
-  it("exposes bounded version 2 graph topology through real observations and observed selectors", async () => {
+  it("exposes bounded version 3 graph topology through real observations and observed selectors", async () => {
     const result = await execute("graph");
-    expect(result.observations?.version).toBe(2);
-    if (result.observations?.version !== 2) throw new Error("expected version 2 observations");
+    expect(result.observations?.version).toBe(3);
+    if (result.observations?.version !== 3) throw new Error("expected version 3 observations");
     const graph = result.observations.graphs[0];
     expect(graph).toMatchObject({ phase: "complete", attempts: 2 });
     expect(graph?.edges).toEqual([{ from: "produce", to: "consume", outcome: "done" }]);

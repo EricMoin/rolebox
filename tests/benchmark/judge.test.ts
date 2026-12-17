@@ -16,6 +16,7 @@ import {
 } from "../../src/benchmark/judge.ts";
 import { removeBenchmarkTree } from "../../src/benchmark/cleanup.ts";
 import { observations } from "./fixtures/records.ts";
+import { buildBenchmarkTraceSummary } from "../../src/benchmark/trace-summary.ts";
 
 const workerPath = fileURLToPath(new URL("./fixtures/judge-worker.ts", import.meta.url));
 const saved: Record<string, string | undefined> = {};
@@ -59,6 +60,39 @@ describe("judge prompt and payload", () => {
     expect(instruction).toContain("Workspace changes: MODIFIED src/a.ts");
     expect(instruction).toContain('"count":2');
     expect(buildJudgeInstruction(request())).toContain("Workspace changes: not included");
+  });
+
+  it("appends the derived trace summary after observed execution only when present", () => {
+    const observationsValue = observations({
+      sessions: [{
+        session: "primary-session", parent: null, primary: true, kind: "primary", relation: "primary",
+        roleId: "fixture", roleSource: "primary-role", agent: "fixture", agentSource: "primary-role",
+        lineageSource: "primary",
+        tools: { total: 1, errors: 0, byName: { read: 1 } },
+        files: { reads: 0, writes: 0, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+      }],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 1, stored: 1 },
+        fileEvents: { total: 0, stored: 0 },
+      },
+    });
+    const traceSummary = buildBenchmarkTraceSummary(observationsValue);
+    const withSummary = buildJudgeInstruction(request({
+      observations: observationsValue,
+      traceSummary,
+    }));
+    expect(withSummary).toContain("Observed execution: ");
+    expect(withSummary).toContain(`\nTrace summary: ${JSON.stringify(traceSummary)}`);
+    expect(withSummary).toContain('"finalReads":0');
+    expect(traceSummary.totals.files.finalReads).toBe(0);
+    expect(withSummary.indexOf("Observed execution:")).toBeLessThan(withSummary.indexOf("Trace summary:"));
+    const withoutSummary = buildJudgeInstruction(request({ observations: observationsValue }));
+    expect(withoutSummary).not.toContain("Trace summary:");
+    // The summary line is bounded and carries no file paths or prompts.
+    const line = withSummary.slice(withSummary.indexOf("Trace summary: "));
+    expect(JSON.stringify(traceSummary).length).toBeLessThanOrEqual(4_096);
+    expect(line).not.toContain("src/");
   });
 
   it("adds a bounded target identity line and omits it when absent", () => {

@@ -155,9 +155,9 @@ describe("bounded team observation", () => {
       turns: 4,
       maxTurns: 10,
       members: [
-        { id: "creator", roleId: "coordinator", managed: false, session: true, delivery: false, error: false },
-        { id: "peer", roleId: "reviewer", managed: true, session: true, delivery: true, error: true },
-        { id: "idle", roleId: "reviewer", managed: true, session: true, delivery: false, error: false },
+        { id: "creator", roleId: "coordinator", sessionId: "owner-session", managed: false, session: true, delivery: false, error: false },
+        { id: "peer", roleId: "reviewer", sessionId: "peer-session", managed: true, session: true, delivery: true, error: true },
+        { id: "idle", roleId: "reviewer", sessionId: "idle-session", managed: true, session: true, delivery: false, error: false },
       ],
       events: 3,
       peerMessages: 1,
@@ -185,5 +185,22 @@ describe("bounded team observation", () => {
   it("reports no session while a member is pending its session bind", () => {
     const observed = observeTeamState(team({ members: [member({ id: "peer" })] }));
     expect(observed.members[0]).toMatchObject({ session: false, delivery: false, error: false });
+    // A member without a bound session must not fabricate an empty sessionId.
+    expect("sessionId" in observed.members[0]!).toBe(false);
+  });
+
+  it("propagates bound member session ids without changing unbound members", () => {
+    const observed = observeTeamState(team({
+      members: [
+        member({ id: "creator", roleId: "coordinator", managed: false, sessionId: "owner-session" }),
+        member({ id: "bound", sessionId: "peer-session" }),
+        member({ id: "unbound" }),
+      ],
+    }));
+    expect(observed.members.map(member => member.sessionId)).toEqual(["owner-session", "peer-session", undefined]);
+    expect(observed.members[0]).toMatchObject({ id: "creator", roleId: "coordinator", sessionId: "owner-session", session: true });
+    expect(observed.members[1]).toMatchObject({ id: "bound", roleId: "reviewer", sessionId: "peer-session", session: true });
+    expect("sessionId" in observed.members[2]!).toBe(false);
+    expect(JSON.stringify(observed)).not.toContain("private");
   });
 });

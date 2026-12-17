@@ -17,6 +17,7 @@ import type {
 import { runBenchmarkCommand } from "./command-grader.ts";
 import { extractJsonDocument, validateJsonInstance } from "./json-schema.ts";
 import { evaluateObservedAssertion } from "./observed.ts";
+import { buildBenchmarkTraceSummary, isTraceSummaryTruncated } from "./trace-summary.ts";
 import { sha256Hex } from "./digest.ts";
 import {
   BenchmarkJudgeTransportError,
@@ -261,6 +262,8 @@ function judgeRequest(
     if (options.workspaceSummaryEvidence?.truncated === true) inputTruncated = true;
   }
   let observations = result.observations;
+  const traceSummary = result.observations === undefined ? undefined : buildBenchmarkTraceSummary(result.observations);
+  if (traceSummary !== undefined && isTraceSummaryTruncated(traceSummary)) inputTruncated = true;
   if (observations !== undefined && JSON.stringify(observations).length > MAX_JUDGE_OBSERVATIONS) {
     observations = undefined;
     inputTruncated = true;
@@ -292,6 +295,7 @@ function judgeRequest(
     output,
     ...(workspaceSummary !== undefined ? { workspaceSummary } : {}),
     ...(observations !== undefined ? { observations } : {}),
+    ...(traceSummary !== undefined ? { traceSummary } : {}),
     ...(target !== undefined ? { target } : {}),
     inputTruncated,
     ...(roleId !== undefined ? { roleId } : {}),

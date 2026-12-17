@@ -212,6 +212,277 @@ describe("benchmark observed grading", () => {
   });
 });
 
+
+describe("benchmark trace query grading and judge trace summary payloads", () => {
+  const HASH = `v1:${"a".repeat(16)}`;
+  function primarySession(overrides: Record<string, unknown> = {}) {
+    return {
+      session: "primary-session", parent: null, primary: true, kind: "primary" as const, relation: "primary" as const,
+      roleId: "fixture", roleSource: "primary-role" as const, agent: "fixture", agentSource: "primary-role" as const,
+      lineageSource: "primary" as const,
+      tools: { total: 1, errors: 0, byName: { read: 1 } },
+      files: { reads: 1, writes: 0, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 1, errors: 0 },
+      ...overrides,
+    };
+  }
+  function workerSession(overrides: Record<string, unknown> = {}) {
+    return primarySession({
+      session: "worker-session", parent: "primary-session", primary: false,
+      kind: "subagent", relation: "descendant", roleId: "fixture", roleSource: "graph-node",
+      agent: "fixture--worker", agentSource: "graph-node", lineageSource: "subagent-start",
+      graph: { graph: "graph-a", node: "work", attempt: "work#1" },
+      tools: { total: 2, errors: 0, byName: { read: 1, write: 1 } },
+      files: { reads: 1, writes: 1, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+      ...overrides,
+    });
+  }
+  function traceResult() {
+    const value = observations({
+      graphs: [{
+        id: "graph-a", phase: "complete", attempts: 1, loops: 0,
+        nodes: [{ id: "work", agent: "fixture--worker", status: "settled", outcome: "done" }],
+        edges: [], loopGroups: [], terminalOutcomes: [],
+        origin: { session: "primary-session", agent: "fixture", relation: "primary" },
+      }],
+      sessions: [primarySession(), workerSession()],
+      fileEvents: [
+        {
+          seq: 1, at: 1,
+          actor: { session: "worker-session", roleId: "fixture", agent: "fixture--worker", relation: "descendant" },
+          tool: "write", op: "write", workspace: true, path: "src/impl.ts", version: HASH,
+          exists: true, result: "ok",
+        },
+        {
+          seq: 2, at: 2,
+          actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+          tool: "read", op: "read", workspace: true, path: "src/impl.ts", version: HASH,
+          exists: true, result: "ok", readClass: "first", fresh: true, independent: true, final: true,
+          lastMutation: { seq: 1, session: "worker-session", roleId: "fixture", agent: "fixture--worker", op: "write", version: HASH },
+        },
+      ],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 2, stored: 2 },
+        fileEvents: { total: 2, stored: 2 },
+      },
+    });
+    return completedResult({ observations: value });
+  }
+
+  it("grades where queries on the matched element count and stops the judge on deterministic failure", async () => {
+    const source = traceResult();
+    const pass = await gradeBenchmarkTrial(caseWith(
+      { kind: "observed", selector: "fileEvents", where: [
+        { field: "fresh", equals: true },
+        { field: "final", equals: true },
+        { field: "actor.session", notEqualsField: "lastMutation.session" },
+      ], gte: 1 },
+      { kind: "observed", selector: "sessions", where: [
+        { field: "relation", equals: "descendant" },
+        { field: "roleId", equalsTarget: "role" },
+      ], equals: 1 },
+    ), source);
+    expect(pass.verdict, JSON.stringify(pass)).toBe("pass");
+    expect(pass.assertions[0]).toMatchObject({
+      kind: "observed", passed: true,
+      observed: { selector: "fileEvents", actual: 1, truncated: false },
+    });
+    // Passing assertions keep the compact evidence shape without a detail.
+    expect(pass.assertions[0]!.detail).toBeUndefined();
+    expect(pass.assertions[1]!.observed).toMatchObject({ actual: 1, truncated: false });
+
+    const fail = await gradeBenchmarkTrial(caseWith(
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: "delete" }], equals: 1 },
+    ), source);
+    expect(fail.verdict).toBe("fail");
+    expect(fail.assertions[0]).toMatchObject({
+      kind: "observed", passed: false,
+      observed: { selector: "fileEvents", actual: 0, truncated: false },
+    });
+    expect(fail.assertions[0]!.detail).toContain("matched 0 of 2 elements");
+
+    let calls = 0;
+    const stopped = await gradeBenchmarkTrial(caseWith(
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: "delete" }], gte: 1 },
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), source, {
+      judge: judgeConfig,
+      judgeTransport: async () => { calls += 1; return judgeResponse(); },
+    });
+    expect(stopped.verdict).toBe("fail");
+    expect(calls).toBe(0);
+    expect(stopped.assertions).toHaveLength(2);
+    expect(stopped.assertions[1]).toMatchObject({ kind: "llm_judge", passed: false, skipped: true });
+  });
+
+  it("sends raw observations and a compact trace summary when the observations fit", async () => {
+    let captured: BenchmarkJudgeRequest | undefined;
+    const grade = await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), traceResult(), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+    });
+    expect(grade.verdict).toBe("pass");
+    expect(captured!.observations).toBeDefined();
+    expect(captured!.inputTruncated).toBe(false);
+    expect(captured!.traceSummary).toBeDefined();
+    expect(captured!.traceSummary).toMatchObject({
+      version: 1,
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+      primary: { session: "primary-session", roleId: "fixture", agent: "fixture" },
+      totals: {
+        sessions: 2, graphs: 1, nestedGraphs: 0, tools: { total: 3, errors: 0 },
+        files: { reads: 1, writes: 1, finalReads: 1 },
+      },
+      truncated: { observations: false, sessions: false, graphs: false, detail: false },
+    });
+    expect(captured!.traceSummary!.sessions.map(entry => entry.files.finalReads)).toEqual([1, 0]);
+    expect(captured!.traceSummary!.sessions.map(entry => entry.session)).toEqual(["primary-session", "worker-session"]);
+    expect(captured!.traceSummary!.graphs[0]).toMatchObject({
+      id: "graph-a", nested: false,
+      origin: { session: "primary-session", relation: "primary", roleId: "fixture", agent: "fixture" },
+    });
+    expect("observationsVersion" in captured!.traceSummary!).toBe(false);
+    const summaryText = JSON.stringify(captured!.traceSummary);
+    expect(summaryText.length).toBeLessThanOrEqual(4_096);
+    expect(summaryText).not.toContain("src/impl.ts");
+  });
+
+  it("keeps the trace summary when oversized raw observations are omitted and marks truncation visible", async () => {
+    const longName = (prefix: string) => prefix + "x".repeat(200 - prefix.length);
+    const oversized = observations({
+      sessions: Array.from({ length: 8 }, (_, index) => primarySession({
+        session: longName(`s${index}`),
+        parent: index === 0 ? null : longName("p0"),
+        primary: index === 0,
+        kind: index === 0 ? "primary" : "subagent",
+        relation: index === 0 ? "primary" : "descendant",
+        tools: {
+          total: 100,
+          errors: 1,
+          byName: Object.fromEntries(Array.from({ length: 32 }, (_, tool) => [longName(`tool${tool}`), 1])),
+        },
+      })),
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 8, stored: 8 },
+        fileEvents: { total: 0, stored: 0 },
+      },
+    });
+    expect(JSON.stringify(oversized).length).toBeGreaterThan(8_192);
+    let captured: BenchmarkJudgeRequest | undefined;
+    const grade = await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), completedResult({ observations: oversized }), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+    });
+    expect(grade.verdict).toBe("pass");
+    expect(captured!.observations).toBeUndefined();
+    expect(captured!.inputTruncated).toBe(true);
+    expect(captured!.traceSummary).toBeDefined();
+    expect(JSON.stringify(captured!.traceSummary).length).toBeLessThanOrEqual(4_096);
+    expect(captured!.traceSummary!.truncated.sessions).toBe(true);
+    expect(captured!.traceSummary!.totals.sessions).toBe(8);
+    expect(captured!.traceSummary!.primary).not.toBeNull();
+  });
+
+  it("marks inputTruncated when summary caps or observation overflow truncate a small raw tree", async () => {
+    const capped = observations({
+      sessions: Array.from({ length: 7 }, (_, index) => primarySession({
+        session: `session-${index}`,
+        parent: index === 0 ? null : "session-0",
+        primary: index === 0,
+        kind: index === 0 ? "primary" : "subagent",
+        relation: index === 0 ? "primary" : "descendant",
+      })),
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 7, stored: 7 },
+        fileEvents: { total: 0, stored: 0 },
+      },
+    });
+    expect(JSON.stringify(capped).length).toBeLessThan(8_192);
+    let captured: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), completedResult({ observations: capped }), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+    });
+    expect(captured!.observations).toBeDefined();
+    expect(captured!.inputTruncated).toBe(true);
+    expect(captured!.traceSummary!.truncated).toMatchObject({ sessions: true, observations: false });
+
+    const overflow = observations({
+      sessions: [primarySession()],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 9, stored: 1 },
+        fileEvents: { total: 300, stored: 0 },
+      },
+    });
+    expect(JSON.stringify(overflow).length).toBeLessThan(8_192);
+    let overflowed: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), completedResult({ observations: overflow }), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { overflowed = request; return judgeResponse(); },
+    });
+    expect(overflowed!.observations).toBeDefined();
+    expect(overflowed!.inputTruncated).toBe(true);
+    expect(overflowed!.traceSummary!.truncated.observations).toBe(true);
+
+    const manyGraphs = observations({
+      graphs: Array.from({ length: 5 }, (_, index) => ({
+        id: `g${index}`, phase: "complete" as const, attempts: 0, loops: 0,
+        nodes: [], edges: [], loopGroups: [], terminalOutcomes: [],
+      })),
+      sessions: [primarySession()],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 1, stored: 1 },
+        fileEvents: { total: 0, stored: 0 },
+      },
+    });
+    expect(JSON.stringify(manyGraphs).length).toBeLessThan(8_192);
+    let graphCapped: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), completedResult({ observations: manyGraphs }), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { graphCapped = request; return judgeResponse(); },
+    });
+    expect(graphCapped!.observations).toBeDefined();
+    expect(graphCapped!.inputTruncated).toBe(true);
+    expect(graphCapped!.traceSummary!.truncated.graphs).toBe(true);
+    expect(graphCapped!.traceSummary!.graphs).toHaveLength(4);
+  });
+
+  it("derives a bounded trace summary for a current observation tree with no sessions", async () => {
+    let captured: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), completedResult({ observations: observations() }), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+    });
+    expect(captured!.observations?.version).toBe(3);
+    expect(captured!.inputTruncated).toBe(false);
+    expect(captured!.traceSummary).toBeDefined();
+    expect("observationsVersion" in captured!.traceSummary!).toBe(false);
+    expect(captured!.traceSummary).toMatchObject({
+      primary: null,
+      sessions: [],
+      totals: { sessions: 0, graphs: 0, nestedGraphs: 0 },
+      truncated: { observations: false, sessions: false, graphs: false, detail: false },
+    });
+    expect(JSON.stringify(captured!.traceSummary).length).toBeLessThanOrEqual(4_096);
+  });
+});
+
 describe("benchmark LLM judge grading", () => {
   it("passes a verdict only when verdict is pass and score meets minScore", async () => {
     const requests: BenchmarkJudgeRequest[] = [];

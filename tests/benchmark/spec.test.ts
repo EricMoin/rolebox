@@ -440,6 +440,108 @@ describe("benchmark suite v2 extensions", () => {
     expect((await loadBenchmarkSuite(directory)).cases[0]!.assertions).toHaveLength(3);
   });
 
+  it("accepts valid where predicates and rejects malformed conditions at load", async () => {
+    await saveSuite();
+    const valid = [
+      { kind: "observed", selector: "fileEvents", where: [
+        { field: "op", equals: "write" },
+        { field: "workspace", equals: true },
+        { field: "path", prefix: "src/" },
+        { field: "actor.relation", in: ["primary", "descendant"] },
+        { field: "actor.roleId", equalsTarget: "role" },
+        { field: "actor.session", notEqualsField: "lastMutation.session" },
+      ], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [
+        { field: "op", equals: "read" },
+        { field: "fresh", equals: true },
+        { field: "final", equals: true },
+        { field: "independent", equals: true },
+        { field: "workspace", equals: true },
+        { field: "path", prefix: "src/" },
+        { field: "actor.session", notEqualsTarget: "session" },
+      ], gte: 1 },
+      { kind: "observed", selector: "sessions", where: [
+        { field: "relation", notEquals: "primary" },
+        { field: "tools.total", gte: 1 },
+        { field: "tools.byName.bash", exists: true },
+        { field: "roleId", notEqualsTarget: "role" },
+      ], lte: 2 },
+      { kind: "observed", selector: "graphs", where: [
+        { field: "origin.relation", equals: "descendant" },
+        { field: "stopReason", exists: false },
+      ], equals: 0 },
+      { kind: "observed", selector: "trace.sources.fsObserved", equals: true },
+      { kind: "observed", selector: "turns.count", equals: 1 },
+    ];
+    await saveCase({ assertions: valid });
+    const loaded = await loadBenchmarkSuite(directory);
+    expect(loaded.cases[0]!.assertions).toEqual(valid);
+
+    const invalid = [
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: "write" }], gte: 1, contains: "x" },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: "write" }], equals: "1" },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: "write" }] },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: "write" }], gte: 1, lte: 2 },
+      { kind: "observed", selector: "fileEvents", where: [], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: Array.from({ length: 9 }, () => ({ field: "op", equals: "write" })), gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op" }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: "write", gte: 1 }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: "write", extra: true }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "actor.__proto__.roleId", equals: "x" }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "__proto__", exists: true }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "constructor", exists: true }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "actor..roleId", equals: "x" }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "fileEvents[100]", exists: true }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: `a.${"b".repeat(120)}`, exists: true }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "a.b.c.d.e.f.g.h.i", exists: true }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", prefix: "" }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", prefix: "p".repeat(201) }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", in: [] }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", in: ["a", "b", "c", "d", "e", "f", "g", "h", "i"] }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", in: [{}] }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: {} }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: [] }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", gte: "1" }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", exists: "yes" }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equalsField: "__proto__" }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", notEqualsField: "a..b" }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equalsTarget: "other" }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", prefix: 5 }], gte: 1 },
+      { kind: "observed", selector: "unknown.root", where: [{ field: "op", equals: "write" }], gte: 1 },
+    ];
+    for (const assertion of invalid) {
+      await saveCase({ assertions: [assertion] });
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(assertion)).rejects.toThrow("Case line 1");
+    }
+    // A legacy observed assertion without where still loads with its original comparator rules.
+    await saveCase({ assertions: [{ kind: "observed", selector: "turns.count", contains: "1" }] });
+    const legacy = await loadBenchmarkSuite(directory);
+    expect(legacy.cases[0]!.assertions[0]).toEqual({ kind: "observed", selector: "turns.count", contains: "1" });
+
+    // Grader self-test lines validate the same where contract.
+    const grader = (assertion: Record<string, unknown>) => JSON.stringify({
+      id: "g1",
+      assertion,
+      input: { output: "READY" },
+      expect: { passed: true, verdict: "pass" },
+    });
+    await writeFile(join(directory, "graders.jsonl"), `${grader({
+      kind: "observed", selector: "turns.count", where: [{ field: "count", gte: 1 }], gte: 1,
+    })}\n`);
+    await saveSuite({ graders: "graders.jsonl" });
+    expect((await loadBenchmarkSuite(directory)).graders?.tests[0]!.assertion).toMatchObject({
+      kind: "observed", selector: "turns.count", where: [{ field: "count", gte: 1 }],
+    });
+    for (const assertion of [
+      { kind: "observed", selector: "fileEvents", where: [{ field: "__proto__", exists: true }], gte: 1 },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", equals: "write" }], contains: "x" },
+      { kind: "observed", selector: "fileEvents", where: [{ field: "op", exists: true, prefix: "x" }], gte: 1 },
+    ]) {
+      await writeFile(join(directory, "graders.jsonl"), `${grader(assertion)}\n`);
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(assertion)).rejects.toThrow("Grader line 1");
+    }
+  });
+
   it("requires an effective judge for llm_judge and bounds the judge assertion count", async () => {
     await saveSuite();
     await saveCase({ assertions: [{ kind: "llm_judge", rubric: "Be right.", minScore: 0.5, includeWorkspace: false }] });

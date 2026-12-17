@@ -1,16 +1,18 @@
 /**
  * Bounded benchmark observations — evidence, not a transcript.
  *
- * This is the single schema used by the worker-result parser and the run-record
- * validator, so the child and the saved record cannot drift. Only ids, names,
- * enums, counts and booleans are stored: no model text, prompts, team goals,
- * graph node prompts, memory contents, loop summaries, function artifacts or
- * tool argument values.
+ * This is the single current schema used by the worker-result parser and the
+ * run-record validator, so the child and the saved record cannot drift. Only
+ * ids, names, enums, counts and booleans are stored: no model text, prompts,
+ * team goals, graph node prompts, memory contents, loop summaries, function
+ * artifacts or tool argument values.
  *
- * Version 1 records the minimal graph state (node id/status/outcome). Version 2
- * adds the compiled graph topology (node agent, edges, loop groups, terminal
- * outcomes, stop reason). Both versions stay readable; the collector always
- * emits version 2.
+ * `version: 3` is a literal schema identifier for this one schema, not a
+ * compatibility axis: records with another version, unknown fields or missing
+ * sections are rejected. The tree records the compiled graph topology (node
+ * agent, edges, loop groups, terminal outcomes, stop reason, optional origin),
+ * bounded session lineage/attribution, per-agent file activity events and
+ * trace source/total metadata.
  */
 
 import { z } from "zod";
@@ -47,9 +49,17 @@ const loopPhase = z.enum([
 ]);
 
 const graphPhase = z.enum(["ready", "executing", "complete", "stopped"]);
-const nodeStatus = z.enum(["pending", "dispatched", "settled"]);
+const nodeStatus = z.enum(["pending", "dispatched", "settled", "cancelled"]);
 const functionPhase = z.enum(["active", "gated", "complete"]);
-const graphStopReason = z.enum(["loop-exhausted", "progress-stalled", "unreachable-pending-node"]);
+const graphStopReason = z.enum(["loop-exhausted", "progress-stalled", "unreachable-pending-node", "control-stopped"]);
+const observationRelation = z.enum(["primary", "descendant", "other", "unknown"]);
+const sessionRelation = z.enum(["primary", "descendant", "other"]);
+const roleSource = z.enum(["primary-role", "graph-node", "team-member", "role-catalog", "active-role", "unknown"]);
+const agentSource = z.enum(["primary-role", "graph-node", "subagent-provider", "team-member", "active-role", "unknown"]);
+const lineageSource = z.enum(["primary", "subagent-start", "session-header", "graph-origin", "unknown"]);
+const fileOp = z.enum(["read", "write", "delete", "other"]);
+const fileResult = z.enum(["ok", "error", "unknown"]);
+const readClass = z.enum(["first", "repeat", "changed"]);
 
 const commonSections = {
   turns: z.object({ count: counter, completed: counter }).strict(),
@@ -130,24 +140,20 @@ const commonSections = {
   }).strict().optional(),
 };
 
-const observationV1Schema = z.object({
-  version: z.literal(1),
-  ...commonSections,
-  graphs: z.array(z.object({
-    id: label,
-    phase: graphPhase,
-    attempts: counter,
-    loops: counter,
-    nodes: z.array(z.object({
-      id: label,
-      status: nodeStatus,
-      outcome: label.optional(),
-    }).strict()).max(64),
-  }).strict()).max(32),
-}).strict();
+const traceFileCounts = {
+  reads: counter,
+  writes: counter,
+  deletes: counter,
+  repeatedReads: counter,
+  changedReads: counter,
+  freshReads: counter,
+  independentReads: counter,
+  finalReads: counter,
+  errors: counter,
+} as const;
 
-const observationV2Schema = z.object({
-  version: z.literal(2),
+export const observationSchema = z.object({
+  version: z.literal(3),
   ...commonSections,
   graphs: z.array(z.object({
     id: label,
@@ -178,18 +184,78 @@ const observationV2Schema = z.object({
       outcome: label,
     }).strict()).max(64),
     stopReason: graphStopReason.optional(),
+    origin: z.object({
+      session: label,
+      agent: label.optional(),
+      relation: observationRelation,
+    }).strict().optional(),
   }).strict()).max(32),
+  sessions: z.array(z.object({
+    session: label,
+    parent: label.nullable(),
+    primary: z.boolean(),
+    kind: z.enum(["primary", "subagent", "other"]),
+    relation: sessionRelation,
+    roleId: label.nullable(),
+    roleSource,
+    agent: label.nullable(),
+    agentSource,
+    lineageSource,
+    graph: z.object({
+      graph: label,
+      node: label,
+      attempt: label,
+    }).strict().optional(),
+    tools: z.object({
+      total: counter,
+      errors: counter,
+      byName: boundedRecord(counter, 32),
+    }).strict(),
+    files: z.object(traceFileCounts).strict(),
+  }).strict()).max(64),
+  fileEvents: z.array(z.object({
+    seq: counter,
+    at: counter,
+    actor: z.object({
+      session: label,
+      roleId: label.nullable(),
+      agent: label.nullable(),
+      relation: observationRelation,
+    }).strict(),
+    tool: label,
+    op: fileOp,
+    workspace: z.boolean(),
+    path: label,
+    version: label.nullable(),
+    exists: z.boolean(),
+    result: fileResult,
+    readClass: readClass.optional(),
+    fresh: z.boolean().optional(),
+    independent: z.boolean().optional(),
+    final: z.boolean().optional(),
+    lastMutation: z.object({
+      seq: counter,
+      session: label,
+      roleId: label.nullable(),
+      agent: label.nullable(),
+      op: z.enum(["write", "delete"]),
+      version: label.nullable(),
+    }).strict().optional(),
+  }).strict()).max(256),
+  trace: z.object({
+    sources: z.object({
+      fsObserved: z.boolean(),
+      subagentStart: z.boolean(),
+      sessionCreated: z.boolean(),
+      graphOrigin: z.boolean(),
+    }).strict(),
+    sessions: z.object({ total: counter, stored: counter }).strict(),
+    fileEvents: z.object({ total: counter, stored: counter }).strict(),
+  }).strict(),
 }).strict();
 
-/**
- * Shared observation schema: exact v1 or v2 shape. A historical v1 record stays
- * readable; anything else (unknown version, extra/missing fields) is rejected.
- */
-export const observationSchema = z.discriminatedUnion("version", [observationV1Schema, observationV2Schema]);
-
-export type BenchmarkObservationsV1 = z.infer<typeof observationV1Schema>;
-export type BenchmarkObservationsV2 = z.infer<typeof observationV2Schema>;
-export type BenchmarkObservations = BenchmarkObservationsV1 | BenchmarkObservationsV2;
+/** Current observation schema; any other version or shape is rejected. */
+export type BenchmarkObservations = z.infer<typeof observationSchema>;
 
 /**
  * Record-level schema. Reserved keys are rejected on the raw input before zod

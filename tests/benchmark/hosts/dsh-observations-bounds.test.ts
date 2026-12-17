@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseBenchmarkObservations, type BenchmarkObservationsV2 } from "../../../src/benchmark/observations.ts";
+import { parseBenchmarkObservations, type BenchmarkObservations } from "../../../src/benchmark/observations.ts";
 import type { DshHostContext } from "../../../src/benchmark/hosts/dsh-runtime.ts";
 import type { LoopState } from "../../../src/loop/types.ts";
 import type { TeamRuntimeObservation } from "../../../src/team/runtime-observe.ts";
@@ -84,10 +84,8 @@ function graph(index: number, nodeCount: number) {
   };
 }
 
-function v2Graphs(observed: Parameters<typeof parseBenchmarkObservations>[0]): BenchmarkObservationsV2["graphs"] {
-  const parsed = observed as BenchmarkObservationsV2;
-  if (parsed.version !== 2) throw new Error("expected version 2 observations");
-  return parsed.graphs;
+function graphsOf(observed: BenchmarkObservations): BenchmarkObservations["graphs"] {
+  return observed.graphs;
 }
 
 function topologyGraph(overrides: Record<string, unknown> = {}) {
@@ -227,7 +225,7 @@ describe("benchmark observation bounds", () => {
       },
     }));
     expect(logs.join(" ")).toContain("outside its schema bounds");
-    expect(observed.version).toBe(2);
+    expect(observed.version).toBe(3);
     expect(parseBenchmarkObservations(observed)).toBeDefined();
     expect(observed.team).toEqual({
       reported: false, teams: 0, members: 0, peerSessions: 0, events: 0,
@@ -243,15 +241,15 @@ describe("benchmark observation bounds", () => {
     expect(observed.turns).toEqual({ count: 2, completed: 2 });
   });
 
-  it("maps version 2 graph topology with node agents, edges, loop groups, terminal outcomes and stop reason", async () => {
+  it("maps graph topology with node agents, edges, loop groups, terminal outcomes and stop reason", async () => {
     graphState.inventory = {
       graphs: [topologyGraph()],
       refused: [],
       blocked: undefined,
     };
     const observed = await collectBenchmarkObservations(input({ workspace: await workspace() }));
-    expect(observed.version).toBe(2);
-    const graphs = v2Graphs(observed);
+    expect(observed.version).toBe(3);
+    const graphs = graphsOf(observed);
     expect(graphs).toEqual([{
       id: "graph-topology",
       phase: "stopped",
@@ -309,7 +307,7 @@ describe("benchmark observation bounds", () => {
       blocked: undefined,
     };
     const observed = await collectBenchmarkObservations(input({ workspace: await workspace() }));
-    const graphs = v2Graphs(observed);
+    const graphs = graphsOf(observed);
     expect(graphs).toHaveLength(2);
     const first = graphs.find(entry => entry.id === "graph-topology")!;
     expect(first).not.toHaveProperty("stopReason");
@@ -337,7 +335,7 @@ describe("benchmark observation bounds", () => {
       blocked: undefined,
     };
     const observed = await collectBenchmarkObservations(input({ workspace: await workspace() }));
-    const graph = v2Graphs(observed)[0]!;
+    const graph = graphsOf(observed)[0]!;
     expect(graph.nodes[0]!.agent.length).toBeLessThanOrEqual(200);
     expect(graph.nodes[0]!.agent).not.toMatch(/[\u0000\n]/);
     expect(graph.edges[0]!.from).toBe(graph.nodes[0]!.agent);
@@ -370,7 +368,7 @@ describe("benchmark observation bounds", () => {
       blocked: undefined,
     };
     const observed = await collectBenchmarkObservations(input({ workspace: await workspace() }));
-    const graph = v2Graphs(observed)[0]!;
+    const graph = graphsOf(observed)[0]!;
     expect(graph.nodes).toHaveLength(64);
     expect(graph.edges).toHaveLength(128);
     expect(graph.loopGroups).toHaveLength(16);
@@ -399,7 +397,7 @@ describe("benchmark observation bounds", () => {
     expect(logs.join(" ")).toContain("graph observation failed");
     expect(observed.graphs).toEqual([]);
     expect(observed.loops).toHaveLength(1);
-    expect(observed.version).toBe(2);
+    expect(observed.version).toBe(3);
     expect(parseBenchmarkObservations(observed)).toBeDefined();
   });
 

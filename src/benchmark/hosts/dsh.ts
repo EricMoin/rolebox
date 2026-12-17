@@ -50,6 +50,7 @@ import {
 } from "./dsh-runtime.ts";
 import { requiredPresetModuleNames } from "../preset.ts";
 import { collectBenchmarkObservations, type ObservationAccessors } from "./dsh-observations.ts";
+import { createDshTraceRecorder, flattenRoleCatalog, type DshTraceRecorder } from "./dsh-trace.ts";
 import {
   mountBenchmarkPreset,
   mountBenchmarkPresets,
@@ -142,6 +143,10 @@ interface DshRunState {
   lastActivityAt: number;
   /** Bounded inventory cache refreshed at most once per second. */
   activityCache?: { sampledAt: number; activity: NonNullable<BenchmarkProgressSnapshot["activity"]> };
+  /** Bounded real-event trace capture (sessions, tool counters, file events). */
+  trace: DshTraceRecorder;
+  /** Which trace listener sources attached successfully on this host. */
+  traceSources: { fsObserved: boolean; subagentStart: boolean; sessionCreated: boolean };
 }
 
 function createDshRunState(request: BenchmarkWorkerRequest, started: number): DshRunState {
@@ -182,6 +187,8 @@ function createDshRunState(request: BenchmarkWorkerRequest, started: number): Ds
     references: new Set(),
     phase: "boot",
     lastActivityAt: started,
+    trace: createDshTraceRecorder({ workspace: request.workspace, startedAt: started }),
+    traceSources: { fsObserved: false, subagentStart: false, sessionCreated: false },
     ...(request.stopWhen ? { stopWhen: request.stopWhen } : {}),
   };
 }
@@ -404,6 +411,17 @@ function recordSkillOrReference(exec: DshToolExecutionLike, run: DshRunState): v
   if (exec.name === "load_reference") run.references.add(name.slice(0, 200));
 }
 
+type TraceSourceKey = "fsObserved" | "subagentStart" | "sessionCreated";
+
+/** Attach one optional trace observer, degrading its source flag when unsupported. */
+function attachTraceObserver(run: DshRunState, source: TraceSourceKey, register: () => (() => void) | void): void {
+  try {
+    const off = register();
+    if (typeof off === "function") run.listeners.push(off);
+    run.traceSources[source] = true;
+  } catch { /* older/minimal host keeps this source unavailable */ }
+}
+
 function attachObservers(ctx: DshHostContext, request: BenchmarkWorkerRequest, run: DshRunState): void {
   const session = ctx.on("session/event", (sessionEvent, event) => handleSessionEvent(sessionEvent, event, run));
   if (session) run.listeners.push(session);
@@ -418,6 +436,7 @@ function attachObservers(ctx: DshHostContext, request: BenchmarkWorkerRequest, r
     const sessionId = exec.agent?.session?.id ?? exec.agent?.id;
     if (sessionId) run.observedSessions.add(sessionId);
     recordSkillOrReference(exec, run);
+    try { run.trace.recordToolResult(exec, result); } catch { /* evidence only */ }
   });
   if (toolResult) run.listeners.push(toolResult);
   const claimed = ctx.on("agent/inbox/claimed", (payload) => {
@@ -443,6 +462,15 @@ function attachObservers(ctx: DshHostContext, request: BenchmarkWorkerRequest, r
     if (source !== "rolebox") run.nativeWakeSeen = true;
   });
   if (claimed) run.listeners.push(claimed);
+  attachTraceObserver(run, "fsObserved", () => ctx.on("fs/observed", (target, observation, actor) => {
+    try { run.trace.recordFsObserved(target, observation, actor); } catch { /* evidence only */ }
+  }));
+  attachTraceObserver(run, "subagentStart", () => ctx.on("subagent/start", (info) => {
+    try { run.trace.recordSubagentStart(info); } catch { /* evidence only */ }
+  }));
+  attachTraceObserver(run, "sessionCreated", () => ctx.on("session/created", (sessionInfo) => {
+    try { run.trace.recordSessionCreated(sessionInfo); } catch { /* evidence only */ }
+  }));
 }
 
 /**
@@ -793,6 +821,16 @@ async function collectRunObservations(
   run: DshRunState,
   interaction?: BenchmarkInteractionEvidence,
 ): Promise<BenchmarkWorkerResult["observations"]> {
+  let roleCatalog: Array<{ agent: string; roleId: string }> = [];
+  try {
+    const resolved = run.rolebox?.stats.resolvedRoles;
+    if (resolved !== undefined) roleCatalog = flattenRoleCatalog(resolved);
+  } catch { /* attribution degrades to unknown */ }
+  const snapshot = run.trace.snapshot();
+  const trace = {
+    ...snapshot,
+    sources: { ...snapshot.sources, ...run.traceSources },
+  };
   return collectBenchmarkObservations({
     context: ctx,
     accessors: run.rolebox as unknown as ObservationAccessors,
@@ -804,6 +842,8 @@ async function collectRunObservations(
     skills: run.skills,
     references: run.references,
     observedSessionIds: [...run.observedSessions],
+    trace,
+    roleCatalog,
     ...(interaction !== undefined && request.interaction !== undefined
       ? { interaction: { request: request.interaction, evidence: interaction } }
       : {}),
@@ -838,7 +878,9 @@ function progressActivity(
       if (!["complete", "stopped"].includes(graph.phase)) graphActive += 1;
       for (const node of graph.nodes) {
         nodeTotal += 1;
-        if (node.status !== "settled") nodeActive += 1;
+        // A cancelled node is terminal for the run (a control stop ended it);
+        // it is not active work.
+        if (node.status !== "settled" && node.status !== "cancelled") nodeActive += 1;
       }
     }
     const loopPhases = run.rolebox?.getLoopPhases?.() ?? [];

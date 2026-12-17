@@ -84,7 +84,7 @@ describe("benchmark observation mapping", () => {
       workspace: await workspace(),
       accessors,
     }));
-    expect(observed.version).toBe(2);
+    expect(observed.version).toBe(3);
     expect(observed.turns).toEqual({ count: 2, completed: 2 });
     expect(observed.tools).toEqual({ total: 3, errors: 1, byName: { edit: 1, read: 2 } });
     expect(observed.team).toEqual({

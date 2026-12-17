@@ -749,6 +749,14 @@ function validateObservationCrossChecks(observations: BenchmarkObservations, run
   for (const hook of Object.values(observations.hooks)) {
     if (!roleIds.has(hook.roleId)) throw new Error("Benchmark hook observations reference an unknown role");
   }
+  if (observations.trace.sessions.stored !== observations.sessions.length
+    || observations.trace.fileEvents.stored !== observations.fileEvents.length) {
+    throw new Error("Benchmark trace observation stored counts do not match their arrays");
+  }
+  if (observations.trace.sessions.total < observations.trace.sessions.stored
+    || observations.trace.fileEvents.total < observations.trace.fileEvents.stored) {
+    throw new Error("Benchmark trace observation totals are smaller than the stored counts");
+  }
   const interactions = observations.interactions;
   if (interactions === undefined) return;
   if (!run.interaction) throw new Error("Benchmark interaction observations require an interaction configuration");
@@ -1824,15 +1832,15 @@ function renderToolNames(byName: Record<string, number>): string {
 
 function renderGraphRow(graph: BenchmarkObservations["graphs"][number]): string {
   const nodes = graph.nodes.map(node => `${escapeHtml(node.id)}=${escapeHtml(node.status)}${node.outcome ? `(${escapeHtml(node.outcome)})` : ""}`).join(", ") || "none";
-  let topology = "";
-  if ("edges" in graph) {
-    const agents = graph.nodes.map(node => `${escapeHtml(node.id)}=${escapeHtml(node.agent)}`).join(", ") || "none";
-    const edges = graph.edges.map(edge => `${escapeHtml(edge.from)}→${escapeHtml(edge.to)}(${escapeHtml(edge.outcome)})`).join(", ") || "none";
-    const loops = graph.loopGroups.map(loop => `${escapeHtml(loop.id)}[${loop.nodes.map(escapeHtml).join(", ") || "none"}; max ${loop.maxTraversals}; traversals ${loop.traversals}; continue ${escapeHtml(loop.continuationOutcome)}; exit ${escapeHtml(loop.exitOutcome)}]`).join(", ") || "none";
-    const terminals = graph.terminalOutcomes.map(terminal => `${escapeHtml(terminal.node)}(${escapeHtml(terminal.outcome)})`).join(", ") || "none";
-    topology = `; node agents ${agents}; edges ${edges}; loop groups ${loops}; terminal outcomes ${terminals}${graph.stopReason ? `; stop reason ${escapeHtml(graph.stopReason)}` : ""}`;
-  }
-  return `<li><code>${escapeHtml(graph.id)}</code>: ${escapeHtml(graph.phase)}; attempts ${graph.attempts}; loops ${graph.loops}; nodes ${nodes}${topology}</li>`;
+  const agents = graph.nodes.map(node => `${escapeHtml(node.id)}=${escapeHtml(node.agent)}`).join(", ") || "none";
+  const edges = graph.edges.map(edge => `${escapeHtml(edge.from)}→${escapeHtml(edge.to)}(${escapeHtml(edge.outcome)})`).join(", ") || "none";
+  const loops = graph.loopGroups.map(loop => `${escapeHtml(loop.id)}[${loop.nodes.map(escapeHtml).join(", ") || "none"}; max ${loop.maxTraversals}; traversals ${loop.traversals}; continue ${escapeHtml(loop.continuationOutcome)}; exit ${escapeHtml(loop.exitOutcome)}]`).join(", ") || "none";
+  const terminals = graph.terminalOutcomes.map(terminal => `${escapeHtml(terminal.node)}(${escapeHtml(terminal.outcome)})`).join(", ") || "none";
+  const topology = `; node agents ${agents}; edges ${edges}; loop groups ${loops}; terminal outcomes ${terminals}${graph.stopReason ? `; stop reason ${escapeHtml(graph.stopReason)}` : ""}`;
+  const origin = graph.origin
+    ? `; origin ${escapeHtml(graph.origin.session)} (${escapeHtml(graph.origin.relation)})${graph.origin.agent ? ` as ${escapeHtml(graph.origin.agent)}` : ""}`
+    : "";
+  return `<li><code>${escapeHtml(graph.id)}</code>: ${escapeHtml(graph.phase)}; attempts ${graph.attempts}; loops ${graph.loops}; nodes ${nodes}${topology}${origin}</li>`;
 }
 
 function renderObservations(observations: BenchmarkObservations | undefined): string {
@@ -1844,12 +1852,14 @@ function renderObservations(observations: BenchmarkObservations | undefined): st
   const hookRows = Object.entries(observations.hooks).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
     .map(([name, hook]) => `<li><code>${escapeHtml(name)}</code> (${escapeHtml(hook.roleId)}): ${hook.invocations} calls, ${hook.failures} failures; events ${hook.events.map(escapeHtml).join(", ")}</li>`).join("");
   const team = observations.team;
+  const trace = `<dt>Trace</dt><dd>Sessions ${observations.sessions.length} stored (${observations.trace.sessions.total} total); File events ${observations.fileEvents.length} stored (${observations.trace.fileEvents.total} total); sources fsObserved=${observations.trace.sources.fsObserved ? "yes" : "no"}, subagentStart=${observations.trace.sources.subagentStart ? "yes" : "no"}, sessionCreated=${observations.trace.sources.sessionCreated ? "yes" : "no"}, graphOrigin=${observations.trace.sources.graphOrigin ? "yes" : "no"}; truncated ${observations.trace.sessions.total > observations.trace.sessions.stored || observations.trace.fileEvents.total > observations.trace.fileEvents.stored ? "yes" : "no"}</dd>`;
   return `<h3>Observations</h3>
 <dl><dt>Turns</dt><dd>${observations.turns.count} started; ${observations.turns.completed} completed</dd>
 <dt>Tools</dt><dd>${observations.tools.total} calls; ${observations.tools.errors} errors; ${renderToolNames(observations.tools.byName)}</dd>
 <dt>Team</dt><dd>${team.reported ? `reported; ${team.teams} teams; ${team.members} members; ${team.peerSessions} peer sessions; ${team.events} events; ${team.peerMessages} peer messages; ${team.turns} turns; ${team.deliveries} deliveries; ${team.errors} errors` : "not reported"}</dd>
 <dt>Memory</dt><dd>${observations.memory.available ? `${observations.memory.total} entries` : "unavailable"}</dd>
 <dt>Subagents</dt><dd>${observations.subagents.sessions} sessions; ${observations.subagents.graphNodes} graph nodes; ${observations.subagents.teamMembers} team members</dd>
+${trace}
 <dt>Skills / references</dt><dd>${observations.skills.loaded.map(escapeHtml).join(", ") || "none"} / ${observations.references.loaded.map(escapeHtml).join(", ") || "none"}</dd></dl>
 ${graphRows ? `<h4>Graphs</h4><ul>${graphRows}</ul>` : ""}
 ${loopRows ? `<h4>Loops</h4><ul>${loopRows}</ul>` : ""}

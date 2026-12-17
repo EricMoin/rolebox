@@ -407,7 +407,7 @@ export function fullChainCases(): BenchmarkCase[] {
 
 export function fullChainGraders(): BenchmarkGraderTest[] {
   const observed = (turns: number) => ({
-    version: 1 as const,
+    version: 3 as const,
     turns: { count: turns, completed: turns },
     tools: { total: 1, errors: 0, byName: { read: 1 } },
     team: { reported: false, teams: 0, members: 0, peerSessions: 0, events: 0, peerMessages: 0, turns: 0, deliveries: 0, errors: 0 },
@@ -419,6 +419,13 @@ export function fullChainGraders(): BenchmarkGraderTest[] {
     subagents: { sessions: 0, graphNodes: 0, teamMembers: 0 },
     skills: { loaded: [] },
     references: { loaded: [] },
+    sessions: [],
+    fileEvents: [],
+    trace: {
+      sources: { fsObserved: false, subagentStart: false, sessionCreated: false, graphOrigin: false },
+      sessions: { total: 0, stored: 0 },
+      fileEvents: { total: 0, stored: 0 },
+    },
   });
   return [
     {

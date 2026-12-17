@@ -113,11 +113,15 @@ switch (mode) {
     await write({
       ...result,
       observations: {
-        version: 1,
+        version: 3,
         turns: { count: 3, completed: 2 },
         tools: { total: 4, errors: 1, byName: { read: 3, edit: 1 } },
         team: { reported: true, teams: 1, members: 2, peerSessions: 1, events: 3, peerMessages: 1, turns: 2, deliveries: 0, errors: 0 },
-        graphs: [{ id: "fixture-graph", phase: "complete", attempts: 1, loops: 0, nodes: [{ id: "produce", status: "settled", outcome: "done" }] }],
+        graphs: [{
+          id: "fixture-graph", phase: "complete", attempts: 1, loops: 0,
+          nodes: [{ id: "produce", agent: "fixture-worker", status: "settled", outcome: "done" }],
+          edges: [], loopGroups: [], terminalOutcomes: [],
+        }],
         loops: [{ phase: "complete", agent: "fixture", total: 2, current: 2, rounds: 2, failed: false }],
         memory: { available: true, total: 2, byScope: { role: 2 } },
         functions: { active: ["checkpoint"], sessions: 1, states: { checkpoint: { phase: "active", turn: 1, evidence: ["CHECKPOINT_ACTIVE"], tools: ["read"] } } },
@@ -125,6 +129,13 @@ switch (mode) {
         subagents: { sessions: 1, graphNodes: 1, teamMembers: 1 },
         skills: { loaded: ["fixture-note"] },
         references: { loaded: ["guide"] },
+        sessions: [],
+        fileEvents: [],
+        trace: {
+          sources: { fsObserved: false, subagentStart: false, sessionCreated: false, graphOrigin: false },
+          sessions: { total: 0, stored: 0 },
+          fileEvents: { total: 0, stored: 0 },
+        },
       },
     });
     break;
@@ -133,7 +144,7 @@ switch (mode) {
     await write({
       ...result,
       observations: {
-        version: 1,
+        version: 3,
         turns: { count: 1, completed: 1 },
         tools: { total: 0, errors: 0, byName: JSON.parse('{"constructor":1}') },
         team: { reported: false, teams: 0, members: 0, peerSessions: 0, events: 0, peerMessages: 0, turns: 0, deliveries: 0, errors: 0 },
@@ -141,6 +152,12 @@ switch (mode) {
         functions: { active: [], sessions: 0, states: {} }, hooks: {},
         subagents: { sessions: 0, graphNodes: 0, teamMembers: 0 },
         skills: { loaded: [] }, references: { loaded: [] },
+        sessions: [], fileEvents: [],
+        trace: {
+          sources: { fsObserved: false, subagentStart: false, sessionCreated: false, graphOrigin: false },
+          sessions: { total: 0, stored: 0 },
+          fileEvents: { total: 0, stored: 0 },
+        },
       },
     });
     break;

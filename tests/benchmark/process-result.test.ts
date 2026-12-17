@@ -646,16 +646,79 @@ describe("parseWorkerResult assembly", () => {
     expect(result.output).toBe("second");
   });
 
+  it("parses current trace observations through the shared schema and rejects legacy versions and malformed shapes", () => {
+    const modern = observations({
+      sessions: [{
+        session: "primary-session", parent: null, primary: true, kind: "primary", relation: "primary",
+        roleId: "fixture", roleSource: "primary-role", agent: "fixture", agentSource: "primary-role",
+        lineageSource: "primary",
+        tools: { total: 2, errors: 1, byName: { read: 1, edit: 1 } },
+        files: { reads: 1, writes: 0, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+      }],
+      fileEvents: [{
+        seq: 1, at: 10,
+        actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+        tool: "read", op: "read", workspace: true, path: "src/impl.ts", version: `v1:${"a".repeat(16)}`,
+        exists: true, result: "ok", readClass: "first", fresh: false, independent: false, final: false,
+      }],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 1, stored: 1 },
+        fileEvents: { total: 1, stored: 1 },
+      },
+    });
+    const parsedCurrent = parsed(validResult({ observations: modern }));
+    expect(parsedCurrent.observations).toEqual(modern);
+    expect(parsedCurrent.observations?.version).toBe(3);
+    for (const [label, value] of [
+      ["version 1 record", { ...observations(), version: 1 }],
+      ["version 2 record", { ...observations(), version: 2 }],
+      ["unknown version", { ...observations(), version: 4 }],
+      ["missing version", { ...observations(), version: undefined }],
+      ["old graph shape", { ...observations(), graphs: [{ id: "g", phase: "complete", attempts: 0, loops: 0, nodes: [] }] }],
+      ["missing trace section", { ...modern, trace: undefined }],
+      ["missing sessions section", { ...modern, sessions: undefined }],
+      ["missing fileEvents section", { ...modern, fileEvents: undefined }],
+      ["invalid origin relation", { ...modern, graphs: [{
+        id: "g", phase: "ready", attempts: 0, loops: 0, nodes: [], edges: [], loopGroups: [], terminalOutcomes: [],
+        origin: { session: "primary-session", relation: "sibling" },
+      }] }],
+      ["too many sessions", { ...modern, sessions: Array.from({ length: 65 }, () => modern.sessions[0]) }],
+      ["too many file events", { ...modern, fileEvents: Array.from({ length: 257 }, () => modern.fileEvents[0]) }],
+      ["reserved tool key", (() => {
+        const value = JSON.parse(JSON.stringify(modern));
+        value.sessions[0].tools.byName = JSON.parse('{"__proto__":1}');
+        return value;
+      })()],
+    ] as const) {
+      expect(parseWorkerResult(validResult({ observations: value }), REQUEST), label).toBeUndefined();
+    }
+  });
+
   it("parses valid observations and rejects an observation outside the bounded schema", () => {
     const valid = parsed(validResult({ observations: observations() }));
-    expect(valid.observations).toMatchObject({ version: 1, turns: { count: 1, completed: 1 } });
+    expect(valid.observations).toMatchObject({ version: 3, turns: { count: 1, completed: 1 } });
     expect(parseWorkerResult(validResult({
       observations: { ...observations(), functions: { active: ["missing"], sessions: 1, states: {} } },
     }), REQUEST)).toBeDefined();
     expect(parseWorkerResult(validResult({
-      observations: { ...observations(), graphs: Array.from({ length: 33 }, (_, index) => ({ id: `g${index}`, phase: "complete", attempts: 0, loops: 0, nodes: [] })) },
+      observations: { ...observations(), graphs: Array.from({ length: 33 }, (_, index) => ({
+        id: `g${index}`, phase: "complete", attempts: 0, loops: 0,
+        nodes: [], edges: [], loopGroups: [], terminalOutcomes: [],
+      })) },
     }), REQUEST)).toBeUndefined();
-    expect(parseWorkerResult(validResult({ observations: { version: 1 } }), REQUEST)).toBeUndefined();
+    for (const [label, value] of [
+      ["version 1", { version: 1 }],
+      ["version 2", { version: 2 }],
+      ["version 4", { version: 4 }],
+      ["current version missing sections", { version: 3 }],
+      ["old graph shape under current version", {
+        ...observations(),
+        graphs: [{ id: "g", phase: "complete", attempts: 0, loops: 0, nodes: [] }],
+      }],
+    ] as const) {
+      expect(parseWorkerResult(validResult({ observations: value }), REQUEST), label).toBeUndefined();
+    }
     const reserved = JSON.parse(JSON.stringify({ ...observations(), tools: { total: 1, errors: 0, byName: { constructor: 1 } } }));
     expect(parseWorkerResult(validResult({ observations: reserved }), REQUEST)).toBeUndefined();
   });
@@ -736,7 +799,7 @@ describe("parseWorkerResult assembly", () => {
     );
     expect(parseWorkerResult(runtimeFail, REQUEST)).toBeUndefined();
 
-    expect(parseWorkerResult(validResult({ observations: { version: 1 } }), REQUEST)).toBeUndefined();
+    expect(parseWorkerResult(validResult({ observations: { version: 3 } }), REQUEST)).toBeUndefined();
   });
 
   it("carries an optional final reply without changing the driven output invariant", () => {

@@ -21,6 +21,7 @@ import type {
   JsonValue,
 } from "./types.ts";
 import { parseBenchmarkObservations } from "./observations.ts";
+import type { BenchmarkTraceSummary } from "./trace-summary.ts";
 import { extractExclusiveJsonDocument, extractJsonDocument } from "./json-schema.ts";
 import { sha256Hex } from "./digest.ts";
 import { isBenchmarkRoleId } from "./role-id.ts";
@@ -50,6 +51,8 @@ export interface BenchmarkJudgeRequest {
   output: string;
   workspaceSummary?: string;
   observations?: BenchmarkObservations;
+  /** Compact bounded trace summary derived for the judge (never saved in records). */
+  traceSummary?: BenchmarkTraceSummary;
   /** Target role identity (no prompt text or paths); absent for offline callers. */
   target?: BenchmarkTargetIdentity;
   inputTruncated: boolean;
@@ -115,12 +118,15 @@ export function buildJudgeInstruction(request: BenchmarkJudgeRequest): string {
     ? "{}"
     : JSON.stringify(request.observations);
   const target = request.target === undefined ? "" : `\nTarget: ${JSON.stringify(request.target)}`;
+  const traceSummary = request.traceSummary === undefined
+    ? ""
+    : `\nTrace summary: ${JSON.stringify(request.traceSummary)}`;
   return `${JUDGE_INSTRUCTION_HEAD}
 Rubric: ${request.rubric}${target}
 Task: ${request.taskTurns.join("\n---\n")}
 Final response: ${request.output}
 Workspace changes: ${request.workspaceSummary ?? "not included"}
-Observed execution: ${observations}`;
+Observed execution: ${observations}${traceSummary}`;
 }
 
 /** Extract one JSON value using the documented text/fenced-block rule. */

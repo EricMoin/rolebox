@@ -1,9 +1,9 @@
 import { compositeRoleDigest, sha256Hex } from "../../../src/benchmark/digest.ts";
+import type { BenchmarkObservations } from "../../../src/benchmark/observations.ts";
 import type {
   BenchmarkAssertionEvidence,
   BenchmarkCandidateRecord,
   BenchmarkJudgeEvidence,
-  BenchmarkObservations,
   BenchmarkRunRecord,
   BenchmarkScheduleMode,
   BenchmarkTrial,
@@ -39,16 +39,14 @@ export function completedResult(overrides: Partial<BenchmarkWorkerResult> = {}):
   };
 }
 
-export function observations(overrides: Partial<BenchmarkObservations> = {}): BenchmarkObservations {
+function commonObservationSections(): Omit<BenchmarkObservations, "version" | "graphs" | "sessions" | "fileEvents" | "trace"> {
   return {
-    version: 1,
     turns: { count: 1, completed: 1 },
     tools: { total: 0, errors: 0, byName: {} },
     team: {
       reported: false, teams: 0, members: 0, peerSessions: 0, events: 0,
       peerMessages: 0, turns: 0, deliveries: 0, errors: 0,
     },
-    graphs: [],
     loops: [],
     memory: { available: false, total: 0, byScope: {} },
     functions: { active: [], sessions: 0, states: {} },
@@ -56,6 +54,22 @@ export function observations(overrides: Partial<BenchmarkObservations> = {}): Be
     subagents: { sessions: 0, graphNodes: 0, teamMembers: 0 },
     skills: { loaded: [] },
     references: { loaded: [] },
+  };
+}
+
+/** A complete current-schema observation tree with empty graph and trace sections by default. */
+export function observations(overrides: Partial<BenchmarkObservations> = {}): BenchmarkObservations {
+  return {
+    version: 3,
+    ...commonObservationSections(),
+    graphs: [],
+    sessions: [],
+    fileEvents: [],
+    trace: {
+      sources: { fsObserved: false, subagentStart: false, sessionCreated: false, graphOrigin: false },
+      sessions: { total: 0, stored: 0 },
+      fileEvents: { total: 0, stored: 0 },
+    },
     ...overrides,
   };
 }
