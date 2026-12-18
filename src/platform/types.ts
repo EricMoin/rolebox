@@ -25,6 +25,32 @@ export interface CanonicalFileObservation {
   readonly kind: "present" | "absent";
 }
 
+/** Which role-asset family a loader attempted to load. */
+export type CanonicalAssetKind = "skill" | "reference";
+
+/**
+ * Structured failure category of an asset load attempt. Never a raw error
+ * message: the host and the observation tree only ever see this closed enum.
+ */
+export type CanonicalAssetLoadError =
+  | "not-found" | "unreadable" | "no-roles" | "no-active-role" | "denied"
+  | "invalid-name" | "invalid-arguments" | "cancelled" | "unavailable"
+  | "invalid-output" | "tool-error" | "unknown";
+
+/**
+ * One structured asset-load attempt a tool really performed.
+ *
+ * Only the requested asset name (an identifier, never content), its kind and
+ * whether the real load succeeded with an optional closed-enum error are
+ * reported. Never skill/reference content, paths, arguments or error text.
+ */
+export interface CanonicalAssetLoadObservation {
+  readonly kind: CanonicalAssetKind;
+  readonly name: string;
+  readonly ok: boolean;
+  readonly error?: CanonicalAssetLoadError;
+}
+
 /**
  * Context provided to a tool's execute function.
  * Platform adapters map their native context to this shape.
@@ -56,6 +82,14 @@ export type CanonicalToolContext = {
    * never change the tool result.
    */
   observeFile?(event: CanonicalFileObservation): Promise<void> | void;
+  /**
+   * Optional host-provided observation seam for real role-asset load attempts
+   * (skill/reference loaders). The DSH adapter installs it so the structured
+   * outcome can be attached to the tool result; every other host leaves it
+   * undefined and the tools behave exactly as before. Errors from the port are
+   * swallowed by the tool and never change the tool result.
+   */
+  observeAssetLoad?(event: CanonicalAssetLoadObservation): Promise<void> | void;
 };
 
 /**

@@ -27,6 +27,7 @@ import type {
   DshToolCallView,
   DshToolResultView,
 } from "./tool-types.ts";
+import { extractAssetLoadMeta } from "./asset-load-observation.ts";
 
 /** dsh requires lossless JSON even when a result has no display metadata. */
 function displayMetaFromValue(
@@ -193,8 +194,16 @@ export const DSH_TOOL_PRESENTATION: Readonly<Record<string, DshToolPresentation>
   web_read: { presentCall: presentFetchCall, isConcurrencySafe: () => true },
   asset_search: { presentCall: presentSearchCall, isConcurrencySafe: () => true },
   reference_search: { presentCall: presentSearchCall, isConcurrencySafe: () => true },
+  // Asset loaders project ONLY the whitelisted structured load outcome
+  // (`{ assetLoad: { kind, name, ok, error? } }`) into durable tool metadata;
+  // the model-visible result text and the canonical result value are unchanged.
   load_reference: {
     presentCall: args => ({ card: "generic", title: `Load reference ${(args as { name?: string } | undefined)?.name ?? ""}`, kind: "read" }),
+    presentationMeta: (_args, value) => extractAssetLoadMeta(value),
+    isConcurrencySafe: () => true,
+  },
+  load_role_skill: {
+    presentationMeta: (_args, value) => extractAssetLoadMeta(value),
     isConcurrencySafe: () => true,
   },
   // These two already attach their own display metadata (`title`/`metadata`) to

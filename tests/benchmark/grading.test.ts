@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { gradeBenchmarkResult, gradeBenchmarkTrial, selectDrivenOutput } from "../../src/benchmark/grading.ts";
 import { BenchmarkJudgeTransportError, type BenchmarkJudgeRequest, type BenchmarkJudgeResponse, type BenchmarkJudgeTransport } from "../../src/benchmark/judge.ts";
 import { sha256Hex } from "../../src/benchmark/digest.ts";
+import { buildBenchmarkTraceEvidence, isTraceEvidenceTruncated } from "../../src/benchmark/trace-evidence.ts";
 import type {
   BenchmarkAssertion,
   BenchmarkCase,
@@ -480,6 +481,118 @@ describe("benchmark trace query grading and judge trace summary payloads", () =>
       truncated: { observations: false, sessions: false, graphs: false, detail: false },
     });
     expect(JSON.stringify(captured!.traceSummary).length).toBeLessThanOrEqual(4_096);
+  });
+
+  it("attaches derived trace evidence only when observations exist and never persists it", async () => {
+    let withObservations: BenchmarkJudgeRequest | undefined;
+    const observedGrade = await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), completedResult({ observations: observations() }), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { withObservations = request; return judgeResponse(); },
+    });
+    expect(withObservations!.traceEvidence).toEqual(buildBenchmarkTraceEvidence(observations()));
+    expect(withObservations!.traceEvidence).toMatchObject({
+      version: 1, complete: true,
+      graphs: { total: 0, shown: 0, complete: true, entries: [] },
+      writes: { complete: true, totalEvents: 0, storedEvents: 0, sessions: [] },
+      truncated: { assets: false, graphs: false, writes: false, timing: false, detail: false },
+    });
+    expect("assets" in withObservations!.traceEvidence!).toBe(false);
+    expect(isTraceEvidenceTruncated(withObservations!.traceEvidence!)).toBe(false);
+    expect(withObservations!.traceSummary).toBeDefined();
+    expect(withObservations!.inputTruncated).toBe(false);
+    expect(observedGrade.verdict).toBe("pass");
+    expect(JSON.stringify(observedGrade)).not.toContain("traceEvidence");
+
+    let withoutObservations: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), completedResult(), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { withoutObservations = request; return judgeResponse(); },
+    });
+    expect(withoutObservations!.traceSummary).toBeUndefined();
+    expect(withoutObservations!.traceEvidence).toBeUndefined();
+    expect("traceEvidence" in withoutObservations!).toBe(false);
+    expect("traceSummary" in withoutObservations!).toBe(false);
+  });
+
+  it("keeps trace evidence complete when oversized raw observations are omitted", async () => {
+    const longName = (prefix: string) => prefix + "x".repeat(200 - prefix.length);
+    const oversized = observations({
+      sessions: Array.from({ length: 8 }, (_, index) => primarySession({
+        session: longName(`s${index}`),
+        parent: index === 0 ? null : longName("p0"),
+        primary: index === 0,
+        kind: index === 0 ? "primary" : "subagent",
+        relation: index === 0 ? "primary" : "descendant",
+        tools: {
+          total: 100,
+          errors: 1,
+          byName: Object.fromEntries(Array.from({ length: 32 }, (_, tool) => [longName(`tool${tool}`), 1])),
+        },
+      })),
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 8, stored: 8 },
+        fileEvents: { total: 0, stored: 0 },
+      },
+    });
+    expect(JSON.stringify(oversized).length).toBeGreaterThan(8_192);
+    let captured: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), completedResult({ observations: oversized }), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+    });
+    expect(captured!.observations).toBeUndefined();
+    expect(captured!.inputTruncated).toBe(true);
+    expect(captured!.traceSummary).toBeDefined();
+    expect(captured!.traceSummary!.truncated.sessions).toBe(true);
+    expect(captured!.traceEvidence).toEqual(buildBenchmarkTraceEvidence(oversized));
+    expect(captured!.traceEvidence!.complete).toBe(true);
+    expect(captured!.traceEvidence!.primary).not.toBeNull();
+    expect(isTraceEvidenceTruncated(captured!.traceEvidence!)).toBe(false);
+  });
+
+  it("marks inputTruncated when trace evidence alone is truncated on a small raw tree", async () => {
+    const small = observations({
+      graphs: [{
+        id: "wide", phase: "complete", attempts: 1, loops: 0,
+        nodes: Array.from({ length: 13 }, (_, index) => ({
+          id: `n${index}`, agent: "agent", status: "settled" as const,
+        })),
+        edges: [], loopGroups: [], terminalOutcomes: [],
+      }],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+        sessions: { total: 0, stored: 0 },
+        fileEvents: { total: 0, stored: 0 },
+      },
+    });
+    expect(JSON.stringify(small).length).toBeLessThan(8_192);
+    let captured: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), completedResult({ observations: small }), {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+    });
+    expect(captured!.observations).toBeDefined();
+    expect(captured!.traceSummary).toBeDefined();
+    expect(captured!.traceSummary!.truncated).toMatchObject({
+      sessions: false, graphs: false, detail: false, observations: false,
+    });
+    expect(captured!.traceEvidence).toEqual(buildBenchmarkTraceEvidence(small));
+    expect(captured!.traceEvidence!.graphs.entries[0]).toMatchObject({
+      nodesTotal: 13, nodesTruncated: true,
+    });
+    expect(captured!.traceEvidence!.graphs.complete).toBe(false);
+    expect(captured!.traceEvidence!.truncated.graphs).toBe(true);
+    expect(isTraceEvidenceTruncated(captured!.traceEvidence!)).toBe(true);
+    expect(captured!.inputTruncated).toBe(true);
   });
 });
 
@@ -1168,5 +1281,147 @@ describe("benchmark final reply and target evidence grading", () => {
     });
     expect(omitted!.workspaceSummary).toBeUndefined();
     expect(omittedGrade.assertions[0]!.judge?.workspace).toBeUndefined();
+  });
+});
+
+describe("benchmark asset-load telemetry grading", () => {
+  function primarySession() {
+    return {
+      session: "primary-session", parent: null, primary: true, kind: "primary" as const, relation: "primary" as const,
+      roleId: "fixture", roleSource: "primary-role" as const, agent: "fixture", agentSource: "primary-role" as const,
+      lineageSource: "primary" as const,
+      tools: { total: 1, errors: 0, byName: { load_role_skill: 1 } },
+      files: { reads: 0, writes: 1, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+    };
+  }
+
+  function assetEvent(name: string, overrides: Record<string, unknown> = {}) {
+    return {
+      seq: 1, at: 1,
+      actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" as const },
+      tool: "load_role_skill", loader: "role-skill" as const, kind: "skill" as const,
+      name, success: true, turn: 1, step: 0,
+      beforeFirstWrite: true, beforeFirstWriteInTurn: true, beforeFirstGraphDeclare: false,
+      ...overrides,
+    };
+  }
+
+  function assetObservations(options: {
+    events?: Array<ReturnType<typeof assetEvent>>;
+    sessions?: Array<ReturnType<typeof primarySession>>;
+    assetTotal?: number;
+    storedTotal?: number;
+  } = {}) {
+    const events = options.events ?? [assetEvent("fixture-note")];
+    const sessions = options.sessions ?? [primarySession()];
+    return observations({
+      sessions,
+      assetEvents: events as never,
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: false, graphOrigin: true, assetEvents: true },
+        sessions: { total: sessions.length, stored: sessions.length },
+        fileEvents: { total: 0, stored: 0 },
+        assetEvents: { total: options.assetTotal ?? events.length, stored: options.storedTotal ?? events.length },
+      } as never,
+    });
+  }
+
+  it("grades assetEvents queries and sends asset telemetry in the judge payload", async () => {
+    const source = completedResult({ observations: assetObservations() });
+    const passing = await gradeBenchmarkTrial(caseWith(
+      { kind: "observed", selector: "assetEvents", where: [
+        { field: "kind", equals: "skill" },
+        { field: "success", equals: true },
+        { field: "actor.session", equalsTarget: "session" },
+        { field: "beforeFirstWrite", equals: true },
+      ], gte: 1 },
+    ), source);
+    expect(passing.verdict).toBe("pass");
+    expect(passing.assertions[0]).toMatchObject({
+      kind: "observed", passed: true,
+      observed: { selector: "assetEvents", actual: 1, truncated: false },
+    });
+    const failing = await gradeBenchmarkTrial(caseWith(
+      { kind: "observed", selector: "assetEvents", where: [
+        { field: "kind", equals: "skill" }, { field: "success", equals: false },
+      ], gte: 1 },
+    ), source);
+    expect(failing.verdict).toBe("fail");
+    expect(failing.assertions[0]).toMatchObject({
+      kind: "observed", passed: false,
+      observed: { selector: "assetEvents", actual: 0, truncated: false },
+    });
+
+    let captured: BenchmarkJudgeRequest | undefined;
+    const graded = await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), source, {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+    });
+    expect(graded.verdict).toBe("pass");
+    expect(captured!.observations).toBeDefined();
+    expect(captured!.inputTruncated).toBe(false);
+    const summary = captured!.traceSummary!;
+    expect(summary.sources.assetEvents).toBe(true);
+    expect(summary.sessions[0]!.assets).toMatchObject({
+      attempts: 1, ok: 1, failed: 0,
+      skills: ["fixture-note"],
+      beforeFirstWrite: 1, beforeFirstWriteInTurn: 1, beforeFirstGraphDeclare: 0,
+      truncated: false,
+    });
+    expect(summary.assets).toMatchObject({
+      attempts: 1, ok: 1, failed: 0,
+      beforeFirstWrite: 1, sessionsWithAttempts: 1, sessionsWithSuccess: 1, truncated: false,
+    });
+    expect(summary.truncated).toMatchObject({ observations: false, sessions: false, graphs: false, detail: false, assets: false });
+    expect(JSON.stringify(summary).length).toBeLessThanOrEqual(4_096);
+    expect(JSON.stringify(summary)).not.toContain("fixture-note\"}\"");
+  });
+
+  it("marks inputTruncated when asset capacity or per-session name lists truncate", async () => {
+    // Capacity overflow makes the raw observations still fit (< 8 KiB) while
+    // the asset section is a retained-prefix lower bound.
+    const overflowed = completedResult({
+      observations: assetObservations({
+        events: [assetEvent("fixture-note"), assetEvent("other-skill", { seq: 2 })],
+        assetTotal: 300,
+        storedTotal: 2,
+      }),
+    });
+    expect(JSON.stringify(overflowed.observations).length).toBeLessThan(8_192);
+    let captured: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), overflowed, {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+    });
+    expect(captured!.inputTruncated).toBe(true);
+    expect(captured!.observations).toBeDefined();
+    expect(captured!.traceSummary!.truncated).toMatchObject({ observations: true, assets: true });
+    expect(captured!.traceSummary!.assets).toMatchObject({ attempts: 300, ok: 2, truncated: true });
+    expect(JSON.stringify(captured!.traceSummary).length).toBeLessThanOrEqual(4_096);
+
+    // Five distinct success names in one session hit the per-session list cap:
+    // that is asset truncation and must reach the judge as inputTruncated.
+    const listCapped = completedResult({
+      observations: assetObservations({
+        events: ["s1", "s2", "s3", "s4", "s5"].map((name, index) => assetEvent(name, { seq: index + 1 })),
+      }),
+    });
+    expect(JSON.stringify(listCapped.observations).length).toBeLessThan(8_192);
+    let capped: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith(
+      { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false },
+    ), listCapped, {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { capped = request; return judgeResponse(); },
+    });
+    expect(capped!.traceSummary!.sessions[0]!.assets).toMatchObject({
+      attempts: 5, ok: 5, skills: ["s1", "s2", "s3", "s4"], truncated: true,
+    });
+    expect(capped!.traceSummary!.truncated.assets).toBe(true);
+    expect(capped!.inputTruncated).toBe(true);
   });
 });

@@ -12,7 +12,7 @@ import type { BenchmarkObservations } from "./observations.ts";
 export const OBSERVED_ROOTS: ReadonlySet<string> = new Set([
   "turns", "tools", "team", "graphs", "loops", "memory", "functions",
   "hooks", "subagents", "skills", "references", "interactions",
-  "sessions", "fileEvents", "trace",
+  "sessions", "fileEvents", "assetEvents", "trace",
 ]);
 
 const RESERVED_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
@@ -348,6 +348,19 @@ function evaluateQuery(assertion: ObservedAssertionInput, observations: Benchmar
       matched += 1;
     }
   }
+  // A count over a capped event stream is a lower bound: the stored array is
+  // only the retained prefix, and trace.<root>.total counts every capture.
+  let streamTruncated = false;
+  try {
+    const segments = parseObservedSelector(assertion.selector);
+    const root = typeof segments[0] === "string" ? segments[0] : "";
+    const counts = root === "fileEvents"
+      ? observations.trace.fileEvents
+      : root === "assetEvents"
+        ? observations.trace.assetEvents
+        : undefined;
+    if (counts !== undefined && counts.total > counts.stored) streamTruncated = true;
+  } catch { /* the selector already resolved above */ }
   const total = resolution.value.length;
   let passed = false;
   if (Object.hasOwn(assertion, "equals")) {
@@ -365,8 +378,9 @@ function evaluateQuery(assertion: ObservedAssertionInput, observations: Benchmar
   return {
     passed,
     actual: matched,
-    truncated: false,
-    detail: `The observed query matched ${matched} of ${total} elements; the comparator ${passed ? "was satisfied" : "did not satisfy"}.`,
+    truncated: streamTruncated,
+    detail: `The observed query matched ${matched} of ${total} elements; the comparator ${passed ? "was satisfied" : "did not satisfy"}.`
+      + (streamTruncated ? " The event stream was truncated, so this count is a lower bound over the retained prefix." : ""),
   };
 }
 

@@ -784,6 +784,345 @@ export async function apply(ctx, config) {
         for (const event of textEvents("Awaiting graph completion")) yield event;
         return;
       }
+      if (config.mode === "asset-native-write") {
+        // No subagents in the fixture role so the root role's skills stay in
+        // the real native skill catalog; load the skill, then write a file.
+        const steps = [
+          ["skill", { name: "fixture-note" }],
+          ["write", { file_path: "src/native-asset.ts", content: "export const nativeAsset = true;\n" }],
+        ];
+        const stepIndex = toolResultCount(options.messages);
+        if (stepIndex < steps.length) {
+          const [name, args] = steps[stepIndex];
+          for (const event of toolCallEvents(name, args)) yield event;
+          return;
+        }
+        for (const event of textEvents("ASSET_NATIVE_WRITE_DONE")) yield event;
+        return;
+      }
+      if (config.mode.startsWith("trace-asset-")) {
+        // Real asset loaders (native skill + rolebox loaders) driven through
+        // the real DSH host; every tool call is a real host tool result.
+        const emit = (name, args) => [
+          { type: "block-start", index: 0, blockType: "tool-call" },
+          { type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name, arguments: JSON.stringify(args) } },
+          { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } },
+          { type: "finish", reason: { kind: "tool-calls" } },
+        ];
+        const text = reply => [
+          { type: "block-start", index: 0, blockType: "text" },
+          { type: "block-end", index: 0, block: { type: "text", text: reply } },
+          { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } },
+          { type: "finish", reason: { kind: "stop" } },
+        ];
+        const history = JSON.stringify(options.messages);
+        const promptText = messageText(options.messages);
+        const isPrimary = options.sessionId?.startsWith("benchmark-") ?? false;
+        const drivenTurn = Math.max(1, (options.messages ?? []).filter(message => message.role === "user").length - 1);
+        const graphId = promptText.match(/graph_id:\s+([^\s]+)/)?.[1];
+        const nodeId = promptText.match(/node_id:\s+([^\s]+)/)?.[1];
+        const credential = promptText.match(/credential:\s+([^\s]+)/)?.[1];
+        const step = toolResultCount(options.messages);
+        if (config.mode === "trace-asset-primary") {
+          const steps = [
+            ["load_role_skill", { name: "fixture-note" }],
+            ["load_reference", { name: "guide" }],
+            ["load_reference", { name: "missing-ref" }],
+            ["write", { file_path: "src/asset.ts", content: "export const asset = 1;\n" }],
+          ];
+          if (step < steps.length) {
+            const [name, args] = steps[step];
+            for (const event of emit(name, args)) yield event;
+            return;
+          }
+          for (const event of text("TRACE_ASSET_PRIMARY_DONE")) yield event;
+          return;
+        }
+        if (config.mode === "trace-asset-late") {
+          const steps = [
+            ["read", { file_path: "src/late.ts" }],
+            ["edit", { file_path: "src/late.ts", old_string: "late = 1", new_string: "late = 2" }],
+            ["load_reference", { name: "guide" }],
+          ];
+          if (step < steps.length) {
+            const [name, args] = steps[step];
+            for (const event of emit(name, args)) yield event;
+            return;
+          }
+          for (const event of text("TRACE_ASSET_LATE_DONE")) yield event;
+          return;
+        }
+        if (config.mode === "trace-asset-multiturn") {
+          if (drivenTurn === 1) {
+            if (step === 0) {
+              for (const event of emit("write", { file_path: "src/multi-one.ts", content: "export const multiOne = true;\n" })) yield event;
+              return;
+            }
+            for (const event of text("TURN_ONE_DONE")) yield event;
+            return;
+          }
+          if (step === 1) {
+            for (const event of emit("load_reference", { name: "guide" })) yield event;
+            return;
+          }
+          if (step === 2) {
+            for (const event of emit("write", { file_path: "src/multi-two.ts", content: "export const multiTwo = true;\n" })) yield event;
+            return;
+          }
+          for (const event of text("TRACE_ASSET_MULTITURN_DONE")) yield event;
+          return;
+        }
+        if (config.mode === "trace-asset-graph") {
+          if (!isPrimary && graphId && nodeId) {
+            if (nodeId === "produce") {
+              const steps = [
+                ["load_role_skill", { name: "fixture-note" }],
+                ["load_reference", { name: "guide" }],
+                ["write", { file_path: "src/graph-asset.ts", content: "export const graphAsset = true;\n" }],
+              ];
+              if (step < steps.length) {
+                const [name, args] = steps[step];
+                for (const event of emit(name, args)) yield event;
+                return;
+              }
+              if (step === steps.length) {
+                for (const event of emit("graph_submit_outcome", {
+                  graph_id: graphId, node_id: nodeId, outcome_id: "done", credential, data: { marker: "produced" },
+                })) yield event;
+                return;
+              }
+              for (const event of text("ASSET_WORKER_DONE")) yield event;
+              return;
+            }
+            for (const event of text("ASSET_WORKER_IDLE")) yield event;
+            return;
+          }
+          if (step === 0) {
+            for (const event of emit("load_reference", { name: "guide" })) yield event;
+            return;
+          }
+          if (step === 1) {
+            for (const event of emit("graph_declare", {
+              graph_id: "benchmark.trace.asset.graph",
+              declaration: {
+                version: 3,
+                name: "benchmark.trace.asset.graph",
+                nodes: [{
+                  id: "produce", agent: "fixture--worker",
+                  prompt: "Load the fixture assets and write the fixture file.", outcomes: [{ id: "done" }],
+                }],
+                edges: [],
+              },
+            })) yield event;
+            return;
+          }
+          if (promptText.includes("[GRAPH COMPLETE]")) {
+            for (const event of text("TRACE_ASSET_GRAPH_FINAL")) yield event;
+            return;
+          }
+          for (const event of text("Awaiting graph completion")) yield event;
+          return;
+        }
+        if (config.mode === "trace-asset-nested") {
+          if (!isPrimary && graphId && nodeId) {
+            if (nodeId === "worker") {
+              if (step === 0) {
+                for (const event of emit("load_role_skill", { name: "fixture-note" })) yield event;
+                return;
+              }
+              if (step === 1) {
+                for (const event of emit("graph_declare", {
+                  graph_id: "benchmark.trace.asset.nested.inner",
+                  declaration: {
+                    version: 3,
+                    name: "benchmark.trace.asset.nested.inner",
+                    nodes: [{
+                      id: "deep", agent: "fixture--worker--deep",
+                      prompt: "Load the nested reference and write the nested fixture file.", outcomes: [{ id: "done" }],
+                    }],
+                    edges: [],
+                  },
+                })) yield event;
+                return;
+              }
+              if (step === 2) {
+                for (const event of emit("graph_wait", { graph_id: "benchmark.trace.asset.nested.inner", timeout_ms: 20_000 })) yield event;
+                return;
+              }
+              if (step === 3) {
+                for (const event of emit("graph_submit_outcome", {
+                  graph_id: graphId, node_id: nodeId, outcome_id: "done", credential, data: { marker: "worker" },
+                })) yield event;
+                return;
+              }
+              for (const event of text("ASSET_OUTER_WORKER_DONE")) yield event;
+              return;
+            }
+            if (nodeId === "deep") {
+              if (step === 0) {
+                for (const event of emit("load_reference", { name: "guide" })) yield event;
+                return;
+              }
+              if (step === 1) {
+                for (const event of emit("write", { file_path: "src/nested-asset.ts", content: "export const nestedAsset = true;\n" })) yield event;
+                return;
+              }
+              if (step === 2) {
+                for (const event of emit("graph_submit_outcome", {
+                  graph_id: graphId, node_id: nodeId, outcome_id: "done", credential, data: { marker: "deep" },
+                })) yield event;
+                return;
+              }
+              for (const event of text("ASSET_DEEP_WORKER_DONE")) yield event;
+              return;
+            }
+            for (const event of text("ASSET_WORKER_IDLE")) yield event;
+            return;
+          }
+          if (step === 0) {
+            for (const event of emit("graph_declare", {
+              graph_id: "benchmark.trace.asset.nested",
+              declaration: {
+                version: 3,
+                name: "benchmark.trace.asset.nested",
+                nodes: [{
+                  id: "worker", agent: "fixture--worker",
+                  prompt: "Load a skill, delegate a nested graph, and wait.", outcomes: [{ id: "done" }],
+                }],
+                edges: [],
+              },
+            })) yield event;
+            return;
+          }
+          if (promptText.includes("[GRAPH COMPLETE]")) {
+            for (const event of text("TRACE_ASSET_NESTED_FINAL")) yield event;
+            return;
+          }
+          for (const event of text("Awaiting graph completion")) yield event;
+          return;
+        }
+        if (config.mode === "trace-asset-declare") {
+          if (!isPrimary && graphId && nodeId) {
+            if (step === 0) {
+              for (const event of emit("graph_submit_outcome", {
+                graph_id: graphId, node_id: nodeId, outcome_id: "done", credential, data: { marker: "produced" },
+              })) yield event;
+              return;
+            }
+            for (const event of text("ASSET_DECLARE_WORKER_DONE")) yield event;
+            return;
+          }
+          if (drivenTurn === 1) {
+            if (step === 0) {
+              for (const event of emit("load_reference", { name: "guide" })) yield event;
+              return;
+            }
+            if (step === 1) {
+              for (const event of emit("graph_declare", {
+                graph_id: "benchmark.trace.asset.declare",
+                declaration: {
+                  version: 3,
+                  name: "benchmark.trace.asset.declare",
+                  nodes: [{
+                    id: "produce", agent: "fixture--worker",
+                    prompt: "Submit the declared graph outcome.", outcomes: [{ id: "done" }],
+                  }],
+                  edges: [],
+                },
+              })) yield event;
+              return;
+            }
+            for (const event of text("AWAITING_DECLARE_GRAPH")) yield event;
+            return;
+          }
+          const loadCalls = (history.match(/"name":"load_reference"/g) ?? []).length;
+          if (loadCalls < 2) {
+            for (const event of emit("load_reference", { name: "second" })) yield event;
+            return;
+          }
+          for (const event of text("TRACE_ASSET_DECLARE_DONE")) yield event;
+          return;
+        }
+        if (config.mode === "trace-asset-failure") {
+          const steps = [
+            ["skill", { name: "missing-native-skill" }],
+            ["load_role_skill", { name: "missing-role-skill" }],
+            ["load_reference", { name: "missing-ref" }],
+            ["load_reference", { name: "" }],
+          ];
+          if (step < steps.length) {
+            const [name, args] = steps[step];
+            for (const event of emit(name, args)) yield event;
+            return;
+          }
+          for (const event of text("TRACE_ASSET_FAILURE_DONE")) yield event;
+          return;
+        }
+        if (config.mode === "trace-asset-slash") {
+          for (const event of text("TRACE_ASSET_SLASH_DONE")) yield event;
+          return;
+        }
+        if (config.mode === "trace-asset-team") {
+          const teamId = teamIdFromMessages(options.messages);
+          if (!isPrimary) {
+            if (!history.includes('"name":"load_reference"')) {
+              for (const event of emit("load_reference", { name: "peer-guide" })) yield event;
+              return;
+            }
+            if (!history.includes('"name":"write"')) {
+              for (const event of emit("write", { file_path: "src/peer.ts", content: "export const peer = true;\n" })) yield event;
+              return;
+            }
+            if (!history.includes('"name":"team_status"')) {
+              for (const event of emit("team_status", {})) yield event;
+              return;
+            }
+            if (!history.includes('"name":"team_send_event"')) {
+              for (const event of emit("team_send_event", { team_id: teamId, kind: "message", content: "PEER_OK" })) yield event;
+              return;
+            }
+            for (const event of text("PEER_DONE")) yield event;
+            return;
+          }
+          if (!history.includes('"name":"team_create"')) {
+            for (const event of emit("team_create", { name: "Benchmark team", goal: "Collect one peer asset message." })) yield event;
+            return;
+          }
+          if (!history.includes('"name":"team_add"')) {
+            for (const event of emit("team_add", { team_id: teamId, role_id: "reviewer" })) yield event;
+            return;
+          }
+          if (!history.includes('"name":"team_send_event"')) {
+            for (const event of emit("team_send_event", { team_id: teamId, kind: "message", content: "Please review." })) yield event;
+            return;
+          }
+          if (drivenTurn === 1) {
+            if (!history.includes('"name":"write"')) {
+              for (const event of emit("write", { file_path: "src/primary.ts", content: "export const primary = true;\n" })) yield event;
+              return;
+            }
+            for (const event of text("TEAM_STARTED")) yield event;
+            return;
+          }
+          if (!history.includes('"name":"load_reference"')) {
+            for (const event of emit("load_reference", { name: "guide" })) yield event;
+            return;
+          }
+          const statusCalls = (history.match(/"name":"team_status"/g) ?? []).length;
+          if (statusCalls < drivenTurn) {
+            for (const event of emit("team_status", { team_id: teamId })) yield event;
+            return;
+          }
+          if (promptText.includes("PEER_OK")) {
+            for (const event of text("TEAM_DONE")) yield event;
+            return;
+          }
+          for (const event of text("TEAM_WAITING")) yield event;
+          return;
+        }
+        for (const event of text("UNKNOWN_ASSET_MODE")) yield event;
+        return;
+      }
       if (config.mode === "trace-hashline") {
         // Real hashline tools through the real DSH host: read, repeat read,
         // anchored edit, native read, repeat read, native edit, changed read,

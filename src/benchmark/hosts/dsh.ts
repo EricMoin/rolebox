@@ -146,7 +146,7 @@ interface DshRunState {
   /** Bounded real-event trace capture (sessions, tool counters, file events). */
   trace: DshTraceRecorder;
   /** Which trace listener sources attached successfully on this host. */
-  traceSources: { fsObserved: boolean; subagentStart: boolean; sessionCreated: boolean };
+  traceSources: { fsObserved: boolean; subagentStart: boolean; sessionCreated: boolean; assetEvents: boolean };
 }
 
 function createDshRunState(request: BenchmarkWorkerRequest, started: number): DshRunState {
@@ -188,7 +188,7 @@ function createDshRunState(request: BenchmarkWorkerRequest, started: number): Ds
     phase: "boot",
     lastActivityAt: started,
     trace: createDshTraceRecorder({ workspace: request.workspace, startedAt: started }),
-    traceSources: { fsObserved: false, subagentStart: false, sessionCreated: false },
+    traceSources: { fsObserved: false, subagentStart: false, sessionCreated: false, assetEvents: false },
     ...(request.stopWhen ? { stopWhen: request.stopWhen } : {}),
   };
 }
@@ -407,8 +407,12 @@ function recordSkillOrReference(exec: DshToolExecutionLike, run: DshRunState): v
   if (!args || typeof args !== "object") return;
   const name = (args as Record<string, unknown>).name;
   if (typeof name !== "string" || !name) return;
-  if (exec.name === "skill" || exec.name === "load_role_skill") run.skills.add(name.slice(0, 200));
-  if (exec.name === "load_reference") run.references.add(name.slice(0, 200));
+  if (exec.name === "skill" || exec.name === "load_role_skill" || exec.name === "rb_load_role_skill") {
+    run.skills.add(name.slice(0, 200));
+  }
+  if (exec.name === "load_reference" || exec.name === "rb_load_reference") {
+    run.references.add(name.slice(0, 200));
+  }
 }
 
 type TraceSourceKey = "fsObserved" | "subagentStart" | "sessionCreated";
@@ -423,7 +427,10 @@ function attachTraceObserver(run: DshRunState, source: TraceSourceKey, register:
 }
 
 function attachObservers(ctx: DshHostContext, request: BenchmarkWorkerRequest, run: DshRunState): void {
-  const session = ctx.on("session/event", (sessionEvent, event) => handleSessionEvent(sessionEvent, event, run));
+  const session = ctx.on("session/event", (sessionEvent, event) => {
+    try { run.trace.recordSessionEvent(sessionEvent.id, event); } catch { /* evidence only */ }
+    handleSessionEvent(sessionEvent, event, run);
+  });
   if (session) run.listeners.push(session);
   const stream = ctx.on("llm/stream", (options, next) => interceptStream(options, next, request, run));
   if (stream) run.listeners.push(stream);
@@ -439,6 +446,9 @@ function attachObservers(ctx: DshHostContext, request: BenchmarkWorkerRequest, r
     try { run.trace.recordToolResult(exec, result); } catch { /* evidence only */ }
   });
   if (toolResult) run.listeners.push(toolResult);
+  // Asset-load evidence needs both real listener chains: session/event
+  // (turn/tool/call/result/user-message) and tools/result (completion + meta).
+  run.traceSources.assetEvents = Boolean(session) && Boolean(toolResult);
   const claimed = ctx.on("agent/inbox/claimed", (payload) => {
     if (payload.agent?.id !== run.sessionId) return;
     touch(run);

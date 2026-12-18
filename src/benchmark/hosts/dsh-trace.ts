@@ -18,17 +18,28 @@ import type {
   DshFsObservationLike,
   DshFsTargetLike,
   DshSessionCreatedLike,
+  DshSessionEventLike,
   DshSubagentRunInfoLike,
   DshToolExecutionLike,
 } from "./dsh-runtime.ts";
+import type { CanonicalAssetLoadError, CanonicalAssetKind } from "../../platform/types.ts";
+import {
+  assetLoadErrorFromToolCode,
+  assetLoaderKindOf,
+  normalizeAssetLoadName,
+  parseAssetLoadMeta,
+  parseAssetLoadValueDescriptor,
+} from "../../platform/adapters/dsh/tools/asset-load-observation.ts";
 
 const MAX_FILE_EVENTS = 256;
+const MAX_ASSET_EVENTS = 256;
 /** Latest mutation per path across all observed events (not just retained ones). */
 const MAX_FINAL_PATHS = 512;
 const MAX_SESSIONS = 512;
 const MAX_LABEL = 200;
 const MAX_AT = 2_147_483_647;
 const MAX_PENDING_CALLS = 512;
+const MAX_WRITE_TURNS = 256;
 const MAX_CATALOG_DEPTH = 16;
 
 export type DshTraceFileOp = "read" | "write" | "delete" | "other";
@@ -92,10 +103,36 @@ export interface DshTraceSessionEvidence {
   };
 }
 
+export type DshTraceAssetLoader =
+  | "native-skill" | "role-skill" | "role-reference" | "native-skill-invocation" | "unknown";
+export type DshTraceAssetKind = CanonicalAssetKind;
+export type DshTraceAssetError = CanonicalAssetLoadError;
+
+/** One safe asset-load attempt (identifier/enums/counters only; never content). */
+export interface DshTraceAssetEvent {
+  seq: number;
+  at: number;
+  session: string;
+  tool: string;
+  loader: DshTraceAssetLoader;
+  kind: DshTraceAssetKind;
+  name: string;
+  success: boolean;
+  error?: DshTraceAssetError;
+  turn?: number;
+  step?: number;
+  callSeq?: number;
+  sessionSeq?: number;
+  beforeFirstWrite?: boolean;
+  beforeFirstWriteInTurn?: boolean;
+  beforeFirstGraphDeclare?: boolean;
+}
+
 export interface DshTraceEvidenceSources {
   fsObserved: boolean;
   subagentStart: boolean;
   sessionCreated: boolean;
+  assetEvents?: boolean;
 }
 
 export interface DshTraceEvidence {
@@ -104,14 +141,25 @@ export interface DshTraceEvidence {
   sessionsTotal: number;
   fileEvents: DshTraceFileEvent[];
   fileEventsTotal: number;
+  assetEvents?: DshTraceAssetEvent[];
+  assetEventsTotal?: number;
+}
+
+export interface DshTraceToolResultLike {
+  isError?: unknown;
+  meta?: unknown;
+  value?: unknown;
+  error?: { info?: { name?: unknown; code?: unknown } };
 }
 
 export interface DshTraceRecorder {
   recordSessionCreated(session: DshSessionCreatedLike | undefined): void;
   recordSubagentStart(info: DshSubagentRunInfoLike | undefined): void;
+  /** Capture one real session-log event (all sessions, fail-soft). */
+  recordSessionEvent(sessionId: unknown, event: DshSessionEventLike | undefined): void;
   recordToolResult(
     exec: DshToolExecutionLike | undefined,
-    result: { isError?: unknown } | undefined,
+    result: DshTraceToolResultLike | undefined,
   ): void;
   recordFsObserved(
     target: DshFsTargetLike | undefined,
@@ -350,10 +398,30 @@ interface SessionState {
   totalTools: number;
   errorTools: number;
   byName: Map<string, number>;
+  currentTurn?: number;
+  currentStep?: number;
+  firstWriteOrder?: number;
+  firstWriteInTurn: Map<number, number>;
+  firstGraphDeclareOrder?: number;
 }
 
 interface StoredRawEvent extends DshTraceInputFileEvent {
   callId?: string;
+}
+
+interface StoredAssetEvent extends DshTraceAssetEvent {
+  /** Trial-monotonic capture order used only to derive the before-* flags. */
+  order: number;
+  callId?: string;
+}
+
+interface PendingSessionCall {
+  name: string;
+  turn?: number;
+  step?: number;
+  callSeq?: number;
+  requestedName?: string;
+  invalidArguments: boolean;
 }
 
 export interface DshTraceRecorderOptions {
@@ -368,22 +436,39 @@ export interface DshTraceEvidenceInput {
   fileEvents?: ReadonlyArray<DshTraceInputFileEvent>;
   finalMutations?: ReadonlyArray<DshTraceFinalMutation>;
   fileEventsTotal?: number;
+  assetEvents?: ReadonlyArray<DshTraceAssetEvent>;
+  assetEventsTotal?: number;
 }
 
 /** Pure assembly helper for tests and callers that already captured safe raw events. */
 export function buildTraceEvidence(input: DshTraceEvidenceInput): DshTraceEvidence {
   const sessions = Array.isArray(input.sessions) ? [...input.sessions] : [];
   const events = Array.isArray(input.fileEvents) ? input.fileEvents : [];
+  const assetTelemetry = input.sources?.assetEvents !== undefined
+    || input.assetEvents !== undefined
+    || typeof input.assetEventsTotal === "number";
+  const assetEvents = assetTelemetry
+    ? (Array.isArray(input.assetEvents) ? input.assetEvents.map(event => ({ ...event })) : [])
+    : undefined;
+  const assetEventsTotal = assetEvents === undefined
+    ? undefined
+    : Math.max(
+      typeof input.assetEventsTotal === "number" ? Math.trunc(input.assetEventsTotal) : 0,
+      assetEvents.length,
+    );
   return {
     sources: {
       fsObserved: input.sources?.fsObserved === true,
       subagentStart: input.sources?.subagentStart === true,
       sessionCreated: input.sources?.sessionCreated === true,
+      ...(assetTelemetry ? { assetEvents: true } : {}),
     },
     sessions,
     sessionsTotal: typeof input.sessionsTotal === "number" ? input.sessionsTotal : sessions.length,
     fileEvents: deriveReadFlags(events, input.finalMutations),
     fileEventsTotal: typeof input.fileEventsTotal === "number" ? input.fileEventsTotal : events.length,
+    ...(assetEvents !== undefined ? { assetEvents } : {}),
+    ...(assetEventsTotal !== undefined ? { assetEventsTotal } : {}),
   };
 }
 
@@ -398,6 +483,18 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
   const finalMutations = new Map<string, DshTraceFinalMutation>();
   let fileEventSeq = 0;
   const pendingByCallId = new Map<string, StoredRawEvent[]>();
+  // Trial-monotonic capture order shared by fs observations, asset-load
+  // completions, first graph_declare requests and slash skill injections.
+  let nextOrder = 1;
+  let assetEventSeq = 0;
+  let assetEventTotal = 0;
+  const assetEvents: StoredAssetEvent[] = [];
+  const assetEventByCall = new Map<string, StoredAssetEvent>();
+  // Calls already captured from `tools/result` (even when beyond the storage
+  // cap), so the durable `tool/result` event only backfills and never creates
+  // a duplicate capture.
+  const assetCapturedCalls = new Set<string>();
+  const pendingSessionCalls = new Map<string, PendingSessionCall>();
 
   const ensureSession = (sessionId: unknown): SessionState | undefined => {
     if (typeof sessionId !== "string" || sessionId.length === 0) return undefined;
@@ -413,9 +510,71 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
       totalTools: 0,
       errorTools: 0,
       byName: new Map(),
+      firstWriteInTurn: new Map(),
     };
     sessions.set(sessionId, state);
     return state;
+  };
+
+  const allocateOrder = (): number => nextOrder++;
+  const elapsedAt = (): number => {
+    const elapsed = Date.now() - startedAt;
+    return Math.min(MAX_AT, Math.max(0, Number.isFinite(elapsed) ? Math.trunc(elapsed) : 0));
+  };
+  const isCounter = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const sessionCallKey = (sessionId: string, callId: string): string => `${sessionId}\0${callId}`;
+  const canonicalToolName = (name: string): string => name.startsWith("rb_") ? name.slice(3) : name;
+
+  /** Exact published asset-loader identity for one tool name. */
+  const loaderInfoForTool = (
+    name: unknown,
+  ): { loader: DshTraceAssetLoader; kind: DshTraceAssetKind } | undefined => {
+    if (typeof name !== "string" || name.length === 0) return undefined;
+    if (name === "skill") return { loader: "native-skill", kind: "skill" };
+    const roleboxLoader = assetLoaderKindOf(name);
+    if (roleboxLoader !== undefined) return roleboxLoader;
+    return undefined;
+  };
+
+  /** Extract the requested asset name from raw (JSON string) or parsed args. */
+  const parseRequestedAssetName = (raw: unknown): { name: string; invalid: boolean } => {
+    let value: unknown = raw;
+    if (typeof raw === "string") {
+      try {
+        value = JSON.parse(raw);
+      } catch {
+        return { name: "unknown", invalid: true };
+      }
+    }
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      return { name: "unknown", invalid: true };
+    }
+    const record = value as Record<string, unknown>;
+    if (!Object.hasOwn(record, "name") || typeof record.name !== "string") {
+      return { name: "unknown", invalid: true };
+    }
+    const trimmed = record.name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
+    if (trimmed.length === 0) return { name: "unknown", invalid: true };
+    return { name: normalizeAssetLoadName(record.name), invalid: false };
+  };
+
+  /** Store one captured asset attempt (cap 256, total counts every capture). */
+  const storeAssetEvent = (event: StoredAssetEvent): StoredAssetEvent | undefined => {
+    assetEventSeq += 1;
+    assetEventTotal += 1;
+    const stored: StoredAssetEvent = { ...event, seq: assetEventSeq };
+    if (assetEvents.length >= MAX_ASSET_EVENTS) return undefined;
+    assetEvents.push(stored);
+    if (stored.callId !== undefined) {
+      assetEventByCall.set(sessionCallKey(stored.session, stored.callId), stored);
+      while (assetEventByCall.size > MAX_PENDING_CALLS) {
+        const oldest = assetEventByCall.keys().next().value;
+        if (oldest === undefined) break;
+        assetEventByCall.delete(oldest);
+      }
+    }
+    return stored;
   };
 
   const sessionIdOf = (exec: DshToolExecutionLike | undefined): string | undefined => {
@@ -468,17 +627,192 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
       } catch { /* fail-soft listener */ }
     },
 
+    recordSessionEvent(sessionId, event) {
+      try {
+        if (typeof sessionId !== "string" || sessionId.length === 0) return;
+        if (!event || typeof event !== "object") return;
+        const type = typeof event.type === "string" ? event.type : "";
+        const rawData = event.data;
+        const data = rawData !== null && typeof rawData === "object" && !Array.isArray(rawData)
+          ? rawData as Record<string, unknown>
+          : undefined;
+        if (data === undefined) return;
+        const state = ensureSession(sessionId);
+        const eventSeq = isCounter(event.seq) ? event.seq : undefined;
+        if (type === "turn/start") {
+          const turn = isCounter(data.turn) ? data.turn : undefined;
+          if (state && turn !== undefined) {
+            state.currentTurn = turn;
+            state.currentStep = undefined;
+          }
+          return;
+        }
+        if (type === "step/start") {
+          const turn = isCounter(data.turn) ? data.turn : undefined;
+          const step = isCounter(data.step) ? data.step : undefined;
+          if (state) {
+            if (turn !== undefined) state.currentTurn = turn;
+            if (step !== undefined) state.currentStep = step;
+          }
+          return;
+        }
+        if (type === "step/end" || type === "turn/end") {
+          if (state) state.currentStep = undefined;
+          return;
+        }
+        if (type === "tool/call") {
+          const name = typeof data.name === "string" && data.name.length > 0 ? data.name : "unknown";
+          const callId = typeof data.callId === "string" && data.callId.length > 0 ? data.callId : undefined;
+          const turn = isCounter(data.turn) ? data.turn : undefined;
+          const step = isCounter(data.step) ? data.step : undefined;
+          const loader = loaderInfoForTool(name);
+          const parsed = loader !== undefined ? parseRequestedAssetName(data.arguments) : undefined;
+          if (callId !== undefined) {
+            const key = sessionCallKey(sessionId, callId);
+            pendingSessionCalls.delete(key);
+            pendingSessionCalls.set(key, {
+              name,
+              ...(turn !== undefined ? { turn } : {}),
+              ...(step !== undefined ? { step } : {}),
+              ...(eventSeq !== undefined ? { callSeq: eventSeq } : {}),
+              ...(parsed !== undefined ? { requestedName: parsed.name } : {}),
+              invalidArguments: parsed?.invalid === true,
+            });
+            while (pendingSessionCalls.size > MAX_PENDING_CALLS) {
+              const oldest = pendingSessionCalls.keys().next().value;
+              if (oldest === undefined) break;
+              pendingSessionCalls.delete(oldest);
+            }
+          }
+          if (canonicalToolName(name) === "graph_declare"
+            && state && state.firstGraphDeclareOrder === undefined) {
+            state.firstGraphDeclareOrder = allocateOrder();
+          }
+          return;
+        }
+        if (type === "tool/result") {
+          const message = data.message !== null && typeof data.message === "object" && !Array.isArray(data.message)
+            ? data.message as Record<string, unknown>
+            : undefined;
+          const callId = message !== undefined
+            && typeof message.toolCallId === "string" && message.toolCallId.length > 0
+            ? message.toolCallId
+            : undefined;
+          if (callId === undefined) return;
+          const isError = message?.isError === true;
+          const turn = isCounter(data.turn) ? data.turn : undefined;
+          const step = isCounter(data.step) ? data.step : undefined;
+          const key = sessionCallKey(sessionId, callId);
+          const pending = pendingSessionCalls.get(key);
+          const existing = assetEventByCall.get(key);
+          if (existing !== undefined) {
+            if (eventSeq !== undefined && existing.sessionSeq === undefined) existing.sessionSeq = eventSeq;
+            if (existing.turn === undefined) {
+              const resolvedTurn = turn ?? pending?.turn;
+              if (resolvedTurn !== undefined) existing.turn = resolvedTurn;
+            }
+            if (existing.step === undefined) {
+              const resolvedStep = step ?? pending?.step;
+              if (resolvedStep !== undefined) existing.step = resolvedStep;
+            }
+            assetEventByCall.delete(key);
+            assetCapturedCalls.delete(key);
+            pendingSessionCalls.delete(key);
+            return;
+          }
+          if (assetCapturedCalls.has(key)) {
+            assetCapturedCalls.delete(key);
+            pendingSessionCalls.delete(key);
+            return;
+          }
+          const metaDescriptor = parseAssetLoadMeta(data.meta);
+          const pendingLoader = pending !== undefined ? loaderInfoForTool(pending.name) : undefined;
+          if (pendingLoader === undefined && metaDescriptor === undefined) {
+            pendingSessionCalls.delete(key);
+            return;
+          }
+          const loader: DshTraceAssetLoader = pendingLoader?.loader ?? "unknown";
+          const kind: DshTraceAssetKind = pendingLoader?.kind ?? metaDescriptor!.kind;
+          let name: string;
+          let success: boolean;
+          let error: DshTraceAssetError | undefined;
+          if (metaDescriptor !== undefined) {
+            name = metaDescriptor.name;
+            success = metaDescriptor.ok;
+            error = metaDescriptor.ok ? undefined : metaDescriptor.error;
+          } else if (pending?.invalidArguments === true) {
+            name = "unknown";
+            success = false;
+            error = "invalid-arguments";
+          } else {
+            name = pending?.requestedName ?? "unknown";
+            success = !isError;
+            if (!success) {
+              const errorInfo = data.error !== null && typeof data.error === "object" && !Array.isArray(data.error)
+                ? data.error as Record<string, unknown>
+                : undefined;
+              error = assetLoadErrorFromToolCode(errorInfo?.code);
+            }
+          }
+          const eventTurn = turn ?? pending?.turn;
+          const eventStep = step ?? pending?.step;
+          storeAssetEvent({
+            seq: 0,
+            at: elapsedAt(),
+            session: sessionId,
+            tool: pending?.name ?? "unknown",
+            loader,
+            kind,
+            name,
+            success,
+            ...(success ? {} : { error: error ?? "unknown" }),
+            ...(eventTurn !== undefined ? { turn: eventTurn } : {}),
+            ...(eventStep !== undefined ? { step: eventStep } : {}),
+            ...(pending?.callSeq !== undefined ? { callSeq: pending.callSeq } : {}),
+            ...(eventSeq !== undefined ? { sessionSeq: eventSeq } : {}),
+            order: allocateOrder(),
+            callId,
+          });
+          pendingSessionCalls.delete(key);
+          return;
+        }
+        if (type === "user/message") {
+          const source = data.source;
+          if (source === null || typeof source !== "object" || Array.isArray(source)) return;
+          const record = source as Record<string, unknown>;
+          if (record.kind !== "skill-invocation" || typeof record.name !== "string") return;
+          const trimmed = record.name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
+          if (trimmed.length === 0) return;
+          const order = allocateOrder();
+          storeAssetEvent({
+            seq: 0,
+            at: elapsedAt(),
+            session: sessionId,
+            tool: "skill-invocation",
+            loader: "native-skill-invocation",
+            kind: "skill",
+            name: normalizeAssetLoadName(record.name),
+            success: true,
+            ...(state?.currentTurn !== undefined ? { turn: state.currentTurn } : {}),
+            ...(state?.currentStep !== undefined ? { step: state.currentStep } : {}),
+            ...(eventSeq !== undefined ? { sessionSeq: eventSeq } : {}),
+            order,
+          });
+        }
+      } catch { /* fail-soft listener */ }
+    },
+
     recordToolResult(exec, result) {
       try {
         if (!exec || typeof exec !== "object") return;
         const sessionId = sessionIdOf(exec);
         const state = sessionId ? ensureSession(sessionId) : undefined;
         const isError = result?.isError === true;
+        const toolName = typeof exec.name === "string" && exec.name.length > 0 ? exec.name : "unknown";
         if (state) {
           state.totalTools += 1;
           if (isError) state.errorTools += 1;
-          const name = typeof exec.name === "string" && exec.name.length > 0 ? exec.name : "unknown";
-          state.byName.set(name, (state.byName.get(name) ?? 0) + 1);
+          state.byName.set(toolName, (state.byName.get(toolName) ?? 0) + 1);
         }
         const callId = typeof exec.callId === "string" && exec.callId.length > 0 ? exec.callId : undefined;
         if (callId !== undefined) {
@@ -489,6 +823,65 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
             pendingByCallId.delete(callId);
           }
         }
+        const loader = loaderInfoForTool(toolName);
+        if (loader !== undefined && sessionId !== undefined) {
+          const key = callId !== undefined ? sessionCallKey(sessionId, callId) : undefined;
+          const pending = key !== undefined ? pendingSessionCalls.get(key) : undefined;
+          const descriptor = parseAssetLoadMeta(result?.meta) ?? parseAssetLoadValueDescriptor(result?.value);
+          const parsedArgs = parseRequestedAssetName(exec.arguments);
+          const fallbackName = pending !== undefined
+            ? (pending.requestedName ?? "unknown")
+            : (parsedArgs.invalid ? "unknown" : parsedArgs.name);
+          const invalidArguments = pending !== undefined ? pending.invalidArguments : parsedArgs.invalid;
+          let name: string;
+          let success: boolean;
+          let error: DshTraceAssetError | undefined;
+          if (descriptor !== undefined) {
+            name = descriptor.name;
+            success = descriptor.ok;
+            error = descriptor.ok ? undefined : descriptor.error;
+          } else if (invalidArguments) {
+            name = "unknown";
+            success = false;
+            error = "invalid-arguments";
+          } else if (loader.loader === "native-skill") {
+            name = fallbackName;
+            success = result?.isError !== true;
+            if (!success) error = assetLoadErrorFromToolCode(result?.error?.info?.code);
+          } else {
+            name = fallbackName;
+            const value = result?.value;
+            const hasAssetValue = value !== null && typeof value === "object" && !Array.isArray(value);
+            success = !isError && hasAssetValue;
+            if (!success) error = assetLoadErrorFromToolCode(result?.error?.info?.code);
+          }
+          if (key !== undefined) {
+            assetCapturedCalls.add(key);
+            while (assetCapturedCalls.size > MAX_PENDING_CALLS) {
+              const oldest = assetCapturedCalls.values().next().value;
+              if (oldest === undefined) break;
+              assetCapturedCalls.delete(oldest);
+            }
+          }
+          const pendingTurn = pending?.turn;
+          const pendingStep = pending?.step;
+          storeAssetEvent({
+            seq: 0,
+            at: elapsedAt(),
+            session: sessionId,
+            tool: toolName,
+            loader: loader.loader,
+            kind: loader.kind,
+            name,
+            success,
+            ...(success ? {} : { error: error ?? "unknown" }),
+            ...(pendingTurn !== undefined ? { turn: pendingTurn } : {}),
+            ...(pendingStep !== undefined ? { step: pendingStep } : {}),
+            ...(pending?.callSeq !== undefined ? { callSeq: pending.callSeq } : {}),
+            ...(callId !== undefined ? { callId } : {}),
+            order: allocateOrder(),
+          });
+        }
       } catch { /* fail-soft listener */ }
     },
 
@@ -497,7 +890,8 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
         if (!actor || typeof actor !== "object") return;
         const sessionId = sessionIdOf(actor);
         if (!sessionId) return;
-        ensureSession(sessionId);
+        const state = ensureSession(sessionId);
+        const fileOrder = allocateOrder();
         const tool = typeof actor.name === "string" && actor.name.length > 0 ? actor.name : "unknown";
         const observationKind = observation && typeof observation === "object" ? observation.kind : undefined;
         const exists = observationKind === "present";
@@ -505,11 +899,24 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
         const version = exists && typeof rawVersion === "string" ? hashVersion(rawVersion) : null;
         const op = classifyOp(tool, observationKind);
         const normalized = normalizeWorkspaceTarget(workspaceReal, target);
-        const now = Date.now();
-        const elapsed = now - startedAt;
-        const at = Math.min(MAX_AT, Math.max(0, Number.isFinite(elapsed) ? Math.trunc(elapsed) : 0));
+        const at = elapsedAt();
         fileEventSeq += 1;
         const seq = fileEventSeq;
+        const callId = typeof actor.callId === "string" && actor.callId.length > 0 ? actor.callId : undefined;
+        // First observed write/delete per session and per turn is tracked over
+        // ALL observed events (beyond the storage cap) for the asset before-*
+        // flags; shell/indirect mutations produce no fs/observed event at all.
+        if ((op === "write" || op === "delete") && state !== undefined) {
+          if (state.firstWriteOrder === undefined) state.firstWriteOrder = fileOrder;
+          if (callId !== undefined) {
+            const pending = pendingSessionCalls.get(sessionCallKey(sessionId, callId));
+            const turn = pending?.turn;
+            if (turn !== undefined && !state.firstWriteInTurn.has(turn)
+              && state.firstWriteInTurn.size < MAX_WRITE_TURNS) {
+              state.firstWriteInTurn.set(turn, fileOrder);
+            }
+          }
+        }
         // Track the latest mutation per path over ALL observed events before the
         // stored-prefix cap, so a retained read can be proven non-final by a
         // later mutation that is itself no longer stored.
@@ -519,7 +926,6 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
             finalMutations.set(pathKey, { workspace: normalized.workspace, path: normalized.path, seq, op });
           }
         }
-        const callId = typeof actor.callId === "string" && actor.callId.length > 0 ? actor.callId : undefined;
         if (rawEvents.length >= MAX_FILE_EVENTS) return;
         // A missing-path READ is always an error — the read proved the target
         // absent, regardless of how the tool encodes its failure (a native
@@ -571,12 +977,47 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
               .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0)),
           },
         }));
+        const derivedAssetEvents: DshTraceAssetEvent[] = assetEvents.map((stored) => {
+          const event: DshTraceAssetEvent = {
+            seq: stored.seq,
+            at: stored.at,
+            session: stored.session,
+            tool: stored.tool,
+            loader: stored.loader,
+            kind: stored.kind,
+            name: stored.name,
+            success: stored.success,
+            ...(stored.error !== undefined ? { error: stored.error } : {}),
+            ...(stored.turn !== undefined ? { turn: stored.turn } : {}),
+            ...(stored.step !== undefined ? { step: stored.step } : {}),
+            ...(stored.callSeq !== undefined ? { callSeq: stored.callSeq } : {}),
+            ...(stored.sessionSeq !== undefined ? { sessionSeq: stored.sessionSeq } : {}),
+          };
+          const state = sessions.get(stored.session);
+          if (state !== undefined) {
+            if (state.firstWriteOrder !== undefined) {
+              event.beforeFirstWrite = stored.success && stored.order < state.firstWriteOrder;
+            }
+            if (stored.turn !== undefined) {
+              const firstWrite = state.firstWriteInTurn.get(stored.turn);
+              if (firstWrite !== undefined) {
+                event.beforeFirstWriteInTurn = stored.success && stored.order < firstWrite;
+              }
+            }
+            if (state.firstGraphDeclareOrder !== undefined) {
+              event.beforeFirstGraphDeclare = stored.success && stored.order < state.firstGraphDeclareOrder;
+            }
+          }
+          return event;
+        });
         return {
           sources: { fsObserved: false, subagentStart: false, sessionCreated: false },
           sessions: sessionList,
           sessionsTotal: seenSessionIds.size,
           fileEvents: deriveReadFlags(rawEvents, [...finalMutations.values()]),
           fileEventsTotal: fileEventSeq,
+          assetEvents: derivedAssetEvents,
+          assetEventsTotal: assetEventTotal,
         };
       } catch {
         return {
@@ -585,6 +1026,8 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
           sessionsTotal: 0,
           fileEvents: [],
           fileEventsTotal: 0,
+          assetEvents: [],
+          assetEventsTotal: 0,
         };
       }
     },

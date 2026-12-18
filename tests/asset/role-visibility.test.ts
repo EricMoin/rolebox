@@ -162,3 +162,51 @@ describe("role asset visibility", () => {
     expect(await tools.asset_search.execute(search, context)).toBe("Role assets require an active role for this session.");
   });
 });
+
+describe("role visibility asset-load observation", () => {
+  it("reports no-active-role for refused loaders without changing the refusal text", async () => {
+    const roles = fixture();
+    const tools = buildCanonicalTools({
+      resolvedRoles: roles, directory: directories[0], capabilities: piCapabilities(),
+      getEffectiveAgent: () => undefined,
+      extraTools: { load_role_skill: createLoadRoleSkillTool(roles) },
+    });
+    const events: Array<Record<string, unknown>> = [];
+    const context = makeToolContext({
+      agent: "unbound-host-session",
+      observeAssetLoad: event => { events.push(event as unknown as Record<string, unknown>); },
+    });
+    expect(await tools.load_role_skill.execute({ name: "engineer-public" }, context))
+      .toBe("Role assets require an active role for this session.");
+    expect(await tools.load_reference.execute({ name: "guide" }, context))
+      .toBe("Role assets require an active role for this session.");
+    expect(events).toEqual([
+      { kind: "skill", name: "engineer-public", ok: false, error: "no-active-role" },
+      { kind: "reference", name: "guide", ok: false, error: "no-active-role" },
+    ]);
+    expect(Object.isFrozen(events[0])).toBe(true);
+    expect(JSON.stringify(events)).not.toContain("visibility marker");
+
+    // Non-loader tools refused by the same gate never report asset events.
+    const other = await tools.asset_search.execute(search, context);
+    expect(other).toBe("Role assets require an active role for this session.");
+    expect(events).toHaveLength(2);
+  });
+
+  it("keeps refusing the load when the observation port throws", async () => {
+    const roles = fixture();
+    const tools = buildCanonicalTools({
+      resolvedRoles: roles, directory: directories[0], capabilities: piCapabilities(),
+      getEffectiveAgent: () => undefined,
+      extraTools: { load_role_skill: createLoadRoleSkillTool(roles) },
+    });
+    const context = makeToolContext({
+      agent: "unbound-host-session",
+      observeAssetLoad: () => Promise.reject(new Error("PRIVATE_PORT_BOOM")),
+    });
+    expect(await tools.load_role_skill.execute({ name: "engineer-public" }, context))
+      .toBe("Role assets require an active role for this session.");
+    expect(await tools.load_reference.execute({ name: "engineer-public" }, context))
+      .toBe("Role assets require an active role for this session.");
+  });
+});

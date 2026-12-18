@@ -1,6 +1,7 @@
 import { findRoleAgent } from "../resolver/role-visibility.ts";
 import type { ResolvedRole } from "../types.ts";
 import type { CanonicalToolDef } from "./types.ts";
+import { reportAssetLoad } from "../asset/observe.ts";
 
 export type RoleForSession = (sessionID?: string) => string | undefined;
 export type WorkerSessionCheck = (sessionID?: string) => boolean;
@@ -59,6 +60,18 @@ export function bindRoleVisibility(
         const agent = findRoleAgent(roles, suppliedAgent) ? suppliedAgent
           : roleForSession?.(context?.sessionID) || suppliedAgent;
         if (name !== "graph_declare" && roleForSession && suppliedAgent && !findRoleAgent(roles, agent)) {
+          if (name === "load_role_skill" || name === "load_reference") {
+            const requested = input !== null && typeof input === "object"
+              && typeof (input as { name?: unknown }).name === "string"
+              ? (input as { name: string }).name
+              : "unknown";
+            await reportAssetLoad(context, {
+              kind: name === "load_role_skill" ? "skill" : "reference",
+              name: requested,
+              ok: false,
+              error: "no-active-role",
+            });
+          }
           return "Role assets require an active role for this session.";
         }
         if (name === "graph_declare") {

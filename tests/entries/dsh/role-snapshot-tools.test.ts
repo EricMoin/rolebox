@@ -210,6 +210,12 @@ function currentTool(
   return matches[0];
 }
 
+/** Model-visible text of a compiled DSH tool value (strings are wrapped as { output, ... }). */
+function visibleText(tool: DshToolDefinition, value: unknown): string {
+  const blocks = tool.output.render({}, value) as Array<{ text?: string }>;
+  return blocks.map((block) => block.text ?? "").join("");
+}
+
 /** Execute the CURRENTLY registered asset_search definition. */
 async function runAssetSearch(
   registry: { registeredTools: DshToolDefinition[] },
@@ -271,7 +277,11 @@ describe("role-snapshot tool registration seam", () => {
         const result = await loader.execute({ name: "guide" }, { ...makeExec(), agent: { id: "owner-session", session: { id: "owner-session" } } });
         expect(JSON.stringify(result)).toContain(`${generation} reference body`);
         const foreign = await loader.execute({ name: "guide" }, { ...makeExec(), agent: { id: "peer-session", session: { id: "peer-session" } } });
-        expect(foreign).toContain("Role assets require an active role");
+        expect(visibleText(loader, foreign)).toContain("Role assets require an active role");
+        // The refusal keeps its model-visible text while reporting a structured outcome.
+        expect((foreign as { roleboxAssetLoad?: unknown }).roleboxAssetLoad).toEqual({
+          kind: "reference", name: "guide", ok: false, error: "no-active-role",
+        });
       }
     } finally {
       await disposer();
@@ -342,8 +352,13 @@ describe("role-snapshot tool registration seam", () => {
     // The CURRENTLY registered definition serves the new snapshot only.
     expect(await runAssetSearch(tools, "beta")).toContain("beta-skill");
     expect(await runAssetSearch(tools, "alpha")).not.toContain("alpha-skill");
-    expect(await currentTool(tools, "load_role_skill").execute({ name: "alpha-skill" }, makeExec())).toContain("Skill not found");
-    expect(await currentTool(tools, "load_role_skill").execute({ name: "missing" }, makeExec())).toContain("beta-skill");
+    const skillLoader = currentTool(tools, "load_role_skill");
+    const staleSkill = await skillLoader.execute({ name: "alpha-skill" }, makeExec());
+    expect(visibleText(skillLoader, staleSkill)).toContain("Skill not found");
+    expect((staleSkill as { roleboxAssetLoad?: unknown }).roleboxAssetLoad).toEqual({
+      kind: "skill", name: "alpha-skill", ok: false, error: "not-found",
+    });
+    expect(visibleText(skillLoader, await skillLoader.execute({ name: "missing" }, makeExec()))).toContain("beta-skill");
 
     await disposer();
     await disposer.whenDisposed();
@@ -367,8 +382,11 @@ describe("role-snapshot tool registration seam", () => {
       const own = await loader.execute({ name: "private-skill" }, { ...makeExec(), agent: { id: "owner-session", session: { id: "owner-session" } } });
       expect(JSON.stringify(own)).toContain("Private worker skill body");
       const foreign = await loader.execute({ name: "private-skill" }, { ...makeExec(), agent: { id: "peer-session", session: { id: "peer-session" } } });
-      expect(foreign).toContain("Role assets require an active role");
-      expect(foreign).not.toContain("Private worker skill body");
+      expect(visibleText(loader, foreign)).toContain("Role assets require an active role");
+      expect(JSON.stringify(foreign)).not.toContain("Private worker skill body");
+      expect((foreign as { roleboxAssetLoad?: unknown }).roleboxAssetLoad).toEqual({
+        kind: "skill", name: "private-skill", ok: false, error: "no-active-role",
+      });
     } finally {
       await disposer();
       await disposer.whenDisposed();

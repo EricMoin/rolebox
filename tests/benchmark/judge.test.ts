@@ -17,6 +17,7 @@ import {
 import { removeBenchmarkTree } from "../../src/benchmark/cleanup.ts";
 import { observations } from "./fixtures/records.ts";
 import { buildBenchmarkTraceSummary } from "../../src/benchmark/trace-summary.ts";
+import { buildBenchmarkTraceEvidence } from "../../src/benchmark/trace-evidence.ts";
 
 const workerPath = fileURLToPath(new URL("./fixtures/judge-worker.ts", import.meta.url));
 const saved: Record<string, string | undefined> = {};
@@ -93,6 +94,51 @@ describe("judge prompt and payload", () => {
     const line = withSummary.slice(withSummary.indexOf("Trace summary: "));
     expect(JSON.stringify(traceSummary).length).toBeLessThanOrEqual(4_096);
     expect(line).not.toContain("src/");
+  });
+
+  it("appends structured trace evidence after the trace summary and omits it when absent", () => {
+    const observationsValue = observations({
+      sessions: [{
+        session: "primary-session", parent: null, primary: true, kind: "primary", relation: "primary",
+        roleId: "fixture", roleSource: "primary-role", agent: "fixture", agentSource: "primary-role",
+        lineageSource: "primary",
+        tools: { total: 1, errors: 0, byName: { read: 1 } },
+        files: { reads: 0, writes: 0, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+      }],
+      assetEvents: [{
+        seq: 1, at: 10,
+        actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+        tool: "load", loader: "role-reference", kind: "reference", name: "asset-a",
+        success: true, turn: 2, beforeFirstWriteInTurn: true,
+      }],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true, assetEvents: true },
+        sessions: { total: 1, stored: 1 },
+        fileEvents: { total: 0, stored: 0 },
+        assetEvents: { total: 1, stored: 1 },
+      },
+    });
+    const traceSummary = buildBenchmarkTraceSummary(observationsValue);
+    const traceEvidence = buildBenchmarkTraceEvidence(observationsValue);
+    expect(traceEvidence.assets?.events).toHaveLength(1);
+    const instruction = buildJudgeInstruction(request({
+      observations: observationsValue,
+      traceSummary,
+      traceEvidence,
+    }));
+    expect(instruction).toContain(`\nTrace evidence: ${JSON.stringify(traceEvidence)}`);
+    expect(instruction).toContain(`\nTrace summary: ${JSON.stringify(traceSummary)}`);
+    expect(instruction.indexOf("Observed execution:")).toBeLessThan(instruction.indexOf("Trace summary:"));
+    expect(instruction.indexOf("Trace summary:")).toBeLessThan(instruction.indexOf("Trace evidence:"));
+    expect(instruction).toContain('"name":"asset-a"');
+    expect(instruction).toContain('"beforeFirstWriteInTurn":true');
+
+    const withoutEvidence = buildJudgeInstruction(request({ observations: observationsValue, traceSummary }));
+    expect(withoutEvidence).not.toContain("Trace evidence:");
+    expect(withoutEvidence).toContain("Trace summary:");
+    const withoutAnything = buildJudgeInstruction(request({ observations: observationsValue }));
+    expect(withoutAnything).not.toContain("Trace evidence:");
+    expect(withoutAnything).not.toContain("Trace summary:");
   });
 
   it("adds a bounded target identity line and omits it when absent", () => {

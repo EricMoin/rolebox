@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseBenchmarkObservations } from "../../../src/benchmark/observations.ts";
-import { buildTraceEvidence, type DshTraceInputFileEvent } from "../../../src/benchmark/hosts/dsh-trace.ts";
+import { buildTraceEvidence, type DshTraceAssetEvent, type DshTraceInputFileEvent } from "../../../src/benchmark/hosts/dsh-trace.ts";
 import type { DshHostContext } from "../../../src/benchmark/hosts/dsh-runtime.ts";
 import type { TeamRuntimeObservation } from "../../../src/team/runtime-observe.ts";
 
@@ -745,6 +745,361 @@ describe("benchmark observation version 3 trace projection", () => {
     expect(Object.keys(observed.tools.byName).length).toBeLessThanOrEqual(129);
     expect(observed.tools.byName.other).toBeGreaterThan(0);
     expect(Object.values(observed.tools.byName).reduce((sum, count) => sum + count, 0)).toBe(globalTotal);
+    expect(parseBenchmarkObservations(observed)).toEqual(observed);
+  });
+});
+
+
+describe("benchmark asset-load observation projection", () => {
+  function assetEvent(overrides: Partial<DshTraceAssetEvent> = {}): DshTraceAssetEvent {
+    return {
+      seq: 1,
+      at: 1,
+      session: "primary",
+      tool: "load_reference",
+      loader: "role-reference",
+      kind: "reference",
+      name: "guide",
+      success: true,
+      ...overrides,
+    };
+  }
+
+  function traceSessionNamed(session: string, overrides: Record<string, unknown> = {}) {
+    return {
+      session,
+      firstSeenSeq: 1,
+      subagentStart: false,
+      headerSubagent: false,
+      tools: { total: 0, errors: 0, byName: [] },
+      ...overrides,
+    };
+  }
+
+  it("projects asset attempts with session attribution, graph binding, counts and telemetry totals", async () => {
+    graphState.inventory = {
+      graphs: [
+        graphView({
+          graphId: "outer",
+          origin: { sessionId: "primary", agent: "fixture" },
+          nodes: [{ nodeId: "work", agent: "fixture--worker", status: "settled" }],
+          current: {
+            attempts: [
+              { attemptId: "work#1", nodeId: "work", execution: { state: "created", execution: { executionId: "worker" } } },
+            ],
+            loops: [],
+          },
+        }),
+      ],
+      refused: [],
+      blocked: undefined,
+    };
+    const assets: DshTraceAssetEvent[] = [
+      assetEvent({
+        seq: 1, session: "primary", tool: "load_reference", name: "guide", success: true,
+        turn: 1, step: 0, callSeq: 1, sessionSeq: 2,
+        beforeFirstWrite: true, beforeFirstWriteInTurn: true, beforeFirstGraphDeclare: false,
+      }),
+      assetEvent({
+        seq: 2, session: "primary", tool: "load_role_skill", loader: "role-skill", kind: "skill",
+        name: "missing", success: false, error: "not-found",
+        turn: 2, step: 1, callSeq: 5, sessionSeq: 6,
+        beforeFirstWrite: false, beforeFirstWriteInTurn: false, beforeFirstGraphDeclare: false,
+      }),
+      assetEvent({
+        seq: 3, session: "worker", tool: "load_role_skill", loader: "role-skill", kind: "skill",
+        name: "guide-skill", success: true, turn: 1, step: 0,
+        beforeFirstWrite: true, beforeFirstWriteInTurn: true, beforeFirstGraphDeclare: false,
+      }),
+      assetEvent({
+        seq: 4, session: "team-member", tool: "skill", loader: "native-skill", kind: "skill",
+        name: "fixture-note", success: true, turn: 1, step: 0,
+      }),
+      assetEvent({ seq: 5, session: "ghost-session", name: "guide", success: true }),
+      assetEvent({
+        seq: 6, session: "primary", tool: "skill", loader: "native-skill", kind: "skill",
+        name: "fixture-note", success: true, turn: 3, step: 0,
+      }),
+    ];
+    const trace = buildTraceEvidence({
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: false, assetEvents: true },
+      sessions: [
+        traceSessionNamed("primary", { firstSeenSeq: 1 }),
+        traceSessionNamed("worker", {
+          firstSeenSeq: 2, parent: "primary", parentSource: "subagent-start",
+          subagentStart: true, provider: "fixture--worker",
+        }),
+        traceSessionNamed("team-member", { firstSeenSeq: 3 }),
+      ],
+      fileEvents: [],
+      assetEvents: assets,
+      assetEventsTotal: 8,
+    });
+    const accessors: ObservationAccessors = {
+      getTeamSnapshots: () => [team({
+        members: [
+          { id: "m1", roleId: "fixture", sessionId: "primary", managed: false, session: true, delivery: false, error: false },
+          { id: "m2", roleId: "reviewer", sessionId: "team-member", managed: true, session: true, delivery: false, error: false },
+        ],
+      })],
+    };
+    const observed = await collectBenchmarkObservations(input({
+      workspace: await workspace(),
+      accessors,
+      trace,
+      roleCatalog: [
+        { agent: "fixture", roleId: "fixture" },
+        { agent: "fixture--worker", roleId: "fixture" },
+      ],
+    }));
+    expect(observed.version).toBe(3);
+    if (observed.version !== 3) throw new Error("expected version 3 observations");
+    expect(parseBenchmarkObservations(observed)).toEqual(observed);
+
+    expect(observed.assetEvents).toHaveLength(6);
+    expect(observed.assetEvents!.map(event => [
+      event.seq, event.actor.session, event.actor.roleId, event.actor.agent, event.actor.relation,
+      event.loader, event.kind, event.name, event.success, event.error,
+    ])).toEqual([
+      [1, "primary", "fixture", "fixture", "primary", "role-reference", "reference", "guide", true, undefined],
+      [2, "primary", "fixture", "fixture", "primary", "role-skill", "skill", "missing", false, "not-found"],
+      [3, "worker", "fixture", "fixture--worker", "descendant", "role-skill", "skill", "guide-skill", true, undefined],
+      [4, "team-member", "reviewer", "reviewer", "other", "native-skill", "skill", "fixture-note", true, undefined],
+      [5, "ghost-session", null, null, "unknown", "role-reference", "reference", "guide", true, undefined],
+      [6, "primary", "fixture", "fixture", "primary", "native-skill", "skill", "fixture-note", true, undefined],
+    ]);
+    expect(observed.assetEvents![2]!.graph).toEqual({ graph: "outer", node: "work", attempt: "work#1" });
+    expect(observed.assetEvents![0]!.graph).toBeUndefined();
+    expect(observed.assetEvents![0]).toMatchObject({
+      turn: 1, step: 0, callSeq: 1, sessionSeq: 2,
+      beforeFirstWrite: true, beforeFirstWriteInTurn: true, beforeFirstGraphDeclare: false,
+    });
+    expect(observed.assetEvents![1]).toMatchObject({
+      turn: 2, step: 1, callSeq: 5, sessionSeq: 6,
+      beforeFirstWrite: false, beforeFirstWriteInTurn: false, beforeFirstGraphDeclare: false,
+    });
+    // Optional counters/flags stay absent when the trace event omitted them.
+    expect("turn" in observed.assetEvents![4]!).toBe(false);
+    expect("beforeFirstWrite" in observed.assetEvents![5]!).toBe(false);
+    expect("error" in observed.assetEvents![0]!).toBe(false);
+
+    const sessions = new Map(observed.sessions.map(entry => [entry.session, entry]));
+    expect(observed.sessions.map(entry => entry.session)).toEqual(["primary", "worker", "team-member"]);
+    expect(sessions.get("primary")!.assets).toEqual({
+      skills: { ok: 1, failed: 1 },
+      references: { ok: 1, failed: 0 },
+      beforeFirstWrite: 1,
+      beforeFirstWriteInTurn: 1,
+      beforeFirstGraphDeclare: 0,
+    });
+    expect(sessions.get("worker")!.assets).toEqual({
+      skills: { ok: 1, failed: 0 },
+      references: { ok: 0, failed: 0 },
+      beforeFirstWrite: 1,
+      beforeFirstWriteInTurn: 1,
+      beforeFirstGraphDeclare: 0,
+    });
+    expect(sessions.get("team-member")!.assets).toMatchObject({
+      skills: { ok: 1, failed: 0 },
+      beforeFirstWrite: 0,
+    });
+    // Telemetry totals come from the trace and never fall below stored events.
+    expect(observed.trace.sources.assetEvents).toBe(true);
+    expect(observed.trace.assetEvents).toEqual({ total: 8, stored: 6 });
+    const serialized = JSON.stringify(observed);
+    expect(serialized).not.toContain("beforeFirstWrite\":true,\"PRIVATE");
+    expect(parseBenchmarkObservations(observed)).toEqual(observed);
+  });
+
+  it("keeps legacy traces free of asset telemetry and honors an explicit false source flag", async () => {
+    const legacyTrace = buildTraceEvidence({
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: false },
+      sessions: [traceSessionNamed("primary", { firstSeenSeq: 1 })],
+      fileEvents: [rawEvent()],
+    });
+    const legacy = await collectBenchmarkObservations(input({
+      workspace: await workspace(),
+      trace: legacyTrace,
+    }));
+    expect("assetEvents" in legacy).toBe(false);
+    expect("assetEvents" in legacy.trace).toBe(false);
+    expect("assetEvents" in legacy.trace.sources).toBe(false);
+    expect("assets" in legacy.sessions[0]!).toBe(false);
+    expect(parseBenchmarkObservations(legacy)).toEqual(legacy);
+
+    // An explicit `assetEvents: false` suppresses all asset projection even if
+    // the trace carries raw asset rows (partially booted observer chain).
+    const partial = buildTraceEvidence({
+      sources: { fsObserved: true, subagentStart: false, sessionCreated: false, assetEvents: true },
+      sessions: [traceSessionNamed("primary", { firstSeenSeq: 1 })],
+      fileEvents: [],
+      assetEvents: [assetEvent()],
+      assetEventsTotal: 1,
+    });
+    const suppressed = await collectBenchmarkObservations(input({
+      workspace: await workspace(),
+      trace: {
+        ...partial,
+        sources: { ...partial.sources, assetEvents: false },
+      },
+    }));
+    expect("assetEvents" in suppressed).toBe(false);
+    expect("assetEvents" in suppressed.trace).toBe(false);
+    expect("assetEvents" in suppressed.trace.sources).toBe(false);
+    expect("assets" in suppressed.sessions[0]!).toBe(false);
+    expect(parseBenchmarkObservations(suppressed)).toEqual(suppressed);
+  });
+
+  it("emits zero asset telemetry on an empty source chain and normalizes malformed rows", async () => {
+    const emptyTrace = buildTraceEvidence({
+      sources: { fsObserved: false, subagentStart: false, sessionCreated: false, assetEvents: true },
+      sessions: [traceSessionNamed("primary", { firstSeenSeq: 1 })],
+      fileEvents: [],
+      assetEvents: [],
+      assetEventsTotal: 0,
+    });
+    const empty = await collectBenchmarkObservations(input({
+      workspace: await workspace(),
+      trace: emptyTrace,
+    }));
+    expect(empty.assetEvents).toEqual([]);
+    expect(empty.trace.sources.assetEvents).toBe(true);
+    expect(empty.trace.assetEvents).toEqual({ total: 0, stored: 0 });
+    expect(empty.sessions[0]!.assets).toEqual({
+      skills: { ok: 0, failed: 0 },
+      references: { ok: 0, failed: 0 },
+      beforeFirstWrite: 0,
+      beforeFirstWriteInTurn: 0,
+      beforeFirstGraphDeclare: 0,
+    });
+    expect(parseBenchmarkObservations(empty)).toEqual(empty);
+
+    const malformedTrace = buildTraceEvidence({
+      sources: { fsObserved: false, subagentStart: false, sessionCreated: false, assetEvents: true },
+      sessions: [traceSessionNamed("primary", { firstSeenSeq: 1 })],
+      fileEvents: [],
+      assetEvents: [
+        null as never,
+        {} as never,
+        assetEvent({ session: "" }),
+        {
+          seq: -5, at: 9e12, session: "primary", tool: "load\nreference",
+          loader: "bogus" as never, kind: "bogus" as never, name: "weird\tname",
+          success: true, error: "not-found" as never,
+          turn: -2, step: 1.5, callSeq: Number.NaN,
+        } as never,
+        assetEvent({
+          seq: 2, session: "primary", loader: "role-reference", kind: "bogus" as never,
+          name: "guide", success: false, error: "PRIVATE_ERROR_TEXT" as never,
+        }),
+        assetEvent({
+          seq: 3, session: "primary", name: "guide", success: true,
+          beforeFirstWrite: "yes" as never, beforeFirstWriteInTurn: 1 as never,
+          beforeFirstGraphDeclare: null as never,
+        }),
+      ],
+      assetEventsTotal: 1,
+    });
+    const malformed = await collectBenchmarkObservations(input({
+      workspace: await workspace(),
+      trace: malformedTrace,
+    }));
+    expect(malformed.assetEvents).toHaveLength(3);
+    // Rows are sorted by seq; invalid optional counters/flags are dropped.
+    expect(malformed.assetEvents!.map(event => [
+      event.seq, event.tool, event.loader, event.kind, event.name, event.success, event.error,
+    ])).toEqual([
+      [0, "loadreference", "unknown", "skill", "weirdname", true, undefined],
+      [2, "load_reference", "role-reference", "reference", "guide", false, "unknown"],
+      [3, "load_reference", "role-reference", "reference", "guide", true, undefined],
+    ]);
+    expect(malformed.assetEvents![0]!.at).toBe(2_147_483_647);
+    expect("turn" in malformed.assetEvents![0]!).toBe(false);
+    expect("step" in malformed.assetEvents![0]!).toBe(false);
+    expect("callSeq" in malformed.assetEvents![0]!).toBe(false);
+    expect("beforeFirstWrite" in malformed.assetEvents![2]!).toBe(false);
+    expect("beforeFirstWriteInTurn" in malformed.assetEvents![2]!).toBe(false);
+    expect("beforeFirstGraphDeclare" in malformed.assetEvents![2]!).toBe(false);
+    // The trace total never falls below the retained row count (and counts
+    // the raw rows including malformed ones that were dropped).
+    expect(malformed.trace.assetEvents).toEqual({ total: 6, stored: 3 });
+    expect(malformed.sessions[0]!.assets).toMatchObject({
+      skills: { ok: 1, failed: 0 },
+      references: { ok: 1, failed: 1 },
+    });
+    expect(JSON.stringify(malformed)).not.toContain("PRIVATE_ERROR_TEXT");
+    expect(parseBenchmarkObservations(malformed)).toEqual(malformed);
+  });
+
+  it("caps asset rows at 256, preserves total and derives counts from the retained prefix", async () => {
+    const rows = Array.from({ length: 300 }, (_, index) => assetEvent({
+      seq: index + 1, session: "primary", name: `guide-${index}`, success: true,
+    }));
+    const trace = buildTraceEvidence({
+      sources: { fsObserved: false, subagentStart: false, sessionCreated: false, assetEvents: true },
+      sessions: [traceSessionNamed("primary", { firstSeenSeq: 1 })],
+      fileEvents: [],
+      assetEvents: rows,
+      assetEventsTotal: 300,
+    });
+    const observed = await collectBenchmarkObservations(input({
+      workspace: await workspace(),
+      trace,
+    }));
+    expect(observed.assetEvents).toHaveLength(256);
+    expect(observed.assetEvents!.map(event => event.seq)).toEqual(
+      Array.from({ length: 256 }, (_, index) => index + 1),
+    );
+    expect(observed.trace.assetEvents).toEqual({ total: 300, stored: 256 });
+    expect(observed.sessions[0]!.assets).toEqual({
+      skills: { ok: 0, failed: 0 },
+      references: { ok: 256, failed: 0 },
+      beforeFirstWrite: 0,
+      beforeFirstWriteInTurn: 0,
+      beforeFirstGraphDeclare: 0,
+    });
+    expect(parseBenchmarkObservations(observed)).toEqual(observed);
+  });
+
+  it("degrades asset actor relation to unknown for sessions dropped by the 64-session cap", async () => {
+    const sessions = [
+      traceSessionNamed("primary", { firstSeenSeq: 1 }),
+      ...Array.from({ length: 70 }, (_, index) => traceSessionNamed(`session-${String(index).padStart(2, "0")}`, {
+        firstSeenSeq: index + 2,
+        parent: "primary",
+        parentSource: "subagent-start",
+        subagentStart: true,
+        provider: "fixture--worker",
+      })),
+    ];
+    const trace = buildTraceEvidence({
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: false, assetEvents: true },
+      sessions,
+      sessionsTotal: 71,
+      fileEvents: [],
+      assetEvents: [assetEvent({ seq: 1, session: "session-69", name: "guide", success: true })],
+      assetEventsTotal: 1,
+    });
+    const observed = await collectBenchmarkObservations(input({
+      workspace: await workspace(),
+      trace,
+      roleCatalog: [{ agent: "fixture--worker", roleId: "fixture" }],
+    }));
+    expect(observed.sessions).toHaveLength(64);
+    expect(observed.sessions.find(entry => entry.session === "session-69")).toBeUndefined();
+    // The asset row is retained even though its session record was capped.
+    expect(observed.assetEvents).toEqual([expect.objectContaining({
+      seq: 1,
+      actor: {
+        session: "session-69",
+        roleId: "fixture",
+        agent: "fixture--worker",
+        relation: "unknown",
+      },
+    })]);
+    expect(observed.trace.assetEvents).toEqual({ total: 1, stored: 1 });
+    // Retained session records still carry zero-inclusive asset counts.
+    expect(observed.sessions.every(entry => entry.assets !== undefined)).toBe(true);
     expect(parseBenchmarkObservations(observed)).toEqual(observed);
   });
 });

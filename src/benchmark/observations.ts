@@ -11,8 +11,10 @@
  * compatibility axis: records with another version, unknown fields or missing
  * sections are rejected. The tree records the compiled graph topology (node
  * agent, edges, loop groups, terminal outcomes, stop reason, optional origin),
- * bounded session lineage/attribution, per-agent file activity events and
- * trace source/total metadata.
+ * bounded session lineage/attribution, per-agent file activity events,
+ * optional bounded asset-load attempt events and trace source/total metadata.
+ * Asset fields are additive optionals: a tree without them parses to the exact
+ * same shape.
  */
 
 import { z } from "zod";
@@ -60,6 +62,45 @@ const lineageSource = z.enum(["primary", "subagent-start", "session-header", "gr
 const fileOp = z.enum(["read", "write", "delete", "other"]);
 const fileResult = z.enum(["ok", "error", "unknown"]);
 const readClass = z.enum(["first", "repeat", "changed"]);
+const assetKind = z.enum(["skill", "reference"]);
+const assetLoader = z.enum([
+  "native-skill", "role-skill", "role-reference",
+  "native-skill-invocation", "unknown",
+]);
+const assetError = z.enum([
+  "not-found", "unreadable", "no-roles", "no-active-role", "denied",
+  "invalid-name", "invalid-arguments", "cancelled", "unavailable",
+  "invalid-output", "tool-error", "unknown",
+]);
+
+const assetEvent = z.object({
+  seq: counter,
+  at: counter,
+  actor: z.object({
+    session: label,
+    roleId: label.nullable(),
+    agent: label.nullable(),
+    relation: observationRelation,
+  }).strict(),
+  graph: z.object({
+    graph: label,
+    node: label,
+    attempt: label,
+  }).strict().optional(),
+  tool: label,
+  loader: assetLoader,
+  kind: assetKind,
+  name: label,
+  success: z.boolean(),
+  error: assetError.optional(),
+  turn: counter.optional(),
+  step: counter.optional(),
+  callSeq: counter.optional(),
+  sessionSeq: counter.optional(),
+  beforeFirstWrite: z.boolean().optional(),
+  beforeFirstWriteInTurn: z.boolean().optional(),
+  beforeFirstGraphDeclare: z.boolean().optional(),
+}).strict();
 
 const commonSections = {
   turns: z.object({ count: counter, completed: counter }).strict(),
@@ -212,6 +253,13 @@ export const observationSchema = z.object({
       byName: boundedRecord(counter, 32),
     }).strict(),
     files: z.object(traceFileCounts).strict(),
+    assets: z.object({
+      skills: z.object({ ok: counter, failed: counter }).strict(),
+      references: z.object({ ok: counter, failed: counter }).strict(),
+      beforeFirstWrite: counter,
+      beforeFirstWriteInTurn: counter,
+      beforeFirstGraphDeclare: counter,
+    }).strict().optional(),
   }).strict()).max(64),
   fileEvents: z.array(z.object({
     seq: counter,
@@ -242,15 +290,18 @@ export const observationSchema = z.object({
       version: label.nullable(),
     }).strict().optional(),
   }).strict()).max(256),
+  assetEvents: z.array(assetEvent).max(256).optional(),
   trace: z.object({
     sources: z.object({
       fsObserved: z.boolean(),
       subagentStart: z.boolean(),
       sessionCreated: z.boolean(),
       graphOrigin: z.boolean(),
+      assetEvents: z.boolean().optional(),
     }).strict(),
     sessions: z.object({ total: counter, stored: counter }).strict(),
     fileEvents: z.object({ total: counter, stored: counter }).strict(),
+    assetEvents: z.object({ total: counter, stored: counter }).strict().optional(),
   }).strict(),
 }).strict();
 

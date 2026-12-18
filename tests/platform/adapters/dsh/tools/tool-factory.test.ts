@@ -1,6 +1,8 @@
 
-import { describe, it, expect } from "vitest";
-import { resolve } from "node:path";
+import { afterAll, describe, it, expect } from "vitest";
+import { resolve, join } from "node:path";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import {
   forbiddenImports,
   hasImport,
@@ -8,6 +10,10 @@ import {
   readSource,
 } from "../../../../helpers/ast-inspect.ts";
 import { z } from "zod";
+import { createLoadReferenceTool } from "../../../../../src/asset/reference-tool.ts";
+import { createLoadRoleSkillTool } from "../../../../../src/asset/skill-tool.ts";
+import { ReferenceScope, SkillScope } from "../../../../../src/constants.ts";
+import type { ResolvedReference, ResolvedSkill } from "../../../../../src/types.ts";
 import { buildCanonicalTools } from "../../../../../src/platform/tool-assembly.ts";
 import type { BuildToolsOptions } from "../../../../../src/platform/tool-assembly.ts";
 import { createOutcomeGraphTools } from "../../../../../src/graph/tools/index.ts";
@@ -864,5 +870,207 @@ describe("DshToolFactory file-observation bridge", () => {
       expect(value.installed).toBe(true);
       expect(value.output).toBe(JSON.stringify({ installed: true }));
     }
+  });
+});
+
+
+// ── Asset-load telemetry through the DSH adapter ──────────────────────────
+// The compiled loader must keep the MODEL-VISIBLE text byte-identical while
+// parking a whitelisted descriptor on the value (`roleboxAssetLoad`) and
+// projecting only `{ assetLoad }` into DSH meta.
+
+describe("DshToolFactory asset-load descriptors", () => {
+  const KEY = "roleboxAssetLoad";
+  const roots: string[] = [];
+  afterAll(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+  function assetFixture() {
+    const root = mkdtempSync(join(tmpdir(), "dsh-asset-tool-"));
+    roots.push(root);
+    const skillPath = join(root, "guide", "SKILL.md");
+    mkdirSync(join(root, "guide"), { recursive: true });
+    writeFileSync(skillPath, "---\nname: guide\ndescription: Guide skill.\n---\nPRIVATE_SKILL_BODY\n");
+    const skill: ResolvedSkill = {
+      name: "guide", description: "Guide skill.", scope: SkillScope.Rolebox, filePath: skillPath, references: [],
+    };
+    const referencePath = join(root, "references", "notes.md");
+    mkdirSync(join(root, "references"), { recursive: true });
+    writeFileSync(referencePath, "PRIVATE_REFERENCE_BODY\n");
+    const reference: ResolvedReference = {
+      name: "notes", description: "Notes", scope: ReferenceScope.Role, filePath: referencePath, relativePath: "references/notes.md",
+    };
+    const role: ResolvedRole = {
+      id: "fixture",
+      config: { name: "Fixture", description: "Fixture role", prompt: "PRIVATE_PROMPT_BODY" },
+      prompt: "PRIVATE_PROMPT_BODY",
+      skills: [skill], references: [reference], functions: [], subagents: [],
+    };
+    return { role, root, skillPath, referencePath };
+  }
+
+  function exec(agent = "fixture"): DshToolRunContext & { agent?: unknown } {
+    return {
+      signal: new AbortController().signal,
+      callId: "asset-call",
+      agent: { id: agent, session: { id: "session-1" } },
+      deferContext: () => {},
+      concludeTurn: () => {},
+    } as DshToolRunContext;
+  }
+
+  function compile(name: string, def: unknown): DshToolDefinition {
+    const factory = new DshToolFactory();
+    return (factory.compileAll({ [name]: def as never }) as Record<string, DshToolDefinition>)[name]!;
+  }
+
+  function rendered(tool: DshToolDefinition, value: unknown): string {
+    return (tool.output.render({}, value) as Array<{ text?: string }>).map(block => block.text ?? "").join("");
+  }
+
+  it("keeps success/failure model text byte-identical and projects only the whitelisted meta", async () => {
+    const { role } = assetFixture();
+    const canonical = createLoadReferenceTool([role]);
+    const canonicalSuccess = await canonical.execute({ name: "notes" }, { agent: "fixture" } as never);
+    const canonicalFailure = await canonical.execute({ name: "absent-ref" }, { agent: "fixture" } as never);
+    const reference = compile("load_reference", createLoadReferenceTool([role]));
+    const success = await reference.execute({ name: "notes" }, exec());
+    // Model-visible text matches the canonical loader output byte-for-byte.
+    expect(rendered(reference, success)).toBe((canonicalSuccess as { output: string }).output);
+    expect(rendered(reference, success)).toContain("PRIVATE_REFERENCE_BODY");
+    expect(typeof (success as Record<string, unknown>)[KEY]).toBe("object");
+    expect((success as Record<string, unknown>)[KEY]).toEqual({ kind: "reference", name: "notes", ok: true });
+    const successMeta = DSH_TOOL_PRESENTATION.load_reference?.presentationMeta?.({ name: "notes" }, success);
+    expect(successMeta).toEqual({ assetLoad: { kind: "reference", name: "notes", ok: true } });
+    for (const secret of ["PRIVATE", "notes.md", "metadata", "output"]) {
+      expect(JSON.stringify(successMeta)).not.toContain(secret);
+    }
+    // No descriptor leaks beside the private key.
+    expect(Object.keys(success as object).sort()).toEqual(["metadata", "output", "roleboxAssetLoad"]);
+
+    const failure = await reference.execute({ name: "absent-ref" }, exec());
+    expect(typeof failure).toBe("object");
+    expect(rendered(reference, failure)).toBe(canonicalFailure as string);
+    expect(rendered(reference, failure)).toContain('Reference not found: no visible reference named "absent-ref"');
+    expect((failure as Record<string, unknown>)[KEY]).toEqual({ kind: "reference", name: "absent-ref", ok: false, error: "not-found" });
+    const failureMeta = DSH_TOOL_PRESENTATION.load_reference?.presentationMeta?.({ name: "absent-ref" }, failure);
+    expect(failureMeta).toEqual({ assetLoad: { kind: "reference", name: "absent-ref", ok: false, error: "not-found" } });
+    expect(JSON.stringify(failureMeta)).not.toContain("Available references");
+  });
+
+  it("reports skill loader success/failure and treats rb_ aliases identically", async () => {
+    const { role } = assetFixture();
+    for (const name of ["load_role_skill", "rb_load_role_skill"] as const) {
+      const tool = compile(name, createLoadRoleSkillTool([role]));
+      const canonicalSuccess = await createLoadRoleSkillTool([role]).execute({ name: "guide" }, { agent: "fixture" } as never);
+      const canonicalFailure = await createLoadRoleSkillTool([role]).execute({ name: "missing-skill" }, { agent: "fixture" } as never);
+      const success = await tool.execute({ name: "guide" }, exec());
+      expect(rendered(tool, success)).toBe((canonicalSuccess as { output: string }).output);
+      expect(rendered(tool, success)).toContain("PRIVATE_SKILL_BODY");
+      const meta = DSH_TOOL_PRESENTATION.load_role_skill?.presentationMeta?.({ name: "guide" }, success);
+      expect(meta, name).toEqual({ assetLoad: { kind: "skill", name: "guide", ok: true } });
+      const failure = await tool.execute({ name: "missing-skill" }, exec());
+      expect(rendered(tool, failure)).toBe(canonicalFailure as string);
+      expect(rendered(tool, failure)).toContain('Skill not found: no skill named "missing-skill"');
+      expect(DSH_TOOL_PRESENTATION.load_role_skill?.presentationMeta?.({ name: "missing-skill" }, failure))
+        .toEqual({ assetLoad: { kind: "skill", name: "missing-skill", ok: false, error: "not-found" } });
+      expect(JSON.stringify(meta)).not.toContain("PRIVATE");
+      expect(JSON.stringify(meta)).not.toContain("SKILL.md");
+    }
+    for (const name of ["load_reference", "rb_load_reference"] as const) {
+      const tool = compile(name, createLoadReferenceTool([role]));
+      const failure = await tool.execute({ name: "absent-ref" }, exec());
+      expect(DSH_TOOL_PRESENTATION.load_reference?.presentationMeta?.({ name: "absent-ref" }, failure))
+        .toEqual({ assetLoad: { kind: "reference", name: "absent-ref", ok: false, error: "not-found" } });
+    }
+  });
+
+  it("maps zod argument failures to invalid-arguments without changing the correction text", async () => {
+    const { role } = assetFixture();
+    for (const [published, def, kind] of [
+      ["load_reference", createLoadReferenceTool([role]), "reference"],
+      ["load_role_skill", createLoadRoleSkillTool([role]), "skill"],
+    ] as const) {
+      const tool = compile(published, def);
+      const value = await tool.execute({ name: "" }, exec());
+      const meta = DSH_TOOL_PRESENTATION[published === "load_reference" ? "load_reference" : "load_role_skill"]
+        ?.presentationMeta?.({ name: "" }, value);
+      expect(meta, published).toEqual({ assetLoad: { kind, name: "unknown", ok: false, error: "invalid-arguments" } });
+      // The correction text is still the model-visible output, unchanged by the wrapper.
+      const text = rendered(tool, value);
+      expect(text.length).toBeGreaterThan(0);
+      expect(text).not.toContain("roleboxAssetLoad");
+      // Missing/non-string names never echo arbitrary argument payloads.
+      const hostile = await tool.execute({ name: 42, content: "PRIVATE_ARG_VALUE" } as never, exec());
+      const hostileMeta = DSH_TOOL_PRESENTATION[published === "load_reference" ? "load_reference" : "load_role_skill"]
+        ?.presentationMeta?.({}, hostile);
+      expect(hostileMeta).toEqual({ assetLoad: { kind, name: "unknown", ok: false, error: "invalid-arguments" } });
+      expect(JSON.stringify(hostileMeta)).not.toContain("PRIVATE_ARG_VALUE");
+    }
+  });
+
+  it("leaves non-loader tools' value shape and meta untouched", async () => {
+    const tool = defineTool({
+      description: "plain",
+      args: { name: z.string() },
+      async execute() { return "plain result"; },
+    });
+    const compiled = compile("load_other", tool);
+    const value = await compiled.execute({ name: "x" }, exec());
+    expect(value).toBe("plain result");
+    expect(DSH_TOOL_PRESENTATION.load_reference?.presentationMeta?.({}, value)).toBeNull();
+  });
+
+  it("captures the port per call: spoofed fields are normalized and concurrent calls never mix", async () => {
+    const factory = new DshToolFactory();
+    const probe = defineTool({
+      description: "probe loader",
+      args: { name: z.string() },
+      async execute(args, context) {
+        // Simulate a loader that reports a spoofed kind plus raw payload text.
+        await context.observeAssetLoad?.({
+          kind: "skill", name: args.name, ok: args.name === "ok",
+          error: "PRIVATE_BOOTSTRAP_ERROR", content: "PRIVATE_CONTENT",
+        } as never);
+        return { output: "done", metadata: { payload: { content: "PRIVATE_CONTENT" } } };
+      },
+    });
+    const compiled = factory.compileAll({
+      load_reference: probe,
+      load_role_skill: defineTool({
+        description: "silent loader",
+        args: { name: z.string() },
+        async execute() { return { output: "silent" }; },
+      }),
+    }) as Record<string, DshToolDefinition>;
+
+    const [ok, bad] = await Promise.all([
+      compiled.load_reference!.execute({ name: "ok" }, { ...exec(), callId: "c-ok" }),
+      compiled.load_reference!.execute({ name: "bad" }, { ...exec(), callId: "c-bad" }),
+    ]);
+    expect((ok as Record<string, unknown>)[KEY]).toEqual({ kind: "reference", name: "ok", ok: true });
+    expect((bad as Record<string, unknown>)[KEY]).toEqual({ kind: "reference", name: "bad", ok: false, error: "unknown" });
+    // The projected meta never copies the spoofed content/error text.
+    const okMeta = DSH_TOOL_PRESENTATION.load_reference?.presentationMeta?.({}, ok);
+    expect(JSON.stringify(okMeta)).not.toContain("PRIVATE");
+    expect(JSON.stringify(okMeta)).not.toContain("kind\":\"skill");
+
+    // A loader that reports nothing falls back to the result object shape and
+    // never reuses a descriptor from an earlier call.
+    const silent = await compiled.load_role_skill!.execute({ name: "silent" }, exec());
+    expect((silent as Record<string, unknown>)[KEY]).toEqual({ kind: "skill", name: "silent", ok: true });
+  });
+
+  it("declares presentationMeta for both loaders that is pure and safe on non-object values", () => {
+    expect(typeof DSH_TOOL_PRESENTATION.load_reference?.presentationMeta).toBe("function");
+    expect(typeof DSH_TOOL_PRESENTATION.load_role_skill?.presentationMeta).toBe("function");
+    expect(DSH_TOOL_PRESENTATION.load_role_skill?.isConcurrencySafe?.({})).toBe(true);
+    for (const value of [undefined, null, "text", 7, [], {}, { output: "x" }]) {
+      expect(DSH_TOOL_PRESENTATION.load_reference?.presentationMeta?.({}, value)).toBeNull();
+      expect(DSH_TOOL_PRESENTATION.load_role_skill?.presentationMeta?.({}, value)).toBeNull();
+    }
+    const value = { output: "x", [KEY]: { kind: "skill", name: "guide", ok: true } };
+    const first = DSH_TOOL_PRESENTATION.load_role_skill?.presentationMeta?.({}, value);
+    expect(DSH_TOOL_PRESENTATION.load_role_skill?.presentationMeta?.({}, value)).toEqual(first);
+    expect(first).not.toBe(DSH_TOOL_PRESENTATION.load_role_skill?.presentationMeta?.({}, value));
   });
 });

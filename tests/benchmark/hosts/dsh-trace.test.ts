@@ -706,3 +706,896 @@ function parseableSnapshot(value: unknown): boolean {
   return Array.isArray(snapshot.fileEvents) && Array.isArray(snapshot.sessions)
     && snapshot.sources !== null && typeof snapshot.sources === "object";
 }
+
+// ── Asset-load capture ─────────────────────────────────────────────────────
+
+describe("asset-load trace capture", () => {
+  interface SessionEvent {
+    type: string;
+    seq?: number;
+    data: Record<string, unknown>;
+  }
+
+  function call(
+    seq: number,
+    turn: number,
+    step: number,
+    callId: string,
+    name: string,
+    args: unknown = {},
+  ): SessionEvent {
+    return {
+      seq,
+      type: "tool/call",
+      data: {
+        turn, step, callId, name,
+        arguments: typeof args === "string" ? args : JSON.stringify(args),
+      },
+    };
+  }
+
+  function resultEvent(
+    seq: number,
+    turn: number,
+    step: number,
+    callId: string,
+    isError = false,
+    extra: Record<string, unknown> = {},
+  ): SessionEvent {
+    return {
+      seq,
+      type: "tool/result",
+      data: { turn, step, message: { toolCallId: callId, isError }, ...extra },
+    };
+  }
+
+  function exec(session: string, name: string, callId: string | undefined, args: unknown = {}) {
+    return {
+      name,
+      ...(callId !== undefined ? { callId } : {}),
+      arguments: args,
+      agent: { session: { id: session } },
+    };
+  }
+
+  function descriptor(kind: "skill" | "reference", name: string, ok: boolean, error?: string) {
+    return { assetLoad: { kind, name, ok, ...(error !== undefined ? { error } : {}) } };
+  }
+
+  function fsWrite(root: string, recorder: ReturnType<typeof createDshTraceRecorder>, session: string, callId: string | undefined, path = "src/a.ts") {
+    recorder.recordFsObserved(
+      { targetKey: join(root, path) },
+      { kind: "present", version: "v-1" },
+      exec(session, "write", callId),
+    );
+  }
+
+  it("captures a native skill success with turn/step/callSeq/sessionSeq and no content", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    recorder.recordSessionEvent("s1", call(10, 1, 2, "c-skill", "skill", { name: "fixture-note" }));
+    recorder.recordToolResult(
+      exec("s1", "skill", "c-skill", { name: "fixture-note" }),
+      { isError: false, value: { name: "fixture-note", provider: "rolebox", content: "PRIVATE_SKILL_BODY" } },
+    );
+    recorder.recordSessionEvent("s1", resultEvent(11, 1, 2, "c-skill"));
+    const snapshot = recorder.snapshot();
+    expect(snapshot.assetEvents).toEqual([{
+      seq: 1,
+      at: expect.any(Number),
+      session: "s1",
+      tool: "skill",
+      loader: "native-skill",
+      kind: "skill",
+      name: "fixture-note",
+      success: true,
+      turn: 1,
+      step: 2,
+      callSeq: 10,
+      sessionSeq: 11,
+    }]);
+    expect(snapshot.assetEventsTotal).toBe(1);
+    // No write/declare reference exists, so no before-* flag is guessed.
+    expect("beforeFirstWrite" in snapshot.assetEvents![0]!).toBe(false);
+    expect("beforeFirstWriteInTurn" in snapshot.assetEvents![0]!).toBe(false);
+    expect("beforeFirstGraphDeclare" in snapshot.assetEvents![0]!).toBe(false);
+    const serialized = JSON.stringify(snapshot);
+    for (const secret of ["PRIVATE_SKILL_BODY", "fixture-note\":\"", root, "provider"]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("classifies rolebox loader outcomes from meta and the private value key without duplication", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const openCall = (session: string, seq: number, callId: string, name: string, args: unknown) => {
+      recorder.recordSessionEvent(session, call(seq, 1, 0, callId, name, args));
+    };
+
+    // 1. meta success
+    openCall("s1", 1, "c1", "load_reference", { name: "guide" });
+    recorder.recordToolResult(
+      exec("s1", "load_reference", "c1", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true), value: { output: "## Reference: guide" } },
+    );
+    recorder.recordSessionEvent("s1", resultEvent(2, 1, 0, "c1"));
+
+    // 2. failure riding the private value key (no meta)
+    openCall("s1", 3, "c2", "load_reference", { name: "missing" });
+    recorder.recordToolResult(
+      exec("s1", "load_reference", "c2", { name: "missing" }),
+      {
+        isError: false,
+        value: {
+          output: "Reference not found...",
+          roleboxAssetLoad: { kind: "reference", name: "missing", ok: false, error: "not-found" },
+        },
+      },
+    );
+    recorder.recordSessionEvent("s1", resultEvent(4, 1, 0, "c2"));
+
+    // 3. malformed meta + object result: falls back to the canonical success shape
+    openCall("s1", 5, "c3", "load_role_skill", { name: "guide-skill" });
+    recorder.recordToolResult(
+      exec("s1", "load_role_skill", "c3", { name: "guide-skill", content: "PRIVATE_ARG" }),
+      { isError: false, meta: { assetLoad: { kind: "bogus", name: "spoofed" } }, value: { output: "ok" } },
+    );
+    recorder.recordSessionEvent("s1", resultEvent(6, 1, 0, "c3"));
+
+    // 4. malformed meta + string result: a failed attempt with the closed tool-error category
+    openCall("s1", 7, "c4", "load_reference", { name: "odd" });
+    recorder.recordToolResult(
+      exec("s1", "load_reference", "c4", { name: "odd" }),
+      { isError: false, meta: { assetLoad: "PRIVATE_META_TEXT" }, value: "PRIVATE_FAILURE_TEXT" },
+    );
+    recorder.recordSessionEvent("s1", resultEvent(8, 1, 0, "c4"));
+
+    // 5. rb_ collision alias: same loader identity, published tool name kept
+    openCall("s1", 9, "c5", "rb_load_reference", { name: "guide" });
+    recorder.recordToolResult(
+      exec("s1", "rb_load_reference", "c5", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true) },
+    );
+    recorder.recordSessionEvent("s1", resultEvent(10, 1, 0, "c5"));
+
+    const events = recorder.snapshot().assetEvents!;
+    expect(events).toHaveLength(5);
+    expect(events.map(event => [event.tool, event.loader, event.kind, event.name, event.success, event.error])).toEqual([
+      ["load_reference", "role-reference", "reference", "guide", true, undefined],
+      ["load_reference", "role-reference", "reference", "missing", false, "not-found"],
+      ["load_role_skill", "role-skill", "skill", "guide-skill", true, undefined],
+      ["load_reference", "role-reference", "reference", "odd", false, "tool-error"],
+      ["rb_load_reference", "role-reference", "reference", "guide", true, undefined],
+    ]);
+    expect(events.map(event => [event.callSeq, event.sessionSeq])).toEqual([
+      [1, 2], [3, 4], [5, 6], [7, 8], [9, 10],
+    ]);
+    expect(recorder.snapshot().assetEventsTotal).toBe(5);
+    // Every event has turn/step backfilled from the pending call.
+    expect(events.every(event => event.turn === 1 && event.step === 0)).toBe(true);
+    const serialized = JSON.stringify(events);
+    for (const secret of ["PRIVATE_ARG", "PRIVATE_META_TEXT", "PRIVATE_FAILURE_TEXT", "spoofed", "output"]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("maps native skill failure codes only from error.info.code and never reads error text", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const cases: Array<[string, string | undefined, string]> = [
+      ["UNKNOWN_TOOL", "UNKNOWN_TOOL", "unavailable"],
+      ["TOOL_ACTIVATION_FAILED", "TOOL_ACTIVATION_FAILED", "unavailable"],
+      ["TOOL_CONTEXT_UNAVAILABLE", "TOOL_CONTEXT_UNAVAILABLE", "unavailable"],
+      ["ABORTED", "ABORTED", "cancelled"],
+      ["ABORTED_BEFORE_DISPATCH", "ABORTED_BEFORE_DISPATCH", "cancelled"],
+      ["APPROVAL_DENIED", "APPROVAL_DENIED", "denied"],
+      ["INVALID_TOOL_OUTPUT", "INVALID_TOOL_OUTPUT", "invalid-output"],
+      ["EACCES", "EACCES", "tool-error"],
+      ["missing-code", undefined, "tool-error"],
+    ];
+    cases.forEach(([name, code, _expected], index) => {
+      recorder.recordToolResult(
+        exec("s1", "skill", `c${index}`, { name }),
+        {
+          isError: true,
+          value: "PRIVATE_ERROR_VALUE",
+          content: [{ text: "PRIVATE_ERROR_CONTENT" }],
+          ...(code !== undefined ? { error: { info: { name: "ToolError", code, reason: "PRIVATE_REASON" } } } : {}),
+        } as never,
+      );
+    });
+    const events = recorder.snapshot().assetEvents!;
+    expect(events.map(event => [event.name, event.success, event.error])).toEqual(
+      cases.map(([name, _code, expected]) => [name, false, expected]),
+    );
+    // No tool/call was observed: PTC-like calls omit turn/step/callSeq/sessionSeq.
+    expect(events.every(event => event.turn === undefined && event.sessionSeq === undefined)).toBe(true);
+    const serialized = JSON.stringify(events);
+    for (const secret of ["PRIVATE_ERROR_VALUE", "PRIVATE_ERROR_CONTENT", "PRIVATE_REASON", "ToolError"]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("classifies rolebox loader DSH-layer failures from error.info.code and rejects non-success value shapes", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const identity: Record<string, [string, string]> = {
+      load_reference: ["role-reference", "reference"],
+      load_role_skill: ["role-skill", "skill"],
+      rb_load_reference: ["role-reference", "reference"],
+      rb_load_role_skill: ["role-skill", "skill"],
+    };
+    const tools = Object.keys(identity);
+    const codeCases: Array<[string, unknown, string]> = [
+      ["ABORTED", "ABORTED", "cancelled"],
+      ["aborted-before-dispatch", "ABORTED_BEFORE_DISPATCH", "cancelled"],
+      ["UNKNOWN_TOOL", "UNKNOWN_TOOL", "unavailable"],
+      ["TOOL_ACTIVATION_FAILED", "TOOL_ACTIVATION_FAILED", "unavailable"],
+      ["TOOL_CONTEXT_UNAVAILABLE", "TOOL_CONTEXT_UNAVAILABLE", "unavailable"],
+      ["INVALID_TOOL_OUTPUT", "INVALID_TOOL_OUTPUT", "invalid-output"],
+      ["APPROVAL_DENIED", "APPROVAL_DENIED", "denied"],
+      ["APPROVAL_PENDING", "APPROVAL_PENDING", "denied"],
+      ["TOOL_DISCLOSED", "TOOL_DISCLOSED", "tool-error"],
+      ["EACCES", "EACCES", "tool-error"],
+      ["missing-code", undefined, "tool-error"],
+      ["numeric-code", 42, "tool-error"],
+      ["object-code", { code: "ABORTED" }, "tool-error"],
+    ];
+    tools.forEach((tool, toolIndex) => {
+      codeCases.forEach(([_label, code, _expected], index) => {
+        const callId = `c-${toolIndex}-${index}`;
+        const name = `asset-${index}`;
+        recorder.recordSessionEvent("s1", call(1 + index, 1, toolIndex, callId, tool, { name }));
+        recorder.recordToolResult(
+          exec("s1", tool, callId, { name }),
+          {
+            isError: true,
+            // A failed DSH-layer result can still carry a wrapper value/meta; neither may flip it to success.
+            value: { output: "PRIVATE_OUTPUT", roleboxAssetLoad: "PRIVATE_BAD_DESCRIPTOR" },
+            content: [{ text: "PRIVATE_CONTENT" }],
+            meta: { assetLoad: "PRIVATE_META" },
+            error: {
+              info: {
+                name: "PRIVATE_ERROR_NAME",
+                ...(code !== undefined ? { code } : {}),
+                reason: "PRIVATE_REASON",
+                message: "PRIVATE_MESSAGE",
+              },
+            },
+          } as never,
+        );
+      });
+    });
+    const events = recorder.snapshot().assetEvents!;
+    expect(events).toHaveLength(tools.length * codeCases.length);
+    expect(events.map(event => [event.tool, event.loader, event.kind, event.name, event.success, event.error])).toEqual(
+      tools.flatMap(tool => codeCases.map(([_label, _code, error], index) => [
+        tool, ...identity[tool]!, `asset-${index}`, false, error,
+      ])),
+    );
+    // Live-only capture: call identity is bound from the pending tool/call but
+    // the durable tool/result never arrives, so sessionSeq stays absent.
+    expect(events.every(event => event.turn === 1 && event.callSeq !== undefined && event.sessionSeq === undefined)).toBe(true);
+    const serialized = JSON.stringify(events);
+    for (const secret of [
+      "PRIVATE_OUTPUT", "PRIVATE_BAD_DESCRIPTOR", "PRIVATE_CONTENT", "PRIVATE_META",
+      "PRIVATE_ERROR_NAME", "PRIVATE_REASON", "PRIVATE_MESSAGE", "ABORTED", "TOOL_DISCLOSED",
+      "UNKNOWN_TOOL", "INVALID_TOOL_OUTPUT", "APPROVAL_",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+
+    // Value-shape classification: for rolebox loaders only a non-array object
+    // value is the success shape; isError true or any other shape is a failure.
+    const shapeRecorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const shapes: Array<[string, boolean, unknown, string | undefined, boolean, string | undefined]> = [
+      // [label, isError, value, code, expectedSuccess, expectedError]
+      ["isError-false-string", false, "PRIVATE_TEXT", undefined, false, "tool-error"],
+      ["isError-false-null", false, null, undefined, false, "tool-error"],
+      ["isError-false-array", false, ["PRIVATE_ARRAY"], undefined, false, "tool-error"],
+      ["isError-false-number", false, 7, "EACCES", false, "tool-error"],
+      ["isError-true-object-aborted", true, { output: "PRIVATE_OBJECT" }, "ABORTED_BEFORE_DISPATCH", false, "cancelled"],
+      ["isError-true-object-unavailable", true, { output: "PRIVATE_OBJECT" }, "TOOL_CONTEXT_UNAVAILABLE", false, "unavailable"],
+      ["isError-true-object-nocode", true, { output: "PRIVATE_OBJECT" }, undefined, false, "tool-error"],
+      ["isError-false-object-ok", false, { output: "PRIVATE_OBJECT" }, undefined, true, undefined],
+      ["isError-false-object-code", false, { output: "PRIVATE_OBJECT" }, "APPROVAL_DENIED", true, undefined],
+    ];
+    shapes.forEach(([label, isError, value, code, _expectedSuccess, _expectedError], index) => {
+      const callId = `shape-${index}`;
+      shapeRecorder.recordSessionEvent("s1", call(index + 1, 1, 0, callId, "load_role_skill", { name: label }));
+      shapeRecorder.recordToolResult(
+        exec("s1", "load_role_skill", callId, { name: label }),
+        {
+          isError,
+          value,
+          ...(code !== undefined ? { error: { info: { name: "PrivateToolError", code } } } : {}),
+        } as never,
+      );
+    });
+    // Malformed arguments win over the value/error-code fallbacks.
+    shapeRecorder.recordSessionEvent("s1", call(50, 1, 0, "shape-invalid", "load_reference", "not json"));
+    shapeRecorder.recordToolResult(
+      exec("s1", "load_reference", "shape-invalid", "not json"),
+      { isError: true, value: "PRIVATE_TEXT", error: { info: { code: "ABORTED" } } } as never,
+    );
+    const shapeEvents = shapeRecorder.snapshot().assetEvents!;
+    expect(shapeEvents.slice(0, shapes.length).map(event => [event.name, event.success, event.error])).toEqual(
+      shapes.map(([label, _isError, _value, _code, expectedSuccess, expectedError]) => [label, expectedSuccess, expectedError]),
+    );
+    expect(shapeEvents.at(-1)).toMatchObject({
+      tool: "load_reference", name: "unknown", success: false, error: "invalid-arguments",
+    });
+    const shapeSerialized = JSON.stringify(shapeEvents);
+    for (const secret of ["PRIVATE_TEXT", "PRIVATE_ARRAY", "PRIVATE_OBJECT", "PrivateToolError", "not json"]) {
+      expect(shapeSerialized).not.toContain(secret);
+    }
+  });
+
+  it("keeps live tools/result and durable-only classification in parity for rolebox loaders and native skill", async () => {
+    const root = await workspace();
+    const tools: Array<[string, string, string]> = [
+      ["load_reference", "role-reference", "reference"],
+      ["load_role_skill", "role-skill", "skill"],
+      ["rb_load_reference", "role-reference", "reference"],
+      ["rb_load_role_skill", "role-skill", "skill"],
+      ["skill", "native-skill", "skill"],
+    ];
+    const codes: Array<[string | undefined, string]> = [
+      ["ABORTED", "cancelled"],
+      ["ABORTED_BEFORE_DISPATCH", "cancelled"],
+      ["UNKNOWN_TOOL", "unavailable"],
+      ["TOOL_ACTIVATION_FAILED", "unavailable"],
+      ["TOOL_CONTEXT_UNAVAILABLE", "unavailable"],
+      ["INVALID_TOOL_OUTPUT", "invalid-output"],
+      ["APPROVAL_DENIED", "denied"],
+      ["APPROVAL_PENDING", "denied"],
+      ["TOOL_DISCLOSED", "tool-error"],
+      ["EACCES", "tool-error"],
+      [undefined, "tool-error"],
+    ];
+    const requestName = (tool: string) => (tool === "skill" ? "fixture-note" : "guide");
+    const buildFailures = (mode: "live" | "durable") => {
+      const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+      tools.forEach(([tool]) => {
+        codes.forEach(([code], index) => {
+          const callId = `${tool}-${code ?? "none"}`;
+          const name = requestName(tool);
+          recorder.recordSessionEvent("s1", call(1 + index * 2, 1, 0, callId, tool, { name }));
+          if (mode === "live") {
+            recorder.recordToolResult(
+              exec("s1", tool, callId, { name }),
+              {
+                isError: true,
+                value: { output: "PRIVATE_OUTPUT" },
+                ...(code !== undefined
+                  ? { error: { info: { name: "PrivateToolError", code, reason: "PRIVATE_REASON" } } }
+                  : {}),
+              } as never,
+            );
+          }
+          recorder.recordSessionEvent("s1", resultEvent(2 + index * 2, 1, 0, callId, true, code !== undefined
+            ? { error: { name: "PrivateToolError", code, reason: "PRIVATE_REASON" } }
+            : {}));
+        });
+      });
+      return recorder.snapshot().assetEvents!;
+    };
+    const normalize = (events: ReturnType<typeof buildFailures>) => events.map(event => ({ ...event, at: 0 }));
+    const live = buildFailures("live");
+    const durable = buildFailures("durable");
+    expect(live).toHaveLength(tools.length * codes.length);
+    expect(normalize(live)).toEqual(normalize(durable));
+    expect(live.map(event => [event.tool, event.loader, event.kind, event.name, event.success, event.error])).toEqual(
+      tools.flatMap(([tool, loader, kind]) => codes.map(([_code, error]) => [
+        tool, loader, kind, requestName(tool), false, error,
+      ])),
+    );
+    expect(live.every(event => event.turn === 1 && event.step === 0
+      && event.callSeq !== undefined && event.sessionSeq === event.callSeq + 1)).toBe(true);
+    const serialized = JSON.stringify({ live, durable });
+    for (const secret of [
+      "PRIVATE_OUTPUT", "PRIVATE_REASON", "PrivateToolError",
+      "ABORTED", "TOOL_DISCLOSED", "UNKNOWN_TOOL", "INVALID_TOOL_OUTPUT", "APPROVAL_",
+      "TOOL_ACTIVATION_FAILED", "TOOL_CONTEXT_UNAVAILABLE",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+
+    // Success parity: tools/result (object value or isError false) and the
+    // durable-only fallback both record success with no error category.
+    const buildSuccess = (mode: "live" | "durable") => {
+      const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+      tools.forEach(([tool], index) => {
+        const callId = `${tool}-ok`;
+        const name = requestName(tool);
+        recorder.recordSessionEvent("s1", call(1 + index * 2, 1, 0, callId, tool, { name }));
+        if (mode === "live") {
+          recorder.recordToolResult(
+            exec("s1", tool, callId, { name }),
+            { isError: false, value: { output: "PRIVATE_BODY" } } as never,
+          );
+        }
+        recorder.recordSessionEvent("s1", resultEvent(2 + index * 2, 1, 0, callId));
+      });
+      return recorder.snapshot().assetEvents!;
+    };
+    const liveSuccess = buildSuccess("live");
+    const durableSuccess = buildSuccess("durable");
+    expect(normalize(liveSuccess)).toEqual(normalize(durableSuccess));
+    expect(liveSuccess.map(event => [event.tool, event.loader, event.name, event.success, event.error])).toEqual(
+      tools.map(([tool, loader]) => [tool, loader, requestName(tool), true, undefined]),
+    );
+    expect(JSON.stringify(liveSuccess)).not.toContain("PRIVATE_BODY");
+  });
+
+  it("treats malformed/missing argument names as invalid-arguments and hashes path-shaped names", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const encodings: unknown[] = [
+      "not json at all",
+      { name: 42 },
+      { name: "" },
+      { name: "   " },
+      { name: "ok-\u0000name" },
+      { something_else: "PRIVATE_ARG" },
+      { name: "/private/role/skills/guide/SKILL.md" },
+      { name: `long-${"a".repeat(300)}` },
+    ];
+    const invalidIndexes = new Set([0, 1, 2, 3, 5]);
+    encodings.forEach((args, index) => {
+      recorder.recordSessionEvent("s1", call(index + 1, 1, 0, `c${index}`, "load_reference", args));
+      recorder.recordToolResult(
+        exec("s1", "load_reference", `c${index}`, args),
+        invalidIndexes.has(index)
+          ? { isError: false }
+          : { isError: false, value: { output: "ok" } },
+      );
+      recorder.recordSessionEvent("s1", resultEvent(index + 100, 1, 0, `c${index}`));
+    });
+    const events = recorder.snapshot().assetEvents!;
+    // Invalid encodings never reach the descriptor branch: they fail as
+    // invalid-arguments with name "unknown".
+    // (The first four have invalid parsed arguments; the control-char name is valid after cleaning.)
+    expect(events.slice(0, 4)).toMatchObject([
+      { name: "unknown", success: false, error: "invalid-arguments" },
+      { name: "unknown", success: false, error: "invalid-arguments" },
+      { name: "unknown", success: false, error: "invalid-arguments" },
+      { name: "unknown", success: false, error: "invalid-arguments" },
+    ]);
+    expect(events[4]).toMatchObject({ name: "ok-name" });
+    expect(events[4]!.error).toBeUndefined();
+    expect(events[5]).toMatchObject({ name: "unknown", success: false, error: "invalid-arguments" });
+    expect(events[6]!.name).toMatch(/^~name\/[a-f0-9]{16}$/);
+    expect(events[7]!.name).toHaveLength(200);
+    const serialized = JSON.stringify(events);
+    for (const secret of ["PRIVATE_ARG", "not json at all", "/private/role", "SKILL.md"]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("backfills sessionSeq and creates the event from a durable tool/result when tools/result was missed", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    recorder.recordSessionEvent("s1", call(1, 2, 1, "c-durable", "load_role_skill", { name: "ghost" }));
+    // Only the durable session event arrives (tools/result never captured).
+    recorder.recordSessionEvent("s1", resultEvent(2, 2, 1, "c-durable", false, {
+      meta: descriptor("skill", "ghost", false, "unreadable"),
+    }));
+    const snapshot = recorder.snapshot();
+    expect(snapshot.assetEvents).toEqual([{
+      seq: 1,
+      at: expect.any(Number),
+      session: "s1",
+      tool: "load_role_skill",
+      loader: "role-skill",
+      kind: "skill",
+      name: "ghost",
+      success: false,
+      error: "unreadable",
+      turn: 2,
+      step: 1,
+      callSeq: 1,
+      sessionSeq: 2,
+    }]);
+    expect(snapshot.assetEventsTotal).toBe(1);
+
+    // A durable event for an unrecognized tool with no asset meta is ignored.
+    recorder.recordSessionEvent("s1", call(3, 2, 2, "c-other", "read", { file_path: "x" }));
+    recorder.recordSessionEvent("s1", resultEvent(4, 2, 2, "c-other"));
+    expect(recorder.snapshot().assetEventsTotal).toBe(1);
+  });
+
+  it("derives before* flags from real capture order for writes and graph_declare", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const load = (seq: number, callId: string, name: string, ok = true, error?: string) => {
+      recorder.recordSessionEvent("s1", call(seq, 1, 0, callId, "load_reference", { name }));
+      recorder.recordToolResult(
+        exec("s1", "load_reference", callId, { name }),
+        ok
+          ? { isError: false, meta: descriptor("reference", name, true) }
+          : { isError: false, meta: descriptor("reference", name, false, error) },
+      );
+      recorder.recordSessionEvent("s1", resultEvent(seq + 1, 1, 0, callId));
+    };
+    // Load 1 completes before the first write.
+    load(1, "c1", "guide");
+    // The write's tool/call maps its fs observation to turn 1.
+    recorder.recordSessionEvent("s1", call(3, 1, 1, "c-write", "write", { file_path: "src/a.ts" }));
+    fsWrite(root, recorder, "s1", "c-write");
+    recorder.recordToolResult(exec("s1", "write", "c-write", {}), { isError: false });
+    recorder.recordSessionEvent("s1", resultEvent(4, 1, 1, "c-write"));
+    // Load 2 completes after the write but before the graph declaration.
+    load(5, "c2", "guide");
+    recorder.recordSessionEvent("s1", call(7, 1, 2, "c-graph", "graph_declare", {
+      graph_id: "g", declaration: { version: 3, name: "g", nodes: [], edges: [] },
+    }));
+    // Load 3 completes after the declaration request.
+    load(8, "c3", "guide");
+    // A failed attempt after every threshold is still marked false, not omitted.
+    load(10, "c4", "missing", false, "not-found");
+
+    const events = recorder.snapshot().assetEvents!;
+    expect(events.map(event => [
+      event.name, event.success, event.error,
+      event.beforeFirstWrite, event.beforeFirstWriteInTurn, event.beforeFirstGraphDeclare,
+    ])).toEqual([
+      ["guide", true, undefined, true, true, true],
+      ["guide", true, undefined, false, false, true],
+      ["guide", true, undefined, false, false, false],
+      ["missing", false, "not-found", false, false, false],
+    ]);
+    // Thresholds survive when the asset stream itself has more than 256 events;
+    // graph_declare was a real tool/call, so the declare order is its arrival.
+    expect(recorder.snapshot().fileEventsTotal).toBe(1);
+  });
+
+  it("separates beforeFirstWrite from beforeFirstWriteInTurn across turns", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    // Turn 1: one write.
+    recorder.recordSessionEvent("s2", call(1, 1, 0, "w1", "write", { file_path: "src/a.ts" }));
+    fsWrite(root, recorder, "s2", "w1");
+    recorder.recordSessionEvent("s2", resultEvent(2, 1, 0, "w1"));
+    // Turn 2: load, then its own write.
+    recorder.recordSessionEvent("s2", { seq: 3, type: "turn/start", data: { turn: 2 } });
+    recorder.recordSessionEvent("s2", { seq: 4, type: "step/start", data: { turn: 2, step: 0 } });
+    recorder.recordSessionEvent("s2", call(5, 2, 0, "l1", "load_reference", { name: "guide" }));
+    recorder.recordToolResult(
+      exec("s2", "load_reference", "l1", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true) },
+    );
+    recorder.recordSessionEvent("s2", resultEvent(6, 2, 0, "l1"));
+    recorder.recordSessionEvent("s2", call(7, 2, 1, "w2", "write", { file_path: "src/b.ts" }));
+    fsWrite(root, recorder, "s2", "w2", "src/b.ts");
+    recorder.recordSessionEvent("s2", resultEvent(8, 2, 1, "w2"));
+    // Turn 3: load with no write in that turn.
+    recorder.recordSessionEvent("s2", { seq: 9, type: "turn/start", data: { turn: 3 } });
+    recorder.recordSessionEvent("s2", { seq: 10, type: "step/start", data: { turn: 3, step: 0 } });
+    recorder.recordSessionEvent("s2", call(11, 3, 0, "l2", "load_reference", { name: "guide" }));
+    recorder.recordToolResult(
+      exec("s2", "load_reference", "l2", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true) },
+    );
+    recorder.recordSessionEvent("s2", resultEvent(12, 3, 0, "l2"));
+
+    const events = recorder.snapshot().assetEvents!;
+    expect(events.map(event => [event.turn, event.beforeFirstWrite, event.beforeFirstWriteInTurn])).toEqual([
+      [2, false, true],
+      [3, false, undefined],
+    ]);
+    // A session with no observed write omits both write flags.
+    recorder.recordToolResult(
+      exec("s3", "load_reference", "l3", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true) },
+    );
+    const last = recorder.snapshot().assetEvents!.at(-1)!;
+    expect(last.session).toBe("s3");
+    expect("beforeFirstWrite" in last).toBe(false);
+    expect("beforeFirstWriteInTurn" in last).toBe(false);
+  });
+
+  it("isolates parent and child sessions and the same callId across sessions", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    // Parent writes before the child ever loads.
+    recorder.recordSessionEvent("parent", call(1, 1, 0, "cw", "write", { file_path: "src/a.ts" }));
+    fsWrite(root, recorder, "parent", "cw");
+    recorder.recordSessionEvent("parent", resultEvent(2, 1, 0, "cw"));
+
+    // Child loads and then writes. Same callId as the parent's later load.
+    recorder.recordSessionEvent("child", call(1, 1, 0, "shared-call", "load_reference", { name: "guide" }));
+    recorder.recordToolResult(
+      exec("child", "load_reference", "shared-call", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true) },
+    );
+    recorder.recordSessionEvent("child", resultEvent(2, 1, 0, "shared-call"));
+    recorder.recordSessionEvent("child", call(3, 1, 1, "cw-child", "write", { file_path: "src/child.ts" }));
+    fsWrite(root, recorder, "child", "cw-child", "src/child.ts");
+    recorder.recordSessionEvent("child", resultEvent(4, 1, 1, "cw-child"));
+
+    // Parent load (same call id as the child) completes after its own write.
+    recorder.recordSessionEvent("parent", call(3, 1, 1, "shared-call", "load_reference", { name: "guide" }));
+    recorder.recordToolResult(
+      exec("parent", "load_reference", "shared-call", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true) },
+    );
+    recorder.recordSessionEvent("parent", resultEvent(4, 1, 1, "shared-call"));
+
+    const events = recorder.snapshot().assetEvents!;
+    expect(events.map(event => [
+      event.session, event.callSeq, event.sessionSeq,
+      event.beforeFirstWrite, event.beforeFirstWriteInTurn,
+    ])).toEqual([
+      ["child", 1, 2, true, true],
+      ["parent", 3, 4, false, false],
+    ]);
+    // The parent's observed write never became the child's threshold.
+    expect(recorder.snapshot().fileEvents.map(event => [event.session, event.path])).toEqual([
+      ["parent", "src/a.ts"],
+      ["child", "src/child.ts"],
+    ]);
+  });
+
+  it("treats an observed delete as the first mutation threshold", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const load = (session: string, callId: string) => {
+      recorder.recordToolResult(
+        exec(session, "load_reference", callId, { name: "guide" }),
+        { isError: false, meta: descriptor("reference", "guide", true) },
+      );
+    };
+    // s1: load, then a delete observation (apply_patch absent) => true.
+    load("s1", "l1");
+    recorder.recordFsObserved(
+      { targetKey: join(root, "src", "gone.ts") },
+      { kind: "absent" },
+      exec("s1", "apply_patch", "patch-call"),
+    );
+    // s2: delete first, then load => false.
+    recorder.recordFsObserved(
+      { targetKey: join(root, "src", "gone2.ts") },
+      { kind: "absent" },
+      exec("s2", "apply_patch", "patch-call-2"),
+    );
+    load("s2", "l2");
+    const events = recorder.snapshot().assetEvents!;
+    expect(events.map(event => [event.session, event.beforeFirstWrite])).toEqual([
+      ["s1", true],
+      ["s2", false],
+    ]);
+  });
+
+  it("bounds asset events at 256 while counting every attempt, and keeps flags for retained events", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    for (let index = 0; index < 260; index++) {
+      recorder.recordToolResult(
+        exec("s1", "load_reference", `c${index}`, { name: `n${index}` }),
+        { isError: false, meta: descriptor("reference", `n${index}`, true) },
+      );
+    }
+    // A write after every load still determines the retained prefix's flag.
+    recorder.recordSessionEvent("s1", call(1, 1, 0, "cw", "write", { file_path: "src/a.ts" }));
+    fsWrite(root, recorder, "s1", "cw");
+    const snapshot = recorder.snapshot();
+    expect(snapshot.assetEvents).toHaveLength(256);
+    expect(snapshot.assetEventsTotal).toBe(260);
+    expect(snapshot.assetEvents![0]).toMatchObject({ seq: 1, name: "n0", beforeFirstWrite: true });
+    expect(snapshot.assetEvents!.at(-1)).toMatchObject({ seq: 256, name: "n255", beforeFirstWrite: true });
+    expect(snapshot.assetEvents!.map(event => event.seq)).toEqual(Array.from({ length: 256 }, (_, index) => index + 1));
+  });
+
+  it("counts writes beyond the 256-event fs cap for beforeFirstWrite and per-turn thresholds", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    // s1: load -> 256 reads -> write beyond the fs storage cap -> true flag.
+    recorder.recordToolResult(
+      exec("s1", "load_reference", "l1", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true) },
+    );
+    for (let index = 0; index < 256; index++) {
+      recorder.recordFsObserved(
+        { targetKey: join(root, "reads", `f${index}.ts`) },
+        { kind: "present", version: `v${index}` },
+        exec("s1", "read", `r${index}`),
+      );
+    }
+    recorder.recordFsObserved(
+      { targetKey: join(root, "src", "late.ts") },
+      { kind: "present", version: "v-late" },
+      exec("s1", "write", undefined),
+    );
+    const s1Event = recorder.snapshot().assetEvents!.find(event => event.session === "s1")!;
+    expect(s1Event.beforeFirstWrite).toBe(true);
+    expect(recorder.snapshot().fileEvents).toHaveLength(256);
+    expect(recorder.snapshot().fileEventsTotal).toBe(257);
+
+    // s2: 256 reads -> write (beyond cap, linked to turn 1) -> load => false.
+    for (let index = 0; index < 256; index++) {
+      recorder.recordFsObserved(
+        { targetKey: join(root, "more", `f${index}.ts`) },
+        { kind: "present", version: `v${index}` },
+        exec("s2", "read", `r${index}`),
+      );
+    }
+    recorder.recordSessionEvent("s2", call(1, 1, 0, "cw2", "write", { file_path: "src/late2.ts" }));
+    recorder.recordFsObserved(
+      { targetKey: join(root, "src", "late2.ts") },
+      { kind: "present", version: "v-late2" },
+      exec("s2", "write", "cw2"),
+    );
+    recorder.recordSessionEvent("s2", call(2, 1, 1, "l2", "load_reference", { name: "guide" }));
+    recorder.recordToolResult(
+      exec("s2", "load_reference", "l2", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true) },
+    );
+    const s2Event = recorder.snapshot().assetEvents!.find(event => event.session === "s2")!;
+    expect(s2Event.beforeFirstWrite).toBe(false);
+    expect(s2Event.beforeFirstWriteInTurn).toBe(false);
+  });
+
+  it("derives beforeFirstGraphDeclare from the declaration request arrival and rb_ aliases", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const loadOnly = (session: string, callId: string, name = "guide") => {
+      recorder.recordToolResult(
+        exec(session, "load_reference", callId, { name }),
+        { isError: false, meta: descriptor("reference", name, true) },
+      );
+    };
+    // s1: load completes before graph_declare call => true.
+    loadOnly("s1", "l1");
+    recorder.recordSessionEvent("s1", call(1, 1, 0, "g1", "graph_declare", {}));
+    // s2: graph_declare request arrives before the load completes => false.
+    recorder.recordSessionEvent("s2", call(1, 1, 0, "g2", "graph_declare", {}));
+    loadOnly("s2", "l2");
+    // s3: a load started before declaration but finishing after it => false
+    // (completion-order semantics, as documented).
+    recorder.recordSessionEvent("s3", call(1, 1, 0, "l3", "load_reference", { name: "guide" }));
+    recorder.recordSessionEvent("s3", call(2, 1, 0, "g3", "graph_declare", {}));
+    recorder.recordToolResult(
+      exec("s3", "load_reference", "l3", { name: "guide" }),
+      { isError: false, meta: descriptor("reference", "guide", true) },
+    );
+    // s4: rb_graph_declare is the same canonical declaration, so a later load is false.
+    recorder.recordSessionEvent("s4", call(1, 1, 0, "g4", "rb_graph_declare", {}));
+    loadOnly("s4", "l4");
+    // s5: no declaration => flag omitted.
+    loadOnly("s5", "l5");
+
+    const events = recorder.snapshot().assetEvents!;
+    expect(events.map(event => [event.session, event.beforeFirstGraphDeclare])).toEqual([
+      ["s1", true],
+      ["s2", false],
+      ["s3", false],
+      ["s4", false],
+      ["s5", undefined],
+    ]);
+    expect("beforeFirstGraphDeclare" in events.at(-1)!).toBe(false);
+    // A second declaration never resets the first-declaration threshold.
+    recorder.recordSessionEvent("s1", call(2, 1, 1, "g1b", "graph_declare", {}));
+    loadOnly("s1", "l1b");
+    const later = recorder.snapshot().assetEvents!.at(-1)!;
+    expect(later.session).toBe("s1");
+    expect(later.beforeFirstGraphDeclare).toBe(false);
+  });
+
+  it("captures slash skill-invocation user messages with turn/step and ordering", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const invoke = (session: string, seq: number, name: unknown, extra: Record<string, unknown> = {}) => {
+      recorder.recordSessionEvent(session, {
+        seq,
+        type: "user/message",
+        data: { source: { kind: "skill-invocation", name, form: "instructions" }, content: "PRIVATE_SKILL_CONTENT", ...extra },
+      });
+    };
+    // s1: write first then slash injection => beforeFirstWrite false.
+    recorder.recordFsObserved(
+      { targetKey: join(root, "src", "a.ts") },
+      { kind: "present", version: "v-1" },
+      exec("s1", "write", undefined),
+    );
+    recorder.recordSessionEvent("s1", { seq: 1, type: "turn/start", data: { turn: 2 } });
+    recorder.recordSessionEvent("s1", { seq: 2, type: "step/start", data: { turn: 2, step: 1 } });
+    invoke("s1", 3, "fixture-note");
+    // Non-skill sources and empty names are ignored.
+    recorder.recordSessionEvent("s1", { seq: 4, type: "user/message", data: { source: { kind: "user" }, content: "ignored" } });
+    invoke("s1", 5, "");
+    invoke("s1", 6, "   ");
+    // Control characters are cleaned; path-shaped names are hashed.
+    invoke("s1", 7, "/private/guide\u0000");
+    // s2: injection before write => true; no tool call exists.
+    recorder.recordSessionEvent("s2", { seq: 1, type: "turn/start", data: { turn: 1 } });
+    invoke("s2", 2, "fixture-note");
+    recorder.recordFsObserved(
+      { targetKey: join(root, "src", "b.ts") },
+      { kind: "present", version: "v-1" },
+      exec("s2", "write", undefined),
+    );
+
+    const events = recorder.snapshot().assetEvents!;
+    expect(events).toHaveLength(3);
+    expect(events[0]).toMatchObject({
+      session: "s1", tool: "skill-invocation", loader: "native-skill-invocation",
+      kind: "skill", name: "fixture-note", success: true,
+      turn: 2, step: 1, sessionSeq: 3,
+      beforeFirstWrite: false,
+    });
+    expect(events[0]!.callSeq).toBeUndefined();
+    expect(events[1]).toMatchObject({ session: "s1", name: expect.stringMatching(/^~name\/[a-f0-9]{16}$/), sessionSeq: 7 });
+    expect(events[2]).toMatchObject({ session: "s2", name: "fixture-note", turn: 1, beforeFirstWrite: true });
+    expect(events[2]!.step).toBeUndefined();
+    expect(JSON.stringify(events)).not.toContain("PRIVATE_SKILL_CONTENT");
+  });
+
+  it("never throws on malformed session/tool events and returns a valid snapshot", async () => {
+    const root = await workspace();
+    const recorder = createDshTraceRecorder({ workspace: root, startedAt: Date.now() });
+    const hostileMeta = Object.defineProperty({}, "assetLoad", {
+      get() { throw new Error("PRIVATE_META_GETTER"); },
+      enumerable: true,
+    });
+    const operations = [
+      () => recorder.recordSessionEvent(undefined as never, undefined as never),
+      () => recorder.recordSessionEvent("", undefined as never),
+      () => recorder.recordSessionEvent("s1", {} as never),
+      () => recorder.recordSessionEvent("s1", { type: "tool/call", data: { name: "load_reference", callId: 5, arguments: 7 } } as never),
+      () => recorder.recordSessionEvent("s1", { type: "tool/call", data: { name: 5, callId: "x", arguments: "{" } } as never),
+      () => recorder.recordSessionEvent("s1", { type: "tool/result", data: { message: {} } } as never),
+      () => recorder.recordSessionEvent("s1", { type: "tool/result", data: { message: { toolCallId: "unknown" } } } as never),
+      () => recorder.recordSessionEvent("s1", { type: "user/message", data: { source: { kind: "skill-invocation", name: 5 } } } as never),
+      () => recorder.recordSessionEvent("s1", { type: "user/message", data: { source: null } } as never),
+      () => recorder.recordSessionEvent("s1", { type: "turn/start", data: { turn: -1 } } as never),
+      () => recorder.recordToolResult(undefined as never, undefined as never),
+      () => recorder.recordToolResult(exec("s1", "load_reference", "c1", "not json"), { isError: "no" } as never),
+      () => recorder.recordToolResult(exec("s1", "load_reference", "c2", {}), { isError: false, meta: hostileMeta } as never),
+      () => recorder.recordToolResult(exec("s1", "skill", undefined, { name: 5 }), { isError: true } as never),
+      () => recorder.recordToolResult(exec("s1", "load_reference", "c3", {}), { isError: false, meta: descriptor("reference", "x", true), value: { roleboxAssetLoad: { kind: "bad" } } } as never),
+    ];
+    for (const operation of operations) expect(operation).not.toThrow();
+    const snapshot = recorder.snapshot();
+    expect(Array.isArray(snapshot.assetEvents)).toBe(true);
+    expect(typeof snapshot.assetEventsTotal).toBe("number");
+    expect(snapshot.assetEventsTotal).toBeGreaterThanOrEqual(snapshot.assetEvents!.length);
+    expect(parseableSnapshot(snapshot)).toBe(true);
+    expect(JSON.stringify(snapshot)).not.toContain("PRIVATE_META_GETTER");
+  });
+
+  it("builds evidence with optional asset telemetry while legacy calls stay byte-identical", () => {
+    const legacy = buildTraceEvidence({
+      sources: { fsObserved: true, subagentStart: false, sessionCreated: false },
+      sessions: [],
+      fileEvents: [rawEvent({ seq: 1 })],
+    });
+    expect("assetEvents" in legacy).toBe(false);
+    expect("assetEventsTotal" in legacy).toBe(false);
+    expect("assetEvents" in legacy.sources).toBe(false);
+
+    const assetEvent = {
+      seq: 1, at: 1, session: "s1", tool: "load_reference", loader: "role-reference" as const,
+      kind: "reference" as const, name: "guide", success: true, beforeFirstWrite: true,
+    };
+    const evidence = buildTraceEvidence({
+      sources: { fsObserved: true, subagentStart: false, sessionCreated: false, assetEvents: true },
+      sessions: [],
+      fileEvents: [],
+      assetEvents: [assetEvent],
+      assetEventsTotal: 0,
+    });
+    expect(evidence.sources).toEqual({
+      fsObserved: true, subagentStart: false, sessionCreated: false, assetEvents: true,
+    });
+    expect(evidence.assetEvents).toEqual([assetEvent]);
+    // The total never falls below the retained event count.
+    expect(evidence.assetEventsTotal).toBe(1);
+    expect(buildTraceEvidence({ fileEvents: [], assetEvents: [assetEvent], assetEventsTotal: 9 }).assetEventsTotal).toBe(9);
+    // A total alone still marks telemetry with an empty event list.
+    const totalOnly = buildTraceEvidence({ fileEvents: [], assetEventsTotal: 4 });
+    expect(totalOnly.sources.assetEvents).toBe(true);
+    expect(totalOnly.assetEvents).toEqual([]);
+    expect(totalOnly.assetEventsTotal).toBe(4);
+  });
+});

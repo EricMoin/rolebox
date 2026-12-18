@@ -18,6 +18,7 @@ import { runBenchmarkCommand } from "./command-grader.ts";
 import { extractJsonDocument, validateJsonInstance } from "./json-schema.ts";
 import { evaluateObservedAssertion } from "./observed.ts";
 import { buildBenchmarkTraceSummary, isTraceSummaryTruncated } from "./trace-summary.ts";
+import { buildBenchmarkTraceEvidence, isTraceEvidenceTruncated } from "./trace-evidence.ts";
 import { sha256Hex } from "./digest.ts";
 import {
   BenchmarkJudgeTransportError,
@@ -264,6 +265,8 @@ function judgeRequest(
   let observations = result.observations;
   const traceSummary = result.observations === undefined ? undefined : buildBenchmarkTraceSummary(result.observations);
   if (traceSummary !== undefined && isTraceSummaryTruncated(traceSummary)) inputTruncated = true;
+  const traceEvidence = result.observations === undefined ? undefined : buildBenchmarkTraceEvidence(result.observations);
+  if (traceEvidence !== undefined && isTraceEvidenceTruncated(traceEvidence)) inputTruncated = true;
   if (observations !== undefined && JSON.stringify(observations).length > MAX_JUDGE_OBSERVATIONS) {
     observations = undefined;
     inputTruncated = true;
@@ -296,6 +299,7 @@ function judgeRequest(
     ...(workspaceSummary !== undefined ? { workspaceSummary } : {}),
     ...(observations !== undefined ? { observations } : {}),
     ...(traceSummary !== undefined ? { traceSummary } : {}),
+    ...(traceEvidence !== undefined ? { traceEvidence } : {}),
     ...(target !== undefined ? { target } : {}),
     inputTruncated,
     ...(roleId !== undefined ? { roleId } : {}),

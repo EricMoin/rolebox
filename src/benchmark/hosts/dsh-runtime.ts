@@ -283,6 +283,12 @@ export interface DshSessionCreatedLike {
 export interface DshToolResultLike {
   isError: boolean;
   content?: readonly unknown[];
+  /** Tool-private durable metadata (e.g. `{ assetLoad }`); never stored raw. */
+  meta?: unknown;
+  /** Final structured success value; read only for whitelisted private keys. */
+  value?: unknown;
+  /** Structured failure identity (code only; message/reason never read). */
+  error?: { info?: { name?: unknown; code?: unknown } };
 }
 
 /** One question as the host's user-questions service presents it. */
@@ -313,6 +319,10 @@ export interface DshSessionLike { id: string }
 export interface DshSessionEventLike {
   type: string;
   data: Record<string, unknown>;
+  /** Monotonic session-log sequence number. */
+  seq?: unknown;
+  /** Epoch milliseconds at append. */
+  time?: unknown;
 }
 
 /**

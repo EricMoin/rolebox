@@ -58,6 +58,8 @@ import { safeBenchmarkRelativePath, snapshotBenchmarkFiles } from "./workspace.t
 import { benchmarkUsageSchema } from "./usage.ts";
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/);
+/** Maximum length of a judge rubric in characters (20 KiB). */
+const MAX_RUBRIC_CHARS = 20_480;
 const nonempty = z.string().trim().min(1).max(4_096);
 const validUnicode = (value: string): boolean => !/[\p{Cs}]/u.test(value);
 const relativePath = z.string().refine(value => safeBenchmarkRelativePath(value) && value.split("/")[0]!.toLowerCase() !== ".rolebox");
@@ -276,7 +278,7 @@ const assertionSchema: z.ZodType<BenchmarkAssertion> = z.discriminatedUnion("kin
   }),
   z.object({
     kind: z.literal("llm_judge"),
-    rubric: z.string().min(1).max(16_384).refine(validUnicode),
+    rubric: z.string().min(1).max(MAX_RUBRIC_CHARS).refine(validUnicode),
     minScore: z.number().min(0).max(1).default(0.5),
     includeWorkspace: z.boolean().default(false),
     turn: turnNumber,

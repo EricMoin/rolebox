@@ -466,3 +466,170 @@ describe("observation interaction section", () => {
     }
   });
 });
+
+describe("asset-load observation schema", () => {
+  function assetEvent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      seq: 1,
+      at: 5,
+      actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+      tool: "load_reference",
+      loader: "role-reference",
+      kind: "reference",
+      name: "guide",
+      success: true,
+      turn: 1,
+      step: 0,
+      callSeq: 3,
+      sessionSeq: 4,
+      beforeFirstWrite: true,
+      beforeFirstWriteInTurn: true,
+      beforeFirstGraphDeclare: false,
+      ...overrides,
+    };
+  }
+
+  function assetSession(overrides: Record<string, unknown> = {}) {
+    return {
+      session: "primary-session",
+      parent: null,
+      primary: true,
+      kind: "primary",
+      relation: "primary",
+      roleId: "fixture",
+      roleSource: "primary-role",
+      agent: "fixture",
+      agentSource: "primary-role",
+      lineageSource: "primary",
+      tools: { total: 2, errors: 0, byName: { load_reference: 2 } },
+      files: {
+        reads: 0, writes: 1, deletes: 0, repeatedReads: 0,
+        changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0,
+      },
+      assets: {
+        skills: { ok: 1, failed: 1 },
+        references: { ok: 2, failed: 0 },
+        beforeFirstWrite: 2,
+        beforeFirstWriteInTurn: 1,
+        beforeFirstGraphDeclare: 1,
+      },
+      ...overrides,
+    };
+  }
+
+  function assetTree(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return observations({
+      sessions: [assetSession()] as never,
+      assetEvents: [assetEvent(), assetEvent({
+        seq: 2, loader: "role-skill", kind: "skill", tool: "load_role_skill", name: "fixture-note",
+        success: false, error: "not-found", beforeFirstWrite: false, beforeFirstWriteInTurn: false,
+        beforeFirstGraphDeclare: false,
+      })] as never,
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: false, graphOrigin: true, assetEvents: true },
+        sessions: { total: 1, stored: 1 },
+        fileEvents: { total: 0, stored: 0 },
+        assetEvents: { total: 2, stored: 2 },
+      } as never,
+      ...overrides,
+    }) as unknown as Record<string, unknown>;
+  }
+
+  it("parses a legacy v3 tree without fabricating any asset field", () => {
+    const legacy = JSON.parse(JSON.stringify(observations({
+      sessions: [{
+        session: "primary-session", parent: null, primary: true, kind: "primary", relation: "primary",
+        roleId: "fixture", roleSource: "primary-role", agent: "fixture", agentSource: "primary-role",
+        lineageSource: "primary",
+        tools: { total: 0, errors: 0, byName: {} },
+        files: { reads: 0, writes: 0, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+      }],
+      trace: {
+        sources: { fsObserved: true, subagentStart: false, sessionCreated: false, graphOrigin: false },
+        sessions: { total: 1, stored: 1 },
+        fileEvents: { total: 0, stored: 0 },
+      },
+    })));
+    const parsed = parseBenchmarkObservations(legacy);
+    expect(parsed).toEqual(legacy);
+    expect(parsed?.version).toBe(3);
+    expect("assetEvents" in parsed!).toBe(false);
+    expect("assetEvents" in parsed!.trace).toBe(false);
+    expect("assetEvents" in parsed!.trace.sources).toBe(false);
+    expect("assets" in parsed!.sessions[0]!).toBe(false);
+  });
+
+  it("accepts and round-trips a full asset telemetry tree", () => {
+    const value = assetTree();
+    const parsed = parseBenchmarkObservations(value);
+    expect(parsed).toEqual(value);
+    expect(parsed?.version).toBe(3);
+    expect(parsed?.assetEvents?.[0]).toMatchObject({
+      actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+      loader: "role-reference", kind: "reference", name: "guide", success: true,
+      turn: 1, step: 0, callSeq: 3, sessionSeq: 4,
+      beforeFirstWrite: true, beforeFirstWriteInTurn: true, beforeFirstGraphDeclare: false,
+    });
+    expect(parsed?.assetEvents?.[1]).toMatchObject({
+      loader: "role-skill", kind: "skill", success: false, error: "not-found",
+    });
+    // An asset event with only the required fields and a graph binding parses.
+    const minimal = assetTree({
+      assetEvents: [{
+        seq: 1, at: 0,
+        actor: { session: "worker", roleId: null, agent: null, relation: "descendant" },
+        graph: { graph: "outer", node: "work", attempt: "work#1" },
+        tool: "skill", loader: "native-skill", kind: "skill", name: "fixture-note", success: true,
+      }],
+    });
+    expect(parseBenchmarkObservations(minimal)).toEqual(minimal);
+  });
+
+  it("rejects malformed asset sections, enums, bounds and reserved keys", () => {
+    const mutations: Array<[string, (value: Record<string, any>) => void]> = [
+      ["unknown loader", value => { value.assetEvents[0].loader = "other"; }],
+      ["unknown kind", value => { value.assetEvents[0].kind = "asset"; }],
+      ["unknown error", value => { value.assetEvents[1].error = "not-found\nPRIVATE"; }],
+      ["unknown relation", value => { value.assetEvents[0].actor.relation = "sibling"; }],
+      ["missing actor", value => { delete value.assetEvents[0].actor; }],
+      ["actor extra field", value => { value.assetEvents[0].actor.extra = 1; }],
+      ["missing session", value => { delete value.assetEvents[0].actor.session; }],
+      ["negative seq", value => { value.assetEvents[0].seq = -1; }],
+      ["fractional at", value => { value.assetEvents[0].at = 1.5; }],
+      ["non-boolean success", value => { value.assetEvents[0].success = "true"; }],
+      ["non-boolean flag", value => { value.assetEvents[0].beforeFirstWrite = 1; }],
+      ["fractional turn", value => { value.assetEvents[0].turn = 1.5; }],
+      ["extra asset field", value => { value.assetEvents[0].content = "PRIVATE"; }],
+      ["graph extra field", value => { value.assetEvents[0].graph = { graph: "g", node: "n", attempt: "a", extra: 1 }; }],
+      ["incomplete graph", value => { value.assetEvents[0].graph = { graph: "g", node: "n" }; }],
+      ["non-array assetEvents", value => { value.assetEvents = {}; }],
+      ["too many asset events", value => {
+        value.assetEvents = Array.from({ length: 257 }, (_, index) => ({ ...value.assetEvents[0], seq: index }));
+      }],
+      ["session assets unknown field", value => { value.sessions[0].assets.extra = 1; }],
+      ["session assets missing kind", value => { delete value.sessions[0].assets.skills; }],
+      ["session assets negative count", value => { value.sessions[0].assets.skills.ok = -1; }],
+      ["session assets extra kind", value => { value.sessions[0].assets.scripts = { ok: 1, failed: 0 }; }],
+      ["session assets non-object", value => { value.sessions[0].assets = []; }],
+      ["trace asset source non-boolean", value => { value.trace.sources.assetEvents = "yes"; }],
+      ["trace asset total negative", value => { value.trace.assetEvents.total = -1; }],
+      ["trace asset stored fractional", value => { value.trace.assetEvents.stored = 1.5; }],
+      ["trace asset extra field", value => { value.trace.assetEvents.extra = 1; }],
+      ["trace asset missing stored", value => { delete value.trace.assetEvents.stored; }],
+    ];
+    for (const [label, mutate] of mutations) {
+      const value = JSON.parse(JSON.stringify(assetTree()));
+      mutate(value);
+      expect(parseBenchmarkObservations(value), label).toBeUndefined();
+    }
+    // Asset telemetry does not change the version contract.
+    for (const version of [1, 2, 4]) {
+      const value = assetTree({ version });
+      expect(parseBenchmarkObservations(value), `version ${version}`).toBeUndefined();
+    }
+    // Reserved record keys are still rejected anywhere in the tree.
+    const reserved = JSON.parse(JSON.stringify(assetTree()));
+    reserved.sessions[0].assets = JSON.parse('{"__proto__":1,"skills":{"ok":0,"failed":0},"references":{"ok":0,"failed":0},"beforeFirstWrite":0,"beforeFirstWriteInTurn":0,"beforeFirstGraphDeclare":0}');
+    expect(parseBenchmarkObservations(reserved)).toBeUndefined();
+  });
+});

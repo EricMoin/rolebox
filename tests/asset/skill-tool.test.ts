@@ -272,3 +272,99 @@ describe("createLoadRoleSkillTool", () => {
     expect(output).toContain("Use load_reference with a listed reference name");
   });
 });
+
+// ── Structured load observation port ────────────────────────────────────────
+
+describe("createLoadRoleSkillTool observation port", () => {
+  function recorder() {
+    const events: Array<Record<string, unknown>> = [];
+    return {
+      events,
+      port: (event: unknown) => { events.push(event as Record<string, unknown>); },
+    };
+  }
+
+  it("reports a resolved success with only the whitelisted identifier and keeps the result byte-identical", async () => {
+    const dir = tmpDir();
+    const filePath = mkSkillFile(dir, "guide", "PRIVATE_SKILL_BODY");
+    const role = makeRole({
+      id: "root",
+      skills: [makeSkill({ name: "guide", filePath, references: [
+        makeReference({ name: "notes", filePath: join(dir, "notes.md"), description: "Notes" }),
+      ] })],
+    });
+    const input = { name: "guide" };
+    const plain = await createLoadRoleSkillTool([role]).execute(input, makeContext(dir));
+    const { events, port } = recorder();
+    const observed = await createLoadRoleSkillTool([role]).execute(input, { ...makeContext(dir), observeAssetLoad: port });
+    expect(events).toEqual([{ kind: "skill", name: "guide", ok: true }]);
+    expect(Object.isFrozen(events[0])).toBe(true);
+    expect(JSON.stringify(events)).not.toContain("PRIVATE_SKILL_BODY");
+    expect(JSON.stringify(events)).not.toContain(filePath);
+    expect(JSON.stringify(observed)).toBe(JSON.stringify(plain));
+  });
+
+  it("reports not-found and no-roles with the requested name and exact error categories", async () => {
+    const dir = tmpDir();
+    const role = makeRole({
+      id: "root",
+      skills: [makeSkill({ name: "available", filePath: mkSkillFile(dir, "a", "A") })],
+    });
+    const { events, port } = recorder();
+    const missing = await createLoadRoleSkillTool([role]).execute(
+      { name: "missing-skill" },
+      { ...makeContext(dir), observeAssetLoad: port },
+    );
+    expect(events).toEqual([{ kind: "skill", name: "missing-skill", ok: false, error: "not-found" }]);
+    expect(typeof missing).toBe("string");
+    expect(missing).toContain('Skill not found: no skill named "missing-skill"');
+
+    const empty = recorder();
+    const noRoles = await createLoadRoleSkillTool([]).execute(
+      { name: "anything" },
+      { ...makeContext(dir), observeAssetLoad: empty.port },
+    );
+    expect(empty.events).toEqual([{ kind: "skill", name: "anything", ok: false, error: "no-roles" }]);
+    expect(noRoles).toBe("No roles loaded. Cannot load skills.");
+  });
+
+  it("reports unreadable with the resolved skill name, never the raw error text", async () => {
+    const dir = tmpDir();
+    const missingPath = join(dir, "ghost", "PRIVATE_PATH", "SKILL.md");
+    const role = makeRole({
+      id: "root",
+      skills: [makeSkill({ name: "ghost-skill", filePath: missingPath })],
+    });
+    const { events, port } = recorder();
+    const result = await createLoadRoleSkillTool([role]).execute(
+      { name: "ghost-skill" },
+      { ...makeContext(dir), observeAssetLoad: port },
+    );
+    expect(events).toEqual([{ kind: "skill", name: "ghost-skill", ok: false, error: "unreadable" }]);
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain("PRIVATE_PATH");
+    expect(serialized).not.toContain("ENOENT");
+    expect(result).toContain("could not be loaded");
+  });
+
+  it("never fails a load when the observation port throws", async () => {
+    const dir = tmpDir();
+    const filePath = mkSkillFile(dir, "guide", "BODY");
+    const role = makeRole({ id: "root", skills: [makeSkill({ name: "guide", filePath })] });
+    const syncThrow = await createLoadRoleSkillTool([role]).execute(
+      { name: "guide" },
+      { ...makeContext(dir), observeAssetLoad() { throw new Error("PRIVATE_PORT_BOOM"); } },
+    );
+    expect(payloadOf(syncThrow)?.content).toBe("BODY");
+    const asyncThrow = await createLoadRoleSkillTool([role]).execute(
+      { name: "guide" },
+      { ...makeContext(dir), observeAssetLoad: () => Promise.reject(new Error("PRIVATE_PORT_BOOM")) },
+    );
+    expect(payloadOf(asyncThrow)?.content).toBe("BODY");
+    const failure = await createLoadRoleSkillTool([role]).execute(
+      { name: "missing" },
+      { ...makeContext(dir), observeAssetLoad() { throw new Error("PRIVATE_PORT_BOOM"); } },
+    );
+    expect(failure).toContain("Skill not found");
+  });
+});

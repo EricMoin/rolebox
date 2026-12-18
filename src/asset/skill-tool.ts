@@ -9,6 +9,7 @@ import type {
 } from "../types.ts";
 import { loadSkillContent } from "../resolver/skill-resolver.ts";
 import { formatError } from "../logger.ts";
+import { reportAssetLoad } from "./observe.ts";
 
 // ── Recursive skill lookup (mirrors asset-inspect.ts findAsset traversal) ──
 
@@ -173,12 +174,14 @@ export function createLoadRoleSkillTool(resolvedRoles: ResolvedRole[]) {
     async execute(input, context) {
       const visibleRoles = visibleRolesForAgent(resolvedRoles, context?.agent);
       if (resolvedRoles.length === 0) {
+        await reportAssetLoad(context, { kind: "skill", name: input.name, ok: false, error: "no-roles" });
         return "No roles loaded. Cannot load skills.";
       }
 
       const match = findSkill(visibleRoles, input.name);
 
       if (!match) {
+        await reportAssetLoad(context, { kind: "skill", name: input.name, ok: false, error: "not-found" });
         const availableNames = collectSkillNames(visibleRoles);
         const list =
           availableNames.length > 0 ? availableNames.join(", ") : "(none)";
@@ -195,6 +198,7 @@ export function createLoadRoleSkillTool(resolvedRoles: ResolvedRole[]) {
         content = await loadSkillContent(skill);
       } catch (err) {
         // Missing/unreadable file on disk — graceful error, never throw.
+        await reportAssetLoad(context, { kind: "skill", name: skill.name, ok: false, error: "unreadable" });
         return (
           `Skill "${skill.name}" resolved to "${skill.filePath}" but its ` +
           `file could not be loaded: ${formatError(err).message}`
@@ -202,6 +206,7 @@ export function createLoadRoleSkillTool(resolvedRoles: ResolvedRole[]) {
       }
 
       const payload = buildPayload(skill, content);
+      await reportAssetLoad(context, { kind: "skill", name: skill.name, ok: true });
 
       return {
         output: renderPayload(payload, ownerId),

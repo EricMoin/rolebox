@@ -1314,3 +1314,74 @@ describe("benchmark worker usage coverage and interruption metadata", () => {
     expect(ignored!.progress).toBeUndefined();
   });
 });
+
+describe("parseWorkerResult asset-load observation compatibility", () => {
+  function assetModern() {
+    return observations({
+      sessions: [{
+        session: "primary-session", parent: null, primary: true, kind: "primary", relation: "primary",
+        roleId: "fixture", roleSource: "primary-role", agent: "fixture", agentSource: "primary-role",
+        lineageSource: "primary",
+        tools: { total: 1, errors: 0, byName: { load_reference: 1 } },
+        files: { reads: 0, writes: 1, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+        assets: {
+          skills: { ok: 0, failed: 0 },
+          references: { ok: 1, failed: 0 },
+          beforeFirstWrite: 1,
+          beforeFirstWriteInTurn: 1,
+          beforeFirstGraphDeclare: 0,
+        },
+      }],
+      assetEvents: [{
+        seq: 1, at: 10,
+        actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+        tool: "load_reference", loader: "role-reference", kind: "reference", name: "guide",
+        success: true, turn: 1, step: 0, callSeq: 1, sessionSeq: 2,
+        beforeFirstWrite: true, beforeFirstWriteInTurn: true, beforeFirstGraphDeclare: false,
+      }],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: false, graphOrigin: true, assetEvents: true },
+        sessions: { total: 1, stored: 1 },
+        fileEvents: { total: 1, stored: 1 },
+        assetEvents: { total: 1, stored: 1 },
+      } as never,
+    });
+  }
+
+  it("round-trips asset telemetry through the worker result parser", () => {
+    const modern = assetModern();
+    const result = parsed(validResult({ observations: modern }));
+    expect(result.observations).toEqual(modern);
+    expect(result.observations?.version).toBe(3);
+    expect(result.observations?.assetEvents?.[0]).toMatchObject({
+      loader: "role-reference", kind: "reference", name: "guide", success: true,
+      beforeFirstWrite: true, turn: 1, step: 0, sessionSeq: 2,
+    });
+    expect(result.observations?.trace.assetEvents).toEqual({ total: 1, stored: 1 });
+  });
+
+  it("keeps a frozen minimal legacy tree parseable and rejects malformed asset sections", () => {
+    // Minimal v3 tree as emitted by older workers/frozen graders: no asset keys.
+    const legacy = observations();
+    const parsedLegacy = parsed(validResult({ observations: legacy }));
+    expect(parsedLegacy.observations).toEqual(legacy);
+    expect("assetEvents" in parsedLegacy.observations!).toBe(false);
+
+    for (const [label, mutate] of [
+      ["unknown asset loader", (value: Record<string, any>) => { value.assetEvents[0].loader = "other"; }],
+      ["unknown asset error", (value: Record<string, any>) => { value.assetEvents[0].error = "PRIVATE"; }],
+      ["extra asset field", (value: Record<string, any>) => { value.assetEvents[0].content = "PRIVATE"; }],
+      ["too many asset events", (value: Record<string, any>) => {
+        value.assetEvents = Array.from({ length: 257 }, (_, index) => ({ ...value.assetEvents[0], seq: index }));
+      }],
+      ["asset session bad counts", (value: Record<string, any>) => { value.sessions[0].assets.skills.ok = -1; }],
+      ["trace asset totals missing", (value: Record<string, any>) => { delete value.trace.assetEvents.stored; }],
+      ["trace asset source non-boolean", (value: Record<string, any>) => { value.trace.sources.assetEvents = 1; }],
+      ["missing actor relation", (value: Record<string, any>) => { delete value.assetEvents[0].actor.relation; }],
+    ] as Array<[string, (value: Record<string, any>) => void]>) {
+      const value = JSON.parse(JSON.stringify(assetModern()));
+      mutate(value);
+      expect(parseWorkerResult(validResult({ observations: value }), REQUEST), label).toBeUndefined();
+    }
+  });
+});

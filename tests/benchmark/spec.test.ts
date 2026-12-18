@@ -556,6 +556,21 @@ describe("benchmark suite v2 extensions", () => {
     await expect(loadBenchmarkSuite(directory)).rejects.toThrow("Case line 1");
   });
 
+  it("accepts a rubric at the 20,480-character cap and rejects one character more", async () => {
+    await mkdir(join(directory, "host"));
+    await writeFile(join(directory, "plugin.ts"), "export default {};");
+    await saveSuite({
+      host: { plugins: [{ module: "./plugin.ts", config: {} }], env: [] },
+      judge: { provider: "judge-provider", model: "judge-model" },
+    });
+    const atCap = "x".repeat(20_480);
+    await saveCase({ assertions: [{ kind: "llm_judge", rubric: atCap, minScore: 0.5, includeWorkspace: false }] });
+    const loaded = await loadBenchmarkSuite(directory);
+    expect(loaded.cases[0]!.assertions[0]).toMatchObject({ kind: "llm_judge", rubric: atCap });
+    await saveCase({ assertions: [{ kind: "llm_judge", rubric: `${atCap}x`, minScore: 0.5, includeWorkspace: false }] });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("Case line 1");
+  });
+
   it("inherits host plugins and env for the judge and revalidates inherited configs", async () => {
     await mkdir(join(directory, "host"));
     await writeFile(join(directory, "plugin.ts"), "export default {};");

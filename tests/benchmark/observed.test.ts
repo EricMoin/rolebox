@@ -684,3 +684,234 @@ describe("observed trace roots", () => {
     }, observations()).passed).toBe(false);
   });
 });
+
+describe("observed assetEvents root", () => {
+  function assetSession(overrides: Record<string, unknown> = {}) {
+    return {
+      session: "primary-session", parent: null, primary: true, kind: "primary", relation: "primary",
+      roleId: "fixture", roleSource: "primary-role", agent: "fixture", agentSource: "primary-role",
+      lineageSource: "primary",
+      tools: { total: 3, errors: 0, byName: { load_reference: 1, load_role_skill: 1, write: 1 } },
+      files: { reads: 0, writes: 1, deletes: 0, repeatedReads: 0, changedReads: 0, freshReads: 0, independentReads: 0, finalReads: 0, errors: 0 },
+      assets: {
+        skills: { ok: 1, failed: 1 },
+        references: { ok: 1, failed: 0 },
+        beforeFirstWrite: 2,
+        beforeFirstWriteInTurn: 1,
+        beforeFirstGraphDeclare: 0,
+      },
+      ...overrides,
+    } as unknown as ReturnType<typeof observations>["sessions"][number];
+  }
+
+  function assetValue(overrides: Record<string, unknown> = {}) {
+    return observations({
+      sessions: [
+        assetSession(),
+        assetSession({
+          session: "worker-session", parent: "primary-session", primary: false, kind: "subagent", relation: "descendant",
+          roleSource: "graph-node", agent: "fixture--worker", agentSource: "graph-node", lineageSource: "subagent-start",
+          graph: { graph: "outer", node: "produce", attempt: "produce#1" },
+          assets: {
+            skills: { ok: 0, failed: 0 },
+            references: { ok: 1, failed: 0 },
+            beforeFirstWrite: 1,
+            beforeFirstWriteInTurn: 1,
+            beforeFirstGraphDeclare: 0,
+          },
+        }),
+      ],
+      assetEvents: [
+        {
+          seq: 1, at: 1,
+          actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+          tool: "load_reference", loader: "role-reference", kind: "reference", name: "guide",
+          success: true, turn: 1, step: 0, callSeq: 2, sessionSeq: 3,
+          beforeFirstWrite: true, beforeFirstWriteInTurn: true, beforeFirstGraphDeclare: false,
+        },
+        {
+          seq: 2, at: 2,
+          actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+          tool: "load_role_skill", loader: "role-skill", kind: "skill", name: "fixture-note",
+          success: false, error: "not-found", turn: 1, step: 1, callSeq: 4, sessionSeq: 5,
+          beforeFirstWrite: false, beforeFirstWriteInTurn: false, beforeFirstGraphDeclare: false,
+        },
+        {
+          seq: 3, at: 3,
+          actor: { session: "worker-session", roleId: "fixture", agent: "fixture--worker", relation: "descendant" },
+          graph: { graph: "outer", node: "produce", attempt: "produce#1" },
+          tool: "load_reference", loader: "role-reference", kind: "reference", name: "guide",
+          success: true, turn: 2, step: 0, callSeq: 2, sessionSeq: 3,
+          beforeFirstWrite: true, beforeFirstWriteInTurn: true, beforeFirstGraphDeclare: false,
+        },
+        {
+          seq: 4, at: 4,
+          actor: { session: "worker-session", roleId: "fixture", agent: "fixture--worker", relation: "descendant" },
+          tool: "skill", loader: "native-skill", kind: "skill", name: "fixture-note",
+          success: true, turn: 2, step: 1,
+        },
+      ],
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: false, graphOrigin: true, assetEvents: true },
+        sessions: { total: 2, stored: 2 },
+        fileEvents: { total: 1, stored: 1 },
+        assetEvents: { total: 4, stored: 4 },
+      } as never,
+      ...overrides,
+    });
+  }
+
+  function count(assertion: Parameters<typeof evaluateObservedAssertion>[0], value = assetValue()): number {
+    const result = evaluateObservedAssertion(assertion, value);
+    expect(result.passed, JSON.stringify(assertion)).toBe(true);
+    expect(result.truncated).toBe(false);
+    return result.actual as number;
+  }
+
+  it("resolves asset events and composes where queries over actor, graph, turn and timing flags", () => {
+    expect(OBSERVED_ROOTS.has("assetEvents")).toBe(true);
+    expect(parseObservedSelector("assetEvents")).toEqual(["assetEvents"]);
+    expect(parseObservedSelector("assetEvents[2].graph.node")).toEqual(["assetEvents", 2, "graph", "node"]);
+    const value = assetValue();
+    expect(resolveObservedValue(value, "assetEvents[0].actor.session")).toEqual({ found: true, value: "primary-session" });
+    expect(resolveObservedValue(value, "assetEvents[1].error")).toEqual({ found: true, value: "not-found" });
+    expect(resolveObservedValue(value, "assetEvents[0].beforeFirstGraphDeclare")).toEqual({ found: true, value: false });
+    // An omitted optional field is absent, not false.
+    expect(resolveObservedValue(value, "assetEvents[3].beforeFirstWrite")).toEqual({ found: false });
+
+    expect(count({ selector: "assetEvents", where: [{ field: "kind", equals: "skill" }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "kind", equals: "reference" }, { field: "success", equals: true }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "success", equals: false }], equals: 1 })).toBe(1);
+    expect(count({ selector: "assetEvents", where: [{ field: "error", equals: "not-found" }, { field: "loader", equals: "role-skill" }], equals: 1 })).toBe(1);
+    expect(count({ selector: "assetEvents", where: [{ field: "name", prefix: "fixture" }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "name", in: ["guide", "absent"] }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "loader", equals: "native-skill" }, { field: "tool", equals: "skill" }], equals: 1 })).toBe(1);
+    // Actor/session/role/agent target comparisons and graph binding.
+    expect(count({ selector: "assetEvents", where: [{ field: "actor.session", equalsTarget: "session" }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "actor.session", notEqualsTarget: "session" }, { field: "actor.relation", equals: "descendant" }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "actor.roleId", equalsTarget: "role" }, { field: "actor.relation", equals: "descendant" }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "actor.agent", notEqualsTarget: "agent" }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "graph.graph", equals: "outer" }, { field: "graph.node", equals: "produce" }], equals: 1 })).toBe(1);
+    expect(count({ selector: "assetEvents", where: [{ field: "graph.attempt", prefix: "produce#" }], equals: 1 })).toBe(1);
+    // Turn/step/seq and timing flags.
+    expect(count({ selector: "assetEvents", where: [{ field: "turn", gte: 2 }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "turn", lte: 1 }, { field: "kind", equals: "skill" }], equals: 1 })).toBe(1);
+    expect(count({ selector: "assetEvents", where: [{ field: "callSeq", equals: 2 }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "sessionSeq", equals: 3 }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "beforeFirstWrite", equals: true }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "beforeFirstWrite", equals: false }], equals: 1 })).toBe(1);
+    expect(count({ selector: "assetEvents", where: [{ field: "beforeFirstWriteInTurn", equals: true }], equals: 2 })).toBe(2);
+    expect(count({ selector: "assetEvents", where: [{ field: "beforeFirstGraphDeclare", equals: false }], equals: 3 })).toBe(3);
+    expect(count({ selector: "assetEvents", where: [{ field: "beforeFirstWrite", exists: false }], equals: 1 })).toBe(1);
+
+    // Session summaries and trace roots remain queryable.
+    expect(count({ selector: "sessions", where: [{ field: "assets.skills.ok", gte: 1 }, { field: "primary", equals: true }], equals: 1 })).toBe(1);
+    expect(count({ selector: "sessions", where: [{ field: "assets.references.failed", equals: 0 }, { field: "assets.references.ok", gte: 1 }], equals: 2 })).toBe(2);
+    expect(count({ selector: "sessions", where: [{ field: "assets.beforeFirstWrite", gte: 1 }], equals: 2 })).toBe(2);
+    expect(evaluateObservedAssertion({ selector: "trace.sources.assetEvents", equals: true }, value).passed).toBe(true);
+    expect(evaluateObservedAssertion({ selector: "trace.assetEvents.stored", equals: 4 }, value).passed).toBe(true);
+  });
+
+  it("rejects illegal selectors, reserved keys and malformed conditions without leaking them", () => {
+    const value = assetValue();
+    for (const selector of [
+      "assetEvents.__proto__", "assetEvents.constructor", "assetEvents[200]",
+      "assetEvents[0].__proto__", "assetEvents[0].actor.constructor",
+      "assetEvents[]", "assetEvents[0", "ASSETEVENTS", `assetEvents.${"a".repeat(200)}`,
+    ]) {
+      expect(() => parseObservedSelector(selector), selector).toThrow();
+      const result = evaluateObservedAssertion({
+        selector, where: [{ field: "kind", equals: "skill" }], gte: 1,
+      }, value);
+      expect(result, selector).toMatchObject({ passed: false, actual: null, truncated: false });
+      expect(result.detail).toBe("The observed selector is invalid.");
+    }
+    for (const assertion of [
+      { selector: "assetEvents", where: [{ field: "__proto__", equals: 1 }], gte: 1 },
+      { selector: "assetEvents", where: [{ field: "actor.__proto__", exists: true }], gte: 1 },
+      { selector: "assetEvents", where: [{ field: "actor.constructor", exists: true }], gte: 1 },
+      { selector: "assetEvents", where: [{ field: `a.${"b".repeat(130)}`, exists: true }], gte: 1 },
+      { selector: "assetEvents", where: [{ field: "kind", equals: "skill", notEquals: "reference" }], gte: 1 },
+      { selector: "assetEvents", where: [{ field: "kind", equals: "skill", unknown: 1 }], gte: 1 },
+      { selector: "assetEvents", where: [{ field: "kind", equals: "skill" }, { field: "success", equals: true }, { field: "name", equals: "x" }, { field: "loader", equals: "x" }, { field: "tool", equals: "x" }, { field: "turn", equals: 1 }, { field: "step", equals: 0 }, { field: "seq", equals: 1 }, { field: "at", equals: 1 }], gte: 1 },
+      { selector: "assetEvents", where: "not-an-array", gte: 1 },
+      { selector: "assetEvents", where: [], gte: 1 },
+      { selector: "assetEvents", where: [{ field: "actor.relation", equalsTarget: "peer" }], gte: 1 },
+      { selector: "assetEvents", where: [{ field: "name", contains: "x" }], gte: 1 },
+    ] as Array<Parameters<typeof evaluateObservedAssertion>[0]>) {
+      const result = evaluateObservedAssertion(assertion, value);
+      expect(result.passed, JSON.stringify(assertion)).toBe(false);
+      expect(result.actual, JSON.stringify(assertion)).toBeNull();
+      expect(result.detail.length, JSON.stringify(assertion)).toBeLessThanOrEqual(4_096);
+      expect(result.detail).not.toContain("__proto__");
+      expect(result.detail).not.toContain("constructor");
+    }
+    // A non-numeric where comparator is rejected without inventing a pass.
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents", where: [{ field: "kind", equals: "skill" }], equals: "2",
+    } as never, value)).toMatchObject({ passed: false, actual: 2 });
+    // A valid query over a missing event type fails cleanly with count 0.
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents", where: [{ field: "kind", equals: "skill" }, { field: "error", equals: "unreadable" }], gte: 1,
+    }, value)).toMatchObject({ passed: false, actual: 0, truncated: false });
+    // A tree without asset telemetry fails asset queries cleanly.
+    const legacy = observations();
+    expect(evaluateObservedAssertion({ selector: "assetEvents", where: [{ field: "success", equals: true }], gte: 1 }, legacy))
+      .toMatchObject({ passed: false, actual: null });
+  });
+
+  it("marks truncated lower bounds for capped asset/file event streams and bounds raw evidence", () => {
+    const capped = assetValue({
+      trace: {
+        sources: { fsObserved: true, subagentStart: true, sessionCreated: false, graphOrigin: true, assetEvents: true },
+        sessions: { total: 2, stored: 2 },
+        fileEvents: { total: 300, stored: 1 },
+        assetEvents: { total: 300, stored: 4 },
+      },
+    }) as ReturnType<typeof assetValue>;
+    const assetQuery = evaluateObservedAssertion({
+      selector: "assetEvents", where: [{ field: "success", equals: true }], gte: 2,
+    }, capped);
+    expect(assetQuery.passed).toBe(true);
+    expect(assetQuery.truncated).toBe(true);
+    expect(assetQuery.detail).toContain("truncated");
+    expect(assetQuery.detail).toContain("lower bound");
+    const fileQuery = evaluateObservedAssertion({
+      selector: "fileEvents", where: [{ field: "op", equals: "write" }], gte: 0,
+    }, capped);
+    expect(fileQuery.truncated).toBe(true);
+    expect(fileQuery.detail).toContain("lower bound");
+    // Non-stream roots never claim stream truncation.
+    expect(evaluateObservedAssertion({
+      selector: "sessions", where: [{ field: "primary", equals: true }], gte: 1,
+    }, capped).truncated).toBe(false);
+    expect(evaluateObservedAssertion({
+      selector: "trace.assetEvents.stored", equals: 4,
+    }, capped).truncated).toBe(false);
+
+    // Raw evidence over a max-size asset stream is bounded to 4 KiB.
+    const many = Array.from({ length: 256 }, (_, index) => ({
+      seq: index + 1, at: index,
+      actor: { session: "primary-session", roleId: "fixture", agent: "fixture", relation: "primary" },
+      tool: "load_reference", loader: "role-reference", kind: "reference",
+      name: `${"n".repeat(180)}-${index}`, success: true, turn: 1, step: 0,
+    }));
+    const large = observations({
+      sessions: [assetSession()],
+      assetEvents: many as never,
+      trace: {
+        sources: { fsObserved: true, subagentStart: false, sessionCreated: false, graphOrigin: false, assetEvents: true },
+        sessions: { total: 1, stored: 1 },
+        fileEvents: { total: 0, stored: 0 },
+        assetEvents: { total: 256, stored: 256 },
+      } as never,
+    });
+    const snapshot = JSON.stringify(large);
+    const raw = evaluateObservedAssertion({ selector: "assetEvents", contains: "missing" }, large);
+    expect(raw.passed).toBe(false);
+    expect(raw.truncated).toBe(true);
+    expect(typeof raw.actual).toBe("string");
+    expect(JSON.stringify(raw.actual).length).toBeLessThanOrEqual(4_096);
+    expect(JSON.stringify(large)).toBe(snapshot);
+  });
+});

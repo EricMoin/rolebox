@@ -43,6 +43,13 @@ import {
   withDeprecation,
 } from "../../../tool-factory-helpers.ts";
 import type { DshAttachmentService } from "./attachment.ts";
+import {
+  assetLoaderKindOf,
+  attachAssetLoadDescriptor,
+  inferredAssetLoad,
+  normalizeAssetLoadName,
+  normalizeReportedAssetLoad,
+} from "./asset-load-observation.ts";
 import type { DshFileObservationReporter } from "./file-observation.ts";
 import { dslParameterMapToJsonSchema, zodShapeToDsh } from "./tool-schema.ts";
 import {
@@ -59,6 +66,7 @@ import {
 } from "./tool-reserved-name.ts";
 import { DSH_TOOL_PRESENTATION } from "./tool-presentation.ts";
 import type {
+  CanonicalAssetLoadObservation,
   CanonicalToolDef,
   CanonicalToolContext,
 } from "../../../types.ts";
@@ -97,6 +105,13 @@ export type {
   DshValueSchemaAnnotations,
   DshValueSchemaSpec,
 } from "./tool-types.ts";
+
+/** Requested asset name from parsed/raw args (own `name` string only). */
+function requestedAssetName(args: unknown): string {
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return "unknown";
+  const record = args as Record<string, unknown>;
+  return Object.hasOwn(record, "name") && typeof record.name === "string" ? record.name : "unknown";
+}
 
 // ── Factory ──────────────────────────────────────────────────────────────────
 
@@ -212,6 +227,10 @@ export class DshToolFactory implements IToolFactory {
     const resolveAttachments = this.#resolveAttachments;
     const imageCapable = this.#imageCapable;
     const resolveFileObservation = this.#resolveFileObservation;
+    // Structured asset-load telemetry is only installed for the four exact
+    // published rolebox loader names; every other tool keeps its exact value
+    // shape and adds no metadata.
+    const assetLoader = assetLoaderKindOf(name);
 
     return {
       name,
@@ -264,7 +283,14 @@ export class DshToolFactory implements IToolFactory {
         // failures. `parsed.data` carries applied defaults and coerced types.
         const parsed = argsSchema.safeParse(args);
         if (!parsed.success) {
-          return formatArgCorrection(parsed.error.issues, args);
+          const correction = formatArgCorrection(parsed.error.issues, args);
+          if (assetLoader === undefined) return correction;
+          return attachAssetLoadDescriptor(correction, {
+            kind: assetLoader.kind,
+            name: normalizeAssetLoadName(requestedAssetName(args)),
+            ok: false,
+            error: "invalid-arguments",
+          });
         }
         const context = toCanonicalContext(exec);
         if ((name.startsWith("memory_") || name === "context_assemble") && memoryContext) {
@@ -284,7 +310,21 @@ export class DshToolFactory implements IToolFactory {
             }
           };
         }
+        // Asset-load observation bridge: capture the structured outcome the
+        // canonical loader reports for this call only (never shared across
+        // calls, never changing the returned value).
+        let reportedAssetLoad: CanonicalAssetLoadObservation | undefined;
+        if (assetLoader !== undefined) {
+          context.observeAssetLoad = (event) => {
+            if (reportedAssetLoad === undefined) reportedAssetLoad = event;
+          };
+        }
         const result = await def.execute(parsed.data, context);
+        const assetDescriptor = assetLoader === undefined
+          ? undefined
+          : reportedAssetLoad !== undefined
+            ? normalizeReportedAssetLoad(assetLoader, reportedAssetLoad, requestedAssetName(parsed.data))
+            : inferredAssetLoad(assetLoader, requestedAssetName(parsed.data), result);
         // Canonical tools whose body returns a JSON-object string (e.g. the
         // graph tools' `json(...)`) must stay byte-identical as MODEL-VISIBLE
         // text (toTextContent prefers `.output`) while ALSO resolving to a
@@ -305,13 +345,18 @@ export class DshToolFactory implements IToolFactory {
         if (attachments !== undefined) {
           const refs = await saveImageAttachments(attachments, value);
           if (refs.length > 0) {
-            return {
+            const withRefs = {
               ...(value as Record<string, unknown>),
               [DSH_IMAGE_ATTACHMENT_REFS_KEY]: refs,
             };
+            return assetDescriptor === undefined
+              ? withRefs
+              : attachAssetLoadDescriptor(withRefs, assetDescriptor);
           }
         }
-        return value; // canonical ToolResult — lossless JSON
+        return assetDescriptor === undefined
+          ? value // canonical ToolResult — lossless JSON
+          : attachAssetLoadDescriptor(value, assetDescriptor);
       },
     };
   }

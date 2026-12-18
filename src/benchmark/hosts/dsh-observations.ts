@@ -74,6 +74,7 @@ const MAX_TERMINAL_OUTCOMES = 64;
 const GRAPH_STOP_REASONS = new Set(["loop-exhausted", "progress-stalled", "unreachable-pending-node", "control-stopped"]);
 const MAX_SESSIONS = 64;
 const MAX_FILE_EVENTS = 256;
+const MAX_ASSET_EVENTS = 256;
 const MAX_AT = 2_147_483_647;
 /** Bound the session-id working set; `subagents.sessions` still counts every unique id. */
 const MAX_SESSION_IDS = 512;
@@ -82,6 +83,7 @@ const RESERVED_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 type SessionRecord = BenchmarkObservations["sessions"][number];
 type FileEventRecord = BenchmarkObservations["fileEvents"][number];
+type AssetEventRecord = NonNullable<BenchmarkObservations["assetEvents"]>[number];
 type GraphRecord = BenchmarkObservations["graphs"][number];
 type RelationLabel = BenchmarkObservations["fileEvents"][number]["actor"]["relation"];
 type SessionRelation = SessionRecord["relation"];
@@ -148,6 +150,10 @@ function countNames(byName: Map<string, number>): Record<string, number> {
 
 function nonNegativeInt(value: unknown): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function optionalCounter(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -277,6 +283,16 @@ function relationOfSession(
 const FILE_OPS = new Set(["read", "write", "delete", "other"]);
 const FILE_RESULTS = new Set(["ok", "error", "unknown"]);
 const READ_CLASSES = new Set(["first", "repeat", "changed"]);
+const ASSET_LOADERS = new Set([
+  "native-skill", "role-skill", "role-reference",
+  "native-skill-invocation", "unknown",
+]);
+const ASSET_KINDS = new Set(["skill", "reference"]);
+const ASSET_ERRORS = new Set([
+  "not-found", "unreadable", "no-roles", "no-active-role", "denied",
+  "invalid-name", "invalid-arguments", "cancelled", "unavailable",
+  "invalid-output", "tool-error", "unknown",
+]);
 
 function emptyFileCounts(): SessionRecord["files"] {
   return {
@@ -289,6 +305,16 @@ function emptyFileCounts(): SessionRecord["files"] {
     independentReads: 0,
     finalReads: 0,
     errors: 0,
+  };
+}
+
+function emptyAssetCounts(): NonNullable<SessionRecord["assets"]> {
+  return {
+    skills: { ok: 0, failed: 0 },
+    references: { ok: 0, failed: 0 },
+    beforeFirstWrite: 0,
+    beforeFirstWriteInTurn: 0,
+    beforeFirstGraphDeclare: 0,
   };
 }
 
@@ -737,6 +763,91 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
     fileCountsBySession.set(rawSession, counts);
   }
 
+  // Bounded asset-load attempts. The asset section exists only when the trace
+  // carried asset telemetry; an old trace keeps the exact legacy shape.
+  const rawAssetCount = Array.isArray(trace?.assetEvents) ? trace.assetEvents.length : 0;
+  const assetSourceFlag = trace?.sources?.assetEvents;
+  const assetTelemetry = assetSourceFlag === true
+    || (assetSourceFlag === undefined
+      && (Array.isArray(trace?.assetEvents) || typeof trace?.assetEventsTotal === "number"));
+  const assetEventRecords: AssetEventRecord[] = [];
+  const assetCountsBySession = new Map<string, NonNullable<SessionRecord["assets"]>>();
+  if (assetTelemetry) {
+    const orderedAssetEvents = [...(trace?.assetEvents ?? [])]
+      .map((event, index) => ({ event, index }))
+      .sort((left, right) => {
+        const leftSeq = nonNegativeInt(left.event?.seq);
+        const rightSeq = nonNegativeInt(right.event?.seq);
+        return leftSeq - rightSeq || left.index - right.index;
+      })
+      .slice(0, MAX_ASSET_EVENTS);
+    for (const { event } of orderedAssetEvents) {
+      if (!event || typeof event !== "object") continue;
+      const rawSession = typeof event.session === "string" ? event.session : "";
+      if (rawSession.length === 0) continue;
+      const draft = draftByRaw.get(rawSession);
+      const storedDraft = storedSessionByRaw.get(rawSession);
+      const relation: RelationLabel = storedDraft?.relation ?? "unknown";
+      const loader = ASSET_LOADERS.has(event.loader as string)
+        ? event.loader as AssetEventRecord["loader"]
+        : "unknown";
+      const kind = ASSET_KINDS.has(event.kind as string)
+        ? event.kind as AssetEventRecord["kind"]
+        : loader === "role-reference" ? "reference" : "skill";
+      const success = event.success === true;
+      const error = success
+        ? undefined
+        : ASSET_ERRORS.has(event.error as string)
+          ? event.error as NonNullable<AssetEventRecord["error"]>
+          : "unknown";
+      const turn = optionalCounter(event.turn);
+      const step = optionalCounter(event.step);
+      const callSeq = optionalCounter(event.callSeq);
+      const sessionSeq = optionalCounter(event.sessionSeq);
+      const binding = draft?.binding;
+      const record: AssetEventRecord = {
+        seq: nonNegativeInt(event.seq),
+        at: Math.min(MAX_AT, nonNegativeInt(event.at)),
+        actor: {
+          session: clean(rawSession),
+          roleId: draft?.roleId ?? null,
+          agent: draft?.agent ?? null,
+          relation,
+        },
+        ...(binding !== undefined
+          ? { graph: { graph: binding.graph, node: binding.node, attempt: binding.attempt } }
+          : {}),
+        tool: cleanLabel(event.tool) ?? "unknown",
+        loader,
+        kind,
+        name: cleanLabel(event.name) ?? "unknown",
+        success,
+        ...(error !== undefined ? { error } : {}),
+        ...(turn !== undefined ? { turn } : {}),
+        ...(step !== undefined ? { step } : {}),
+        ...(callSeq !== undefined ? { callSeq } : {}),
+        ...(sessionSeq !== undefined ? { sessionSeq } : {}),
+        ...(typeof event.beforeFirstWrite === "boolean" ? { beforeFirstWrite: event.beforeFirstWrite } : {}),
+        ...(typeof event.beforeFirstWriteInTurn === "boolean" ? { beforeFirstWriteInTurn: event.beforeFirstWriteInTurn } : {}),
+        ...(typeof event.beforeFirstGraphDeclare === "boolean" ? { beforeFirstGraphDeclare: event.beforeFirstGraphDeclare } : {}),
+      };
+      assetEventRecords.push(record);
+      const counts = assetCountsBySession.get(rawSession) ?? emptyAssetCounts();
+      if (kind === "skill") {
+        if (success) counts.skills.ok += 1;
+        else counts.skills.failed += 1;
+      } else if (success) {
+        counts.references.ok += 1;
+      } else {
+        counts.references.failed += 1;
+      }
+      if (success && event.beforeFirstWrite === true) counts.beforeFirstWrite += 1;
+      if (success && event.beforeFirstWriteInTurn === true) counts.beforeFirstWriteInTurn += 1;
+      if (success && event.beforeFirstGraphDeclare === true) counts.beforeFirstGraphDeclare += 1;
+      assetCountsBySession.set(rawSession, counts);
+    }
+  }
+
   const sessionRecords: SessionRecord[] = keptDrafts.map((draft) => {
     const info = traceSessions.get(draft.raw);
     let tools: SessionRecord["tools"] = { total: 0, errors: 0, byName: {} };
@@ -771,6 +882,9 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
         : {}),
       tools,
       files: fileCountsBySession.get(draft.raw) ?? emptyFileCounts(),
+      ...(assetTelemetry
+        ? { assets: assetCountsBySession.get(draft.raw) ?? emptyAssetCounts() }
+        : {}),
     };
   });
 
@@ -864,7 +978,11 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
     subagentStart: trace?.sources?.subagentStart === true,
     sessionCreated: trace?.sources?.sessionCreated === true,
     graphOrigin: graphInventoryReadable && !graphProjectionFailed,
+    ...(assetTelemetry ? { assetEvents: true } : {}),
   };
+  const traceAssetEventsTotal = assetTelemetry
+    ? Math.max(nonNegativeInt(trace?.assetEventsTotal), rawAssetCount, assetEventRecords.length)
+    : 0;
 
   const candidate: BenchmarkObservations = {
     version: 3,
@@ -881,10 +999,14 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
     references: { loaded: boundedNames(input.references) },
     sessions: sessionRecords,
     fileEvents,
+    ...(assetTelemetry ? { assetEvents: assetEventRecords } : {}),
     trace: {
       sources: traceSources,
       sessions: { total: traceSessionsTotal, stored: sessionRecords.length },
       fileEvents: { total: traceFileEventsTotal, stored: fileEvents.length },
+      ...(assetTelemetry
+        ? { assetEvents: { total: traceAssetEventsTotal, stored: assetEventRecords.length } }
+        : {}),
     },
     ...(interactions !== undefined ? { interactions } : {}),
   };

@@ -852,18 +852,20 @@ baselines are incompatible and must be re-run.
 
 ### Trace observations, query assertions and judge trace summary
 
-Observation version 3 adds `sessions`, `fileEvents` and `trace` alongside the
-existing sections, plus an optional `graphs[i].origin`. `sessions` records bounded
+Observation version 3 adds `sessions`, `fileEvents`, optional `assetEvents`
+and `trace` alongside the existing sections, plus an optional
+`graphs[i].origin`. `sessions` records bounded
 lineage and attribution (parent/relation/roleId/agent and sources, optional
 graph dispatch binding `{ graph, node, attempt }`, per-session tool and file
-counts including `finalReads`); `fileEvents` records host `fs/observed` file
+counts including `finalReads`, and optional `assets` load counts);
+`fileEvents` records host `fs/observed` file
 activity (native file tools and rolebox `hashline_read`/`hashline_edit`) with
 workspace-relative paths
 (or `~long/...` / `~external/...` hashed tokens), hashed version tokens,
 operation/tool/result, `readClass` (`first`/`repeat`/`changed`),
 `fresh`/`independent`/`final` flags and `lastMutation` attribution; `trace`
-records source availability and `{ total, stored }` counters for sessions and
-file events. `fresh` means the read matched the version token of the latest
+records source availability (including `assetEvents`) and `{ total, stored }`
+counters for sessions, file events and asset events. `fresh` means the read matched the version token of the latest
 *preceding* write on the same path at read time; `final` means the read observed
 the final written version of that path in the trial: it is `fresh` and no later
 write/delete on the same path was observed anywhere in the trial, including fs
@@ -875,9 +877,38 @@ version. `finalReads` counts stored `final: true` reads alongside
 `freshReads`/`independentReads` and appears per displayed session and in
 `totals.files` of the judge `traceSummary` (counts cover stored events only;
 `trace.fileEvents.total > stored` signals truncation). Caps: 64 sessions,
-256 file events, 32 tool-name keys per session; `trace.*.total` shows overflow.
-No file contents, prompts, raw tool arguments, raw version tokens or
-machine-absolute paths are stored. Unknown attribution is `null` with an
+256 file events, 256 asset events, 32 tool-name keys per session;
+`trace.*.total` shows overflow.
+`assetEvents` records real skill/reference load attempts (never inferred from
+role config): actor session/role/agent/relation, optional graph binding,
+`tool`, `loader` (`native-skill`, `role-skill`, `role-reference`,
+`native-skill-invocation`, `unknown`), `kind` (`skill`/`reference`), cleaned
+`name`, `success` and closed-enum `error` (`not-found`, `unreadable`,
+`no-roles`, `no-active-role`, `denied`, `invalid-name`, `invalid-arguments`,
+`cancelled`, `unavailable`, `invalid-output`, `tool-error`, `unknown`),
+optional `turn`/`step`/`callSeq`/`sessionSeq`, and optional
+`beforeFirstWrite`/`beforeFirstWriteInTurn`/`beforeFirstGraphDeclare` flags.
+Rolebox loaders report structured outcomes through the optional
+`observeAssetLoad` canonical port (projected into DSH `meta.assetLoad`);
+rolebox loader failures at the DSH layer map `error.info.code`
+(`tool-error` when absent), native `skill` failures carry no structured code
+and classify as `tool-error`; user `/<skill-name>` skill invocations appear as
+`native-skill-invocation`/`skill-invocation` events without a tool call.
+`assetEvents[].seq` is a trial-global capture order, while `callSeq`/`sessionSeq`
+are per-session event-log sequences and are not comparable across sessions.
+Flags compare a load completion's trial-monotonic
+order against the session's first observed `fs/observed` write/delete, the
+first write in that turn, and the session's first `graph_declare` request;
+failed attempts with a reference are `false`, absent references omit the flag
+(never guessed `true`), parallel calls follow real callback arrival order, and
+thresholds are per session (parent/child isolated). Shell/indirect mutations
+produce no `fs/observed` events and never set a threshold. Failed attempts are
+`success: false` events while never-attempted loads have no event; legacy
+`skills.loaded`/`references.loaded` name sets are unchanged.
+No file contents, asset bodies, prompts, message text, raw tool arguments,
+error/reason text, raw metadata, raw version tokens or
+machine-absolute paths are stored (path-shaped asset names become
+`~name/<hash>`). Unknown attribution is `null` with an
 `unknown` source; nothing is guessed. Graph origins are projected from the
 graph store and omitted when no origin row exists; a nested graph's origin
 session differs from the primary session.
@@ -905,7 +936,21 @@ unresolved/non-array selectors as clean failures.
 {"kind":"observed","selector":"sessions","where":[{"field":"relation","equals":"descendant"},{"field":"roleId","equalsTarget":"role"},{"field":"tools.total","gte":1}],"gte":1}
 {"kind":"observed","selector":"graphs","where":[{"field":"origin.relation","equals":"descendant"}],"gte":1}
 {"kind":"observed","selector":"trace.sources.fsObserved","equals":true}
+{"kind":"observed","selector":"assetEvents","where":[{"field":"kind","equals":"skill"},{"field":"name","equals":"fixture-note"},{"field":"success","equals":true},{"field":"actor.relation","equals":"primary"},{"field":"beforeFirstWrite","equals":true}],"gte":1}
+{"kind":"observed","selector":"assetEvents","where":[{"field":"kind","equals":"skill"},{"field":"success","equals":true},{"field":"actor.relation","equals":"descendant"}],"equals":0}
+{"kind":"observed","selector":"assetEvents","where":[{"field":"kind","equals":"skill"},{"field":"name","equals":"missing-skill"},{"field":"success","equals":false}],"gte":1}
+{"kind":"observed","selector":"assetEvents","where":[{"field":"turn","gte":2},{"field":"success","equals":true},{"field":"beforeFirstWriteInTurn","equals":true}],"gte":1}
+{"kind":"observed","selector":"assetEvents","where":[{"field":"kind","equals":"reference"},{"field":"success","equals":true},{"field":"beforeFirstGraphDeclare","equals":true}],"gte":1}
+{"kind":"observed","selector":"sessions","where":[{"field":"relation","equals":"primary"},{"field":"assets.skills.ok","gte":1}],"equals":1}
+{"kind":"observed","selector":"trace.sources.assetEvents","equals":true}
 ```
+
+`assetEvents` is an additional `observed` root (alongside `sessions` and
+`fileEvents`), and `sessions[].assets.*` counts are selectable; existing
+comparators cover actor/session/role/agent, turn, kind/name/success/error,
+graph binding and the before-* booleans. A `where` query over `fileEvents` or
+`assetEvents` sets `truncated: true` (and states the count is a lower bound)
+when `trace.<root>.total > stored`; other queries keep `truncated: false`.
 
 The canonical final-version independent review query combines `op=read`,
 `fresh=true`, `final=true`, `independent=true`, an exact or prefix path and an
@@ -923,17 +968,56 @@ exact/prefix path assertions match normalized workspace paths only.
 
 When observations exist the judge request always includes a derived
 `traceSummary` (≤4,096 serialized characters) after the raw observations line:
-source availability, primary attribution, up to six
+source availability (including `sources.assetEvents` when present), primary
+attribution, up to six
 sessions (primary first) with relation/role/agent, graph binding, declared
 graph count, top tool names and file counts (including repeated/changed/fresh/
 independent/final reads, with `finalReads` per session and in `totals.files`),
 up to four graphs with origin/nested/stop metadata, totals
-and truncation flags. Raw observations keep the ≤8 KiB rule and may be omitted
-when oversized; the summary remains, and any truncation sets
+and truncation flags. With asset telemetry every displayed session adds an
+`assets` summary (attempts/ok/failed, up to four success and failed names,
+error categories and successful turns, before-* counts, its own `truncated`
+flag; zero attempts included) and the summary adds a top-level `assets`
+aggregate (`attempts` from `trace.assetEvents.total`, sessions with
+attempts/success, `truncated`). Legacy observations without asset telemetry
+keep the exact previous summary shape. Raw observations keep the ≤8 KiB rule
+and may be omitted
+when oversized; the summary remains, and any truncation (including
+`truncated.assets`) sets
 `judge.inputTruncated: true`. Deterministic trimming clears tool-name maps,
-then session graph bindings and graph origin role/agent detail, then keeps
-three sessions and two graphs, then shortens labels to 12 characters. The
-summary carries no paths, file contents, prompts or raw arguments.
+then asset name/turn/error lists, then session graph bindings and graph origin
+role/agent detail, then per-session asset objects, then keeps
+three sessions and two graphs (marking asset truncation when a dropped session
+had attempts), then shortens labels to 12 characters, and finally drops the
+top-level asset aggregate. The
+summary carries no paths, file contents, asset bodies, prompts or raw
+arguments.
+
+When observations exist the judge request also always includes a derived
+`traceEvidence` (≤16,384 serialized characters, `version: 1`) after
+`Trace summary:`: `complete`, `primary`, optional `assets`
+(`total`/`stored`/`shown`/`complete` plus up to 64 events with `seq`, `at?`,
+`session`, `roleId`, `agent`, `relation`, `kind`, `name`, `success`, `error?`,
+`loader?`, `turn?` and the three before-* flags; primary-session events kept
+first under the cap), `graphs` (`total`/`shown`/`complete` plus up to 8 entries
+with `id`, `phase`, `attempts?`, `nodesTotal`, up to 12 `nodes[]` of `{id,
+agent, status, outcome?}`, `nodesTruncated`, `origin?`, `stopReason?`),
+`writes` (`complete`/`totalEvents`/`storedEvents` plus up to 16 per-session
+rows with `deliveryWrites`, `controlWrites`, `externalWrites`, `unknownWrites`
+and `firstDeliveryWriteAt?`; delivery = workspace write/delete outside
+`.rolebox/` and `.git/`, control = those runtime/probe prefixes, external =
+non-workspace, unknown = hashed `~long/` workspace path) and
+`truncated: {assets, graphs, writes, timing, detail}`. Section `complete` flags
+are the proof of absence (including the conservative observation-schema cap
+assumptions; `assets.complete` also requires present `trace.assetEvents`
+`{total, stored}` counters matching the stored events, with telemetry but no
+counters conservatively incomplete); over budget the projection trims deterministically in order
+(detail → timing → four graph nodes → primary asset events → primary write row
+plus four others → two graphs → empty sections) and sets the matching
+truncation flags. Any truncation sets `judge.inputTruncated: true`; raw
+observations keep the ≤8 KiB rule. The projection contains no paths, contents,
+prompts, model text or raw tool arguments and is never saved in records. The
+engine rubric schema limit is 20,480 characters.
 
 ### Judge roles
 

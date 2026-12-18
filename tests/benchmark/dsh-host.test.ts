@@ -62,6 +62,14 @@ async function execute(mode: string, options: {
   await mkdir(join(rolesDirectory, "fixture", "skills", "fixture-note"), { recursive: true });
   await writeFile(join(rolesDirectory, "fixture", "skills", "fixture-note", "SKILL.md"),
     "---\nname: fixture-note\ndescription: A benchmark instruction fixture.\n---\nNATIVE_SKILL_LOADED\n");
+  if (mode.startsWith("trace-asset-")) {
+    // Auto-discovered role references used by the real rolebox loaders.
+    await mkdir(join(rolesDirectory, "fixture", "references"), { recursive: true });
+    await writeFile(join(rolesDirectory, "fixture", "references", "guide.md"),
+      "---\ndescription: Guide reference.\n---\nREFERENCE_SECRET_BODY\n");
+    await writeFile(join(rolesDirectory, "fixture", "references", "second.md"),
+      "---\ndescription: Second reference.\n---\nSECOND_REFERENCE_SECRET_BODY\n");
+  }
   const traceSubagents = [
     "subagents:",
     "  - name: Worker",
@@ -84,7 +92,7 @@ async function execute(mode: string, options: {
     `model: example-provider/${options.model ?? "scripted"}`, "",
     "skills: [fixture-note]",
     ...(options.roleLines ?? []),
-    ...(mode === "skill" ? []
+    ...(mode === "skill" || mode === "asset-native-write" || mode === "trace-asset-slash" ? []
       : mode.startsWith("trace-") ? traceSubagents
         : ["subagents:", "  - name: Worker", "    description: Isolated fixture worker",
           "    prompt: Complete the assigned graph fixture.", "    model: example-provider/scripted", ""]),
@@ -101,13 +109,18 @@ async function execute(mode: string, options: {
     if (path.startsWith("..")) throw new Error("fixture asset escaped its role");
   }
   if (mode === "hook-function") await writeFile(join(workspace, "note.txt"), "hook fixture note\n");
-  if (mode === "team" || mode === "team-member-error" || mode === "trace-team") {
+  if (mode === "team" || mode === "team-member-error" || mode === "trace-team" || mode === "trace-asset-team") {
     await mkdir(join(rolesDirectory, "reviewer"), { recursive: true });
     await writeFile(join(rolesDirectory, "reviewer", "role.yaml"), [
       "name: Reviewer", "description: Team peer fixture",
       "prompt: Publish one short peer message with PEER_OK.",
       "model: example-provider/scripted", "",
     ].join("\n"));
+    if (mode === "trace-asset-team") {
+      await mkdir(join(rolesDirectory, "reviewer", "references"), { recursive: true });
+      await writeFile(join(rolesDirectory, "reviewer", "references", "peer-guide.md"),
+        "---\ndescription: Peer reference.\n---\nPEER_REFERENCE_SECRET_BODY\n");
+    }
   }
   let preset: BenchmarkPresetRef | undefined;
   let presetsDirectory: string | undefined;
@@ -318,9 +331,10 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     expect(observations.fileEvents[6]!.lastMutation).toBeUndefined();
     expect(observations.fileEvents[7]!.lastMutation).toBeUndefined();
     expect(observations.trace).toEqual({
-      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true, assetEvents: true },
       sessions: { total: 1, stored: 1 },
       fileEvents: { total: 8, stored: 8 },
+      assetEvents: { total: 0, stored: 0 },
     });
     // The failed edit was counted as a tool error but emitted no file event.
     expect(observations.tools.total).toBe(9);
@@ -463,9 +477,10 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     // The failed stale-version edit wrote nothing and emitted no file event.
     expect(observations.fileEvents).toHaveLength(9);
     expect(observations.trace).toEqual({
-      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true, assetEvents: true },
       sessions: { total: 1, stored: 1 },
       fileEvents: { total: 9, stored: 9 },
+      assetEvents: { total: 0, stored: 0 },
     });
     expect(observations.tools.total).toBe(10);
     expect(observations.tools.errors).toBe(0);
@@ -577,9 +592,10 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     });
     expect(observations.fileEvents[1]!.version).toBe(observations.fileEvents[0]!.version);
     expect(observations.trace).toEqual({
-      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true, assetEvents: true },
       sessions: { total: 3, stored: 3 },
       fileEvents: { total: 3, stored: 3 },
+      assetEvents: { total: 0, stored: 0 },
     });
     const summary = buildBenchmarkTraceSummary(observations);
     expect(summary.totals).toMatchObject({
@@ -654,9 +670,10 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     });
     expect(observations.fileEvents[1]!.version).toBe(observations.fileEvents[0]!.version);
     expect(observations.trace).toEqual({
-      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true, assetEvents: true },
       sessions: { total: 3, stored: 3 },
       fileEvents: { total: 3, stored: 3 },
+      assetEvents: { total: 0, stored: 0 },
     });
     const summary = buildBenchmarkTraceSummary(observations);
     expect(JSON.stringify(summary).length).toBeLessThanOrEqual(4_096);
@@ -775,9 +792,10 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     ]);
     expect(observations.sessions.reduce((sum, entry) => sum + entry.files.finalReads, 0)).toBe(1);
     expect(observations.trace).toEqual({
-      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true, assetEvents: true },
       sessions: { total: 5, stored: 5 },
       fileEvents: { total: 5, stored: 5 },
+      assetEvents: { total: 0, stored: 0 },
     });
     const summary = buildBenchmarkTraceSummary(observations);
     expect(JSON.stringify(summary).length).toBeLessThanOrEqual(4_096);
@@ -918,9 +936,10 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
       seq: 1, session: innerWorker.session, roleId: "fixture", agent: "fixture--worker--deep", op: "write",
     });
     expect(observations.trace).toEqual({
-      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true, assetEvents: true },
       sessions: { total: 3, stored: 3 },
       fileEvents: { total: 2, stored: 2 },
+      assetEvents: { total: 0, stored: 0 },
     });
     const summary = buildBenchmarkTraceSummary(observations);
     expect(summary.totals.nestedGraphs).toBe(1);
@@ -986,9 +1005,10 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
       actor: { session: reviewer.session, roleId: "reviewer", agent: "reviewer", relation: "other" },
     });
     expect(observations.trace).toEqual({
-      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true },
+      sources: { fsObserved: true, subagentStart: true, sessionCreated: true, graphOrigin: true, assetEvents: true },
       sessions: { total: 2, stored: 2 },
       fileEvents: { total: 1, stored: 1 },
+      assetEvents: { total: 0, stored: 0 },
     });
     expect(evaluateObservedAssertion({
       selector: "sessions",
@@ -1024,6 +1044,45 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     expect(result.status, result.diagnostic).toBe("completed");
     expect(result.output).toBe("NATIVE_SKILL_LOADED");
     expect(result.usage.inputTokens).toBe(20);
+    // The real native skill load is observed as a structured asset event while
+    // the legacy trial-level loaded list keeps its exact semantics.
+    expect(result.observations?.version).toBe(3);
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.skills.loaded).toEqual(["fixture-note"]);
+    expect(observations.references.loaded).toEqual([]);
+    const [primary] = observations.sessions;
+    expect(observations.assetEvents).toHaveLength(1);
+    expect(observations.assetEvents![0]).toMatchObject({
+      seq: 1,
+      actor: { session: primary!.session, roleId: "fixture", agent: "fixture", relation: "primary" },
+      tool: "skill",
+      loader: "native-skill",
+      kind: "skill",
+      name: "fixture-note",
+      success: true,
+    });
+    expect(observations.assetEvents![0]!.turn).toBeGreaterThanOrEqual(1);
+    expect(typeof observations.assetEvents![0]!.callSeq).toBe("number");
+    expect(typeof observations.assetEvents![0]!.sessionSeq).toBe("number");
+    expect(observations.assetEvents![0]!.sessionSeq!).toBeGreaterThan(observations.assetEvents![0]!.callSeq!);
+    expect("error" in observations.assetEvents![0]!).toBe(false);
+    expect("beforeFirstWrite" in observations.assetEvents![0]!).toBe(false);
+    expect(primary!.assets).toEqual({
+      skills: { ok: 1, failed: 0 },
+      references: { ok: 0, failed: 0 },
+      beforeFirstWrite: 0,
+      beforeFirstWriteInTurn: 0,
+      beforeFirstGraphDeclare: 0,
+    });
+    expect(observations.trace.sources.assetEvents).toBe(true);
+    expect(observations.trace.assetEvents).toEqual({ total: 1, stored: 1 });
+    const summary = buildBenchmarkTraceSummary(observations);
+    expect(summary.assets).toMatchObject({ attempts: 1, ok: 1, failed: 0, truncated: false });
+    expect(summary.sessions[0]!.assets).toMatchObject({
+      attempts: 1, ok: 1, failed: 0, skills: ["fixture-note"], truncated: false,
+    });
+    expect(JSON.stringify(summary)).not.toContain("NATIVE_SKILL_LOADED");
   }, 45_000);
 
   it("completes a two-round native loop through the acting-role routing fix", async () => {
@@ -1433,4 +1492,633 @@ describe.skipIf(!available)("dsh benchmark real target agent preset", () => {
     expect(conflict.presetActivation).toBeUndefined();
     expect(conflict.activation).toBeUndefined();
   }, 60_000);
+
+  it("records primary rolebox asset loads with timing and no leakage", async () => {
+    let workspace = "";
+    const result = await execute("trace-asset-primary", {
+      timeoutMs: 25_000,
+      onWorkspace: value => { workspace = value; },
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("TRACE_ASSET_PRIMARY_DONE");
+    expect(result.observations?.version).toBe(3);
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.sessions).toHaveLength(1);
+    const [primary] = observations.sessions;
+    expect(primary).toMatchObject({
+      primary: true, kind: "primary", relation: "primary",
+      roleId: "fixture", roleSource: "primary-role", agent: "fixture", agentSource: "primary-role",
+    });
+    expect(primary!.assets).toEqual({
+      skills: { ok: 1, failed: 0 },
+      references: { ok: 1, failed: 1 },
+      beforeFirstWrite: 2,
+      beforeFirstWriteInTurn: 2,
+      beforeFirstGraphDeclare: 0,
+    });
+    // Legacy trial-level name sets keep their old semantics (failures included).
+    expect(observations.skills.loaded).toEqual(["fixture-note"]);
+    expect(observations.references.loaded).toEqual(["guide", "missing-ref"]);
+
+    const events = observations.assetEvents!;
+    expect(events).toHaveLength(3);
+    expect(events.map(event => [
+      event.seq, event.tool, event.loader, event.kind, event.name, event.success, event.error,
+    ])).toEqual([
+      [1, "load_role_skill", "role-skill", "skill", "fixture-note", true, undefined],
+      [2, "load_reference", "role-reference", "reference", "guide", true, undefined],
+      [3, "load_reference", "role-reference", "reference", "missing-ref", false, "not-found"],
+    ]);
+    for (const [index, event] of events.entries()) {
+      expect(event.actor).toEqual({
+        session: primary!.session, roleId: "fixture", agent: "fixture", relation: "primary",
+      });
+      expect(event.turn).toBe(1);
+      expect(typeof event.step).toBe("number");
+      expect(event.step).toBeGreaterThanOrEqual(0);
+      expect(typeof event.callSeq).toBe("number");
+      expect(typeof event.sessionSeq).toBe("number");
+      expect(event.sessionSeq!).toBeGreaterThan(event.callSeq!);
+      expect(typeof event.at).toBe("number");
+      expect(event.at).toBeGreaterThanOrEqual(0);
+      expect(event.graph).toBeUndefined();
+      expect("beforeFirstGraphDeclare" in event).toBe(false);
+      if (index < 2) {
+        expect(event.beforeFirstWrite).toBe(true);
+        expect(event.beforeFirstWriteInTurn).toBe(true);
+      } else {
+        // A failed attempt with a real write threshold is false, never omitted.
+        expect(event.beforeFirstWrite).toBe(false);
+        expect(event.beforeFirstWriteInTurn).toBe(false);
+      }
+    }
+    expect(observations.fileEvents.map(event => [event.op, event.path])).toEqual([
+      ["write", "src/asset.ts"],
+    ]);
+    expect(observations.trace).toMatchObject({
+      sources: { fsObserved: true, assetEvents: true },
+      sessions: { total: 1, stored: 1 },
+      fileEvents: { total: 1, stored: 1 },
+      assetEvents: { total: 3, stored: 3 },
+    });
+    const assertions: Array<Parameters<typeof evaluateObservedAssertion>[0]> = [
+      { selector: "assetEvents", where: [{ field: "success", equals: true }], equals: 2 },
+      { selector: "assetEvents", where: [{ field: "success", equals: false }, { field: "error", equals: "not-found" }], equals: 1 },
+      { selector: "assetEvents", where: [{ field: "kind", equals: "skill" }, { field: "success", equals: true }], equals: 1 },
+      { selector: "assetEvents", where: [{ field: "beforeFirstWrite", equals: true }, { field: "actor.relation", equals: "primary" }], equals: 2 },
+      { selector: "assetEvents", where: [{ field: "actor.session", equalsTarget: "session" }, { field: "loader", equals: "role-skill" }], equals: 1 },
+      { selector: "sessions", where: [{ field: "assets.skills.ok", gte: 1 }, { field: "assets.references.failed", equals: 1 }], equals: 1 },
+      { selector: "trace.sources.assetEvents", equals: true },
+    ];
+    for (const assertion of assertions) {
+      expect(evaluateObservedAssertion(assertion, observations).passed, JSON.stringify(assertion)).toBe(true);
+    }
+    const summary = buildBenchmarkTraceSummary(observations);
+    expect(JSON.stringify(summary).length).toBeLessThanOrEqual(4_096);
+    expect(summary.assets).toEqual({
+      attempts: 3, ok: 2, failed: 1,
+      beforeFirstWrite: 2, beforeFirstWriteInTurn: 2, beforeFirstGraphDeclare: 0,
+      sessionsWithAttempts: 1, sessionsWithSuccess: 1, truncated: false,
+    });
+    expect(summary.sessions[0]!.assets).toEqual({
+      attempts: 3, ok: 2, failed: 1,
+      skills: ["fixture-note"], references: ["guide"],
+      failedReferences: ["missing-ref"], errors: ["not-found"], turns: [1],
+      beforeFirstWrite: 2, beforeFirstWriteInTurn: 2, beforeFirstGraphDeclare: 0,
+      truncated: false,
+    });
+    const serialized = JSON.stringify(observations);
+    for (const secret of [
+      workspace, dirname(workspace),
+      "NATIVE_SKILL_LOADED", "REFERENCE_SECRET_BODY",
+      "export const asset", "file_path",
+      "Skill not found", "Reference not found", "Available references",
+      "Follow the isolated benchmark role.",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  }, 45_000);
+
+  it("records a successful native skill load before the first observed write", async () => {
+    let workspace = "";
+    const result = await execute("asset-native-write", {
+      workspaceTask: true,
+      timeoutMs: 25_000,
+      onWorkspace: value => { workspace = value; },
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("ASSET_NATIVE_WRITE_DONE");
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.sessions).toHaveLength(1);
+    const [primary] = observations.sessions;
+    expect(observations.skills.loaded).toEqual(["fixture-note"]);
+    expect(observations.references.loaded).toEqual([]);
+    expect(observations.assetEvents).toHaveLength(1);
+    const [event] = observations.assetEvents!;
+    expect(event).toMatchObject({
+      tool: "skill", loader: "native-skill", kind: "skill", name: "fixture-note", success: true,
+      actor: { session: primary!.session, roleId: "fixture", agent: "fixture", relation: "primary" },
+      turn: 1, beforeFirstWrite: true, beforeFirstWriteInTurn: true,
+    });
+    expect(typeof event!.callSeq).toBe("number");
+    expect(typeof event!.sessionSeq).toBe("number");
+    expect(event!.sessionSeq!).toBeGreaterThan(event!.callSeq!);
+    expect("beforeFirstGraphDeclare" in event!).toBe(false);
+    expect(observations.fileEvents.map(file => [file.op, file.path, file.actor.relation])).toEqual([
+      ["write", "src/native-asset.ts", "primary"],
+    ]);
+    expect(primary!.assets).toEqual({
+      skills: { ok: 1, failed: 0 },
+      references: { ok: 0, failed: 0 },
+      beforeFirstWrite: 1,
+      beforeFirstWriteInTurn: 1,
+      beforeFirstGraphDeclare: 0,
+    });
+    expect(observations.trace).toMatchObject({
+      sources: { fsObserved: true, assetEvents: true },
+      assetEvents: { total: 1, stored: 1 },
+    });
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents",
+      where: [
+        { field: "loader", equals: "native-skill" },
+        { field: "beforeFirstWrite", equals: true },
+      ],
+      equals: 1,
+    }, observations).passed).toBe(true);
+    const summary = buildBenchmarkTraceSummary(observations);
+    expect(summary.sessions[0]!.assets).toMatchObject({
+      attempts: 1, ok: 1, failed: 0, skills: ["fixture-note"],
+      beforeFirstWrite: 1, beforeFirstWriteInTurn: 1,
+    });
+    const serialized = JSON.stringify(observations);
+    for (const secret of [workspace, "NATIVE_SKILL_LOADED", "export const nativeAsset", "file_path"]) {
+      expect(serialized).not.toContain(secret);
+    }
+  }, 45_000);
+
+  it("records a real edit before a later asset load as after the first write", async () => {
+    const result = await execute("trace-asset-late", {
+      timeoutMs: 25_000,
+      workspaceFiles: { "src/late.ts": "export const late = 1;\n" },
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("TRACE_ASSET_LATE_DONE");
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.fileEvents.map(event => [event.op, event.path])).toEqual([
+      ["read", "src/late.ts"],
+      ["write", "src/late.ts"],
+    ]);
+    const [event] = observations.assetEvents!;
+    expect(event).toMatchObject({
+      tool: "load_reference", loader: "role-reference", kind: "reference", name: "guide", success: true,
+      beforeFirstWrite: false, beforeFirstWriteInTurn: false,
+    });
+    expect(event!.turn).toBe(1);
+    expect(observations.sessions[0]!.assets).toMatchObject({
+      references: { ok: 1, failed: 0 },
+      beforeFirstWrite: 0,
+      beforeFirstWriteInTurn: 0,
+    });
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents", where: [{ field: "beforeFirstWrite", equals: true }], equals: 0,
+    }, observations).passed).toBe(true);
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents", where: [{ field: "beforeFirstWrite", equals: false }], equals: 1,
+    }, observations).passed).toBe(true);
+  }, 45_000);
+
+  it("records a second-turn load after the first turn write but before its own turn write", async () => {
+    const result = await execute("trace-asset-multiturn", {
+      turns: ["Write the first fixture file.", "Load the guide and write the second fixture file."],
+      timeoutMs: 35_000,
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("TRACE_ASSET_MULTITURN_DONE");
+    expect(result.turns).toHaveLength(2);
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.turns).toEqual({ count: 2, completed: 2 });
+    expect(observations.fileEvents.map(event => [event.op, event.path, event.actor.relation])).toEqual([
+      ["write", "src/multi-one.ts", "primary"],
+      ["write", "src/multi-two.ts", "primary"],
+    ]);
+    expect(observations.assetEvents).toHaveLength(1);
+    const [event] = observations.assetEvents!;
+    expect(event).toMatchObject({
+      tool: "load_reference", loader: "role-reference", kind: "reference", name: "guide", success: true,
+      beforeFirstWrite: false, beforeFirstWriteInTurn: true,
+    });
+    expect(event!.turn).toBe(2);
+    expect(event!.actor.relation).toBe("primary");
+    expect(observations.sessions[0]!.assets).toMatchObject({
+      references: { ok: 1, failed: 0 },
+      beforeFirstWrite: 0,
+      beforeFirstWriteInTurn: 1,
+    });
+    expect(observations.skills.loaded).toEqual([]);
+    expect(observations.references.loaded).toEqual(["guide"]);
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents",
+      where: [
+        { field: "turn", gte: 2 },
+        { field: "beforeFirstWriteInTurn", equals: true },
+        { field: "beforeFirstWrite", equals: false },
+      ],
+      gte: 1,
+    }, observations).passed).toBe(true);
+  }, 45_000);
+
+  it("attributes graph worker asset loads to the worker session and graph attempt", async () => {
+    let workspace = "";
+    const result = await execute("trace-asset-graph", {
+      timeoutMs: 30_000,
+      onWorkspace: value => { workspace = value; },
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("Awaiting graph completion");
+    expect(result.finalReply?.output).toBe("TRACE_ASSET_GRAPH_FINAL");
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.graphs).toHaveLength(1);
+    expect(observations.graphs[0]).toMatchObject({
+      id: "benchmark.trace.asset.graph", phase: "complete", attempts: 1,
+      nodes: [{ id: "produce", agent: "fixture--worker", status: "settled", outcome: "done" }],
+    });
+    const primary = observations.sessions.find(entry => entry.primary)!;
+    const worker = observations.sessions.find(entry => entry.agent === "fixture--worker")!;
+    expect(observations.sessions).toHaveLength(2);
+    expect(worker).toMatchObject({
+      parent: primary.session, relation: "descendant", kind: "subagent",
+      roleId: "fixture", roleSource: "graph-node", agent: "fixture--worker",
+      graph: { graph: "benchmark.trace.asset.graph", node: "produce" },
+    });
+    expect(worker.graph!.attempt).toMatch(/^produce#\d+$/);
+    expect(observations.assetEvents).toHaveLength(3);
+    const primaryEvents = observations.assetEvents!.filter(event => event.actor.session === primary.session);
+    const workerEvents = observations.assetEvents!.filter(event => event.actor.session === worker.session);
+    expect(primaryEvents).toHaveLength(1);
+    expect(primaryEvents[0]).toMatchObject({
+      tool: "load_reference", loader: "role-reference", kind: "reference", name: "guide", success: true,
+      actor: { session: primary.session, roleId: "fixture", agent: "fixture", relation: "primary" },
+      beforeFirstGraphDeclare: true,
+    });
+    expect(primaryEvents[0]!.graph).toBeUndefined();
+    expect("beforeFirstWrite" in primaryEvents[0]!).toBe(false);
+    expect(workerEvents).toHaveLength(2);
+    expect(workerEvents.map(event => [event.tool, event.loader, event.kind, event.name])).toEqual([
+      ["load_role_skill", "role-skill", "skill", "fixture-note"],
+      ["load_reference", "role-reference", "reference", "guide"],
+    ]);
+    for (const event of workerEvents) {
+      expect(event.actor).toEqual({
+        session: worker.session, roleId: "fixture", agent: "fixture--worker", relation: "descendant",
+      });
+      expect(event.graph).toEqual({
+        graph: "benchmark.trace.asset.graph", node: "produce", attempt: worker.graph!.attempt,
+      });
+      expect(event.beforeFirstWrite).toBe(true);
+      expect(event.beforeFirstWriteInTurn).toBe(true);
+      expect("beforeFirstGraphDeclare" in event).toBe(false);
+    }
+    expect(primary.assets).toMatchObject({
+      references: { ok: 1, failed: 0 },
+      beforeFirstGraphDeclare: 1,
+      beforeFirstWrite: 0,
+    });
+    expect(worker.assets).toEqual({
+      skills: { ok: 1, failed: 0 },
+      references: { ok: 1, failed: 0 },
+      beforeFirstWrite: 2,
+      beforeFirstWriteInTurn: 2,
+      beforeFirstGraphDeclare: 0,
+    });
+    expect(observations.fileEvents).toHaveLength(1);
+    expect(observations.fileEvents[0]).toMatchObject({
+      tool: "write", op: "write", path: "src/graph-asset.ts",
+      actor: { session: worker.session, roleId: "fixture", agent: "fixture--worker", relation: "descendant" },
+    });
+    expect(observations.trace).toMatchObject({
+      sources: { fsObserved: true, assetEvents: true },
+      sessions: { total: 2, stored: 2 },
+      fileEvents: { total: 1, stored: 1 },
+      assetEvents: { total: 3, stored: 3 },
+    });
+    // Parent/child isolation: the parent load never enters the worker session
+    // and the worker loads never count for the primary session.
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents",
+      where: [{ field: "actor.session", equalsTarget: "session" }, { field: "beforeFirstGraphDeclare", equals: true }],
+      equals: 1,
+    }, observations).passed).toBe(true);
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents",
+      where: [{ field: "actor.relation", equals: "descendant" }, { field: "graph.node", equals: "produce" }],
+      equals: 2,
+    }, observations).passed).toBe(true);
+    expect(observations.references.loaded).toEqual(["guide"]);
+    expect(observations.skills.loaded).toEqual(["fixture-note"]);
+    const serialized = JSON.stringify(observations);
+    for (const secret of [
+      workspace, dirname(workspace),
+      "Load the fixture assets", "export const graphAsset", "file_path", "REFERENCE_SECRET_BODY",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(JSON.stringify(buildBenchmarkTraceSummary(observations)).length).toBeLessThanOrEqual(4_096);
+  }, 60_000);
+
+  it("attributes nested graph worker asset loads to the inner graph attempt and session", async () => {
+    const result = await execute("trace-asset-nested", { timeoutMs: 40_000 });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("Awaiting graph completion");
+    expect(result.finalReply?.output).toBe("TRACE_ASSET_NESTED_FINAL");
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.graphs.map(graph => graph.id)).toEqual([
+      "benchmark.trace.asset.nested", "benchmark.trace.asset.nested.inner",
+    ]);
+    const primary = observations.sessions.find(entry => entry.primary)!;
+    const outerWorker = observations.sessions.find(entry => entry.agent === "fixture--worker")!;
+    const deepWorker = observations.sessions.find(entry => entry.agent === "fixture--worker--deep")!;
+    expect(observations.sessions).toHaveLength(3);
+    expect(outerWorker).toMatchObject({
+      parent: primary.session, relation: "descendant", roleId: "fixture", roleSource: "graph-node",
+      graph: { graph: "benchmark.trace.asset.nested", node: "worker" },
+    });
+    expect(deepWorker).toMatchObject({
+      parent: outerWorker.session, relation: "descendant", kind: "subagent",
+      roleId: "fixture", roleSource: "graph-node", agent: "fixture--worker--deep",
+      graph: { graph: "benchmark.trace.asset.nested.inner", node: "deep" },
+    });
+    expect(observations.assetEvents).toHaveLength(2);
+    const outerEvent = observations.assetEvents!.find(event => event.actor.session === outerWorker.session)!;
+    const deepEvent = observations.assetEvents!.find(event => event.actor.session === deepWorker.session)!;
+    expect(outerEvent).toMatchObject({
+      tool: "load_role_skill", loader: "role-skill", kind: "skill", name: "fixture-note", success: true,
+      actor: { session: outerWorker.session, roleId: "fixture", agent: "fixture--worker", relation: "descendant" },
+      graph: { graph: "benchmark.trace.asset.nested", node: "worker", attempt: outerWorker.graph!.attempt },
+      beforeFirstGraphDeclare: true,
+    });
+    expect(outerWorker.graph!.attempt).toMatch(/^worker#\d+$/);
+    expect("beforeFirstWrite" in outerEvent).toBe(false);
+    expect(deepEvent).toMatchObject({
+      tool: "load_reference", loader: "role-reference", kind: "reference", name: "guide", success: true,
+      actor: { session: deepWorker.session, roleId: "fixture", agent: "fixture--worker--deep", relation: "descendant" },
+      graph: { graph: "benchmark.trace.asset.nested.inner", node: "deep", attempt: deepWorker.graph!.attempt },
+      beforeFirstWrite: true, beforeFirstWriteInTurn: true,
+    });
+    expect(deepWorker.graph!.attempt).toMatch(/^deep#\d+$/);
+    expect("beforeFirstGraphDeclare" in deepEvent).toBe(false);
+    expect(observations.sessions.find(entry => entry.primary)!.assets).toEqual({
+      skills: { ok: 0, failed: 0 },
+      references: { ok: 0, failed: 0 },
+      beforeFirstWrite: 0,
+      beforeFirstWriteInTurn: 0,
+      beforeFirstGraphDeclare: 0,
+    });
+    expect(observations.assetEvents!.some(event => event.actor.session === primary.session)).toBe(false);
+    expect(outerWorker.assets).toMatchObject({ skills: { ok: 1, failed: 0 }, beforeFirstGraphDeclare: 1 });
+    expect(deepWorker.assets).toMatchObject({ references: { ok: 1, failed: 0 }, beforeFirstWrite: 1, beforeFirstWriteInTurn: 1 });
+    expect(observations.fileEvents.map(event => [event.op, event.path, event.actor.agent])).toEqual([
+      ["write", "src/nested-asset.ts", "fixture--worker--deep"],
+    ]);
+    expect(observations.trace).toMatchObject({
+      sessions: { total: 3, stored: 3 },
+      assetEvents: { total: 2, stored: 2 },
+    });
+    const serialized = JSON.stringify(observations);
+    for (const secret of [
+      "Load a skill, delegate a nested graph", "Load the nested reference",
+      "export const nestedAsset", "file_path", "REFERENCE_SECRET_BODY", "NATIVE_SKILL_LOADED",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  }, 60_000);
+
+  it("attributes a team peer asset load to the peer session without crossing the primary session", async () => {
+    const result = await execute("trace-asset-team", {
+      turns: [
+        "Create a team, add the reviewer role, write the primary fixture file, and send the reviewer a short message. Reply TEAM_STARTED.",
+        "Load the guide reference, poll team_status until the reviewer has published PEER_OK, then reply TEAM_DONE.",
+        "If PEER_OK is now visible, reply TEAM_DONE.",
+      ],
+      stopWhen: { contains: "TEAM_DONE" },
+      timeoutMs: 45_000,
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("TEAM_DONE");
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.team).toMatchObject({ reported: true, teams: 1, members: 2, peerSessions: 1, peerMessages: 1, errors: 0 });
+    expect(observations.sessions).toHaveLength(2);
+    const primary = observations.sessions.find(entry => entry.primary)!;
+    const reviewer = observations.sessions.find(entry => entry.roleId === "reviewer")!;
+    expect(reviewer).toMatchObject({
+      parent: null, primary: false, kind: "other", relation: "other",
+      roleId: "reviewer", roleSource: "team-member", agent: "reviewer", agentSource: "team-member",
+    });
+    const primaryEvents = observations.assetEvents!.filter(event => event.actor.session === primary.session);
+    const peerEvents = observations.assetEvents!.filter(event => event.actor.session === reviewer.session);
+    expect(observations.assetEvents).toHaveLength(2);
+    expect(primaryEvents).toHaveLength(1);
+    expect(primaryEvents[0]).toMatchObject({
+      tool: "load_reference", loader: "role-reference", kind: "reference", name: "guide", success: true,
+      actor: { session: primary.session, roleId: "fixture", agent: "fixture", relation: "primary" },
+      beforeFirstWrite: false,
+    });
+    // The primary load happens in a later turn that has no write of its own,
+    // so the in-turn flag is omitted instead of guessed.
+    expect("beforeFirstWriteInTurn" in primaryEvents[0]!).toBe(false);
+    expect(peerEvents).toHaveLength(1);
+    expect(peerEvents[0]).toMatchObject({
+      tool: "load_reference", loader: "role-reference", kind: "reference", name: "peer-guide", success: true,
+      actor: { session: reviewer.session, roleId: "reviewer", agent: "reviewer", relation: "other" },
+      beforeFirstWrite: true, beforeFirstWriteInTurn: true,
+    });
+    expect("beforeFirstGraphDeclare" in peerEvents[0]!).toBe(false);
+    expect(observations.fileEvents.map(event => [event.op, event.path, event.actor.session, event.actor.relation])).toEqual([
+      ["write", "src/primary.ts", primary.session, "primary"],
+      ["write", "src/peer.ts", reviewer.session, "other"],
+    ]);
+    expect(primary.assets).toMatchObject({ references: { ok: 1, failed: 0 }, beforeFirstWrite: 0 });
+    expect(reviewer.assets).toMatchObject({
+      references: { ok: 1, failed: 0 }, beforeFirstWrite: 1, beforeFirstWriteInTurn: 1,
+    });
+    expect(observations.references.loaded).toEqual(["guide", "peer-guide"]);
+    expect(observations.skills.loaded).toEqual([]);
+    expect(observations.trace).toMatchObject({
+      sessions: { total: 2, stored: 2 },
+      assetEvents: { total: 2, stored: 2 },
+    });
+    // A query anchored to the primary target matches only the primary load.
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents",
+      where: [{ field: "actor.session", equalsTarget: "session" }],
+      equals: 1,
+    }, observations).passed).toBe(true);
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents",
+      where: [{ field: "actor.roleId", notEqualsTarget: "role" }, { field: "beforeFirstWrite", equals: true }],
+      equals: 1,
+    }, observations).passed).toBe(true);
+    const serialized = JSON.stringify(observations);
+    for (const secret of [
+      "PEER_REFERENCE_SECRET_BODY", "REFERENCE_SECRET_BODY", "export const peer", "export const primary",
+      "Please review.", "PEER_OK", "file_path",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  }, 60_000);
+
+  it("records loads before and after the first graph_declare request", async () => {
+    const result = await execute("trace-asset-declare", {
+      turns: ["Load the first reference and declare the graph.", "Load the second reference."],
+      timeoutMs: 40_000,
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("TRACE_ASSET_DECLARE_DONE");
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.graphs).toHaveLength(1);
+    expect(observations.graphs[0]).toMatchObject({
+      id: "benchmark.trace.asset.declare", phase: "complete",
+      nodes: [{ id: "produce", agent: "fixture--worker", status: "settled", outcome: "done" }],
+    });
+    const primary = observations.sessions.find(entry => entry.primary)!;
+    const primaryEvents = observations.assetEvents!.filter(event => event.actor.session === primary.session);
+    expect(primaryEvents.map(event => [event.name, event.turn, event.beforeFirstGraphDeclare, event.success])).toEqual([
+      ["guide", 1, true, true],
+      ["second", 2, false, true],
+    ]);
+    for (const event of primaryEvents) {
+      expect(event.tool).toBe("load_reference");
+      expect(event.loader).toBe("role-reference");
+      expect(event.kind).toBe("reference");
+      expect("beforeFirstWrite" in event).toBe(false);
+      expect(event.actor).toMatchObject({ session: primary.session, roleId: "fixture", relation: "primary" });
+    }
+    expect(primary.assets).toMatchObject({
+      references: { ok: 2, failed: 0 },
+      beforeFirstGraphDeclare: 1,
+    });
+    expect(observations.assetEvents!.some(event => event.actor.session !== primary.session)).toBe(false);
+    expect(observations.trace.assetEvents).toEqual({ total: 2, stored: 2 });
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents",
+      where: [{ field: "beforeFirstGraphDeclare", equals: true }],
+      equals: 1,
+    }, observations).passed).toBe(true);
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents",
+      where: [{ field: "beforeFirstGraphDeclare", equals: false }],
+      equals: 1,
+    }, observations).passed).toBe(true);
+    expect(observations.references.loaded).toEqual(["guide", "second"]);
+  }, 60_000);
+
+  it("classifies real native and rolebox load failures with error categories and no leaked text", async () => {
+    const result = await execute("trace-asset-failure", { timeoutMs: 25_000 });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("TRACE_ASSET_FAILURE_DONE");
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.assetEvents!.map(event => [
+      event.tool, event.loader, event.kind, event.name, event.success, event.error,
+    ])).toEqual([
+      ["skill", "native-skill", "skill", "missing-native-skill", false, "tool-error"],
+      ["load_role_skill", "role-skill", "skill", "missing-role-skill", false, "not-found"],
+      ["load_reference", "role-reference", "reference", "missing-ref", false, "not-found"],
+      ["load_reference", "role-reference", "reference", "unknown", false, "invalid-arguments"],
+    ]);
+    for (const event of observations.assetEvents!) {
+      expect(event.actor.relation).toBe("primary");
+      expect(event.turn).toBe(1);
+      expect("beforeFirstWrite" in event).toBe(false);
+      expect("beforeFirstWriteInTurn" in event).toBe(false);
+    }
+    const [primary] = observations.sessions;
+    expect(primary!.assets).toEqual({
+      skills: { ok: 0, failed: 2 },
+      references: { ok: 0, failed: 2 },
+      beforeFirstWrite: 0,
+      beforeFirstWriteInTurn: 0,
+      beforeFirstGraphDeclare: 0,
+    });
+    // Failed attempts still feed the legacy name sets; never-requested names do not.
+    expect(observations.skills.loaded).toEqual(["missing-native-skill", "missing-role-skill"]);
+    expect(observations.references.loaded).toEqual(["missing-ref"]);
+    expect(observations.assetEvents!.some(event => event.name === "fixture-note")).toBe(false);
+    expect(observations.assetEvents!.some(event => event.name === "guide")).toBe(false);
+    expect(observations.trace.assetEvents).toEqual({ total: 4, stored: 4 });
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents", where: [{ field: "success", equals: false }], equals: 4,
+    }, observations).passed).toBe(true);
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents", where: [{ field: "error", equals: "not-found" }], equals: 2,
+    }, observations).passed).toBe(true);
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents", where: [{ field: "error", equals: "invalid-arguments" }], equals: 1,
+    }, observations).passed).toBe(true);
+    const serialized = JSON.stringify(observations);
+    for (const secret of [
+      "unknown or no longer available", "not available for model invocation",
+      "Skill not found", "Reference not found", "Available references",
+      "file_path", "NAME_A",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  }, 45_000);
+
+  it("records a slash skill invocation as a service-injected asset load without a tool call", async () => {
+    const result = await execute("trace-asset-slash", {
+      turns: ["/fixture-note"],
+      timeoutMs: 25_000,
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("TRACE_ASSET_SLASH_DONE");
+    const observations = result.observations;
+    if (observations?.version !== 3) throw new Error("expected version 3 observations");
+    expect(observations.assetEvents).toHaveLength(1);
+    const [event] = observations.assetEvents!;
+    const [primary] = observations.sessions;
+    expect(event).toMatchObject({
+      tool: "skill-invocation",
+      loader: "native-skill-invocation",
+      kind: "skill",
+      name: "fixture-note",
+      success: true,
+      actor: { session: primary!.session, roleId: "fixture", agent: "fixture", relation: "primary" },
+    });
+    expect(event!.callSeq).toBeUndefined();
+    expect(typeof event!.sessionSeq).toBe("number");
+    expect(event!.turn).toBeGreaterThanOrEqual(1);
+    expect("beforeFirstWrite" in event!).toBe(false);
+    expect(observations.tools.total).toBe(0);
+    // A slash service injection does not traverse tools, so the legacy
+    // trial-level tool-name set stays empty.
+    expect(observations.skills.loaded).toEqual([]);
+    expect(observations.references.loaded).toEqual([]);
+    expect(primary!.assets).toMatchObject({ skills: { ok: 1, failed: 0 } });
+    expect(observations.trace).toMatchObject({
+      sources: { assetEvents: true },
+      assetEvents: { total: 1, stored: 1 },
+    });
+    expect(evaluateObservedAssertion({
+      selector: "assetEvents",
+      where: [
+        { field: "loader", equals: "native-skill-invocation" },
+        { field: "actor.session", equalsTarget: "session" },
+      ],
+      equals: 1,
+    }, observations).passed).toBe(true);
+    const serialized = JSON.stringify(observations);
+    for (const secret of ["NATIVE_SKILL_LOADED", "/fixture-note"]) {
+      expect(serialized).not.toContain(secret);
+    }
+  }, 45_000);
+
 });
