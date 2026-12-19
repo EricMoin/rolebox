@@ -18,6 +18,9 @@
  *   - artifact consumption blocks (`buildActiveArtifactBlock`)
  *   - the graph-worker function block for a session the dispatcher marked as a
  *     graph worker (`buildGraphWorkerFunctionBlock`, src/prompt/graph-worker.ts)
+ *   - Pi memory awareness: the bounded `## Relevant memory` per-turn recall
+ *     block and the agent-curated `## Session focus` block
+ *     (`src/platform/adapters/pi/memory/memory-runtime.ts`)
  *
  * The adapter is intentionally thin: it extracts the session id and acting
  * agent from the loosely-typed Pi event / extension ctx / active-agent ref,
@@ -37,7 +40,13 @@ import {
   extensionEventAgent,
   extensionEventSessionId,
   extensionField,
+  type PiActiveAgentLookup,
 } from "../extension-api.ts";
+import {
+  createPiMemoryRuntime,
+  type PiMemoryRuntime,
+  type PiMemoryTurn,
+} from "../memory/memory-runtime.ts";
 
 const log = createSubLogger("pi-sys-xform");
 
@@ -67,7 +76,7 @@ export function extractPiSessionId(
  */
 export function extractPiAgent(
   event: Record<string, unknown>,
-  activeAgent?: { get(): string | null } | undefined,
+  activeAgent?: PiActiveAgentLookup | undefined,
   ctx?: Record<string, unknown> | undefined,
 ): string | undefined {
   return extensionEventAgent(event, activeAgent, ctx, (err) => {
@@ -97,8 +106,54 @@ export interface PiSystemTransformOptions {
    * transform pipeline pushes its own blocks AFTER this section.
    */
   baseSection?: string;
-  /** Pi active-agent ref (role switcher) used as the agent fallback. */
-  activeAgent?: { get(): string | null } | undefined;
+  /**
+   * Session-aware Pi active-agent lookup (role switcher) used as the agent
+   * fallback after an explicit event/ctx agent field. The session id is
+   * resolved from the event/context.
+   */
+  activeAgent?: PiActiveAgentLookup | undefined;
+  /**
+   * Shared Pi memory runtime (prompt capture, recall cache, scout offers,
+   * compaction markers). When omitted, one runtime is lazily created per
+   * `HookDeps` instance.
+   */
+  memory?: PiMemoryRuntime | undefined;
+}
+
+/** Default memory runtimes keyed by the hook deps they read from. */
+const defaultMemoryRuntimes = new WeakMap<HookDeps, PiMemoryRuntime>();
+
+/** Lazily build the default Pi memory runtime for one deps instance. */
+function memoryRuntimeFor(deps: HookDeps): PiMemoryRuntime {
+  const existing = defaultMemoryRuntimes.get(deps);
+  if (existing !== undefined) return existing;
+  const runtime = createPiMemoryRuntime({
+    roles: () => [...deps.roleMap.values()],
+    workspace: () => deps.dir,
+    availableTools: sessionId => deps.availableTools?.(sessionId),
+    isWorker: sessionId => deps.isGraphWorker?.(sessionId) === true,
+    memoryStoreProvider: () => deps.memoryStoreProvider?.(),
+  });
+  defaultMemoryRuntimes.set(deps, runtime);
+  return runtime;
+}
+
+/** Append the non-empty memory blocks whose headings are not already present. */
+async function appendPiMemoryTurn(
+  output: { system: string[] },
+  memory: PiMemoryRuntime,
+  turn: PiMemoryTurn,
+): Promise<void> {
+  const { recall, focus } = await memory.renderTurn(turn);
+  const blocks = [recall, focus];
+  for (const block of blocks) {
+    if (!block) continue;
+    const existing = output.system.join("\n");
+    if (block.startsWith("## Relevant memory") && existing.includes("## Relevant memory")) continue;
+    if (block.startsWith("## Session focus") && existing.includes("## Session focus")) continue;
+    if (existing.includes(block)) continue;
+    output.system.push(block);
+  }
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
@@ -141,9 +196,66 @@ export async function runPiSystemTransform(
     // sections instead of returning a half-built prompt.
     const output = { system: [base] };
     await handleSystemTransform({ sessionID, agent }, output, state, deps);
+    try {
+      const memory = options?.memory ?? memoryRuntimeFor(deps);
+      await appendPiMemoryTurn(output, memory, {
+        sessionId: sessionID,
+        agentId: agent ?? state.sessionAgentRegistry.get(sessionID),
+        ctx: options?.ctx,
+        event,
+      });
+    } catch (err) {
+      // Memory awareness is fail-soft: the shared transform's sections still
+      // reach the model even when a memory provider or host accessor fails.
+      log.debug("Pi memory prompt transform failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     return output.system.join("\n");
   } catch (err) {
     log.warn("Pi system-prompt transform failed — returning base prompt", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return base;
+  }
+}
+
+/**
+ * Memory-only Pi prompt transform for child/subagent processes.
+ *
+ * A spawned Pi child already receives its role prompt through
+ * `--append-system-prompt`; parent-side prompt/function machinery stays off.
+ * This helper still appends the bounded memory focus/recall blocks, respecting
+ * the child role's `memory` configuration and authorized tool surface.
+ * Returns `undefined` when no session id can be resolved or the base prompt
+ * when memory is unavailable (never throws).
+ */
+export async function runPiMemoryTransform(
+  options: PiSystemTransformOptions,
+  state: HookState,
+  deps: HookDeps,
+): Promise<string | undefined> {
+  const event = options?.event ?? {};
+  const basePrompt =
+    typeof extensionField(event, "systemPrompt") === "string"
+      ? (extensionField(event, "systemPrompt") as string)
+      : "";
+  const base = basePrompt + (options?.baseSection ?? "");
+  try {
+    const sessionID = extractPiSessionId(event, options?.ctx);
+    if (!sessionID) return undefined;
+    const agent = extractPiAgent(event, options?.activeAgent, options?.ctx);
+    const output = { system: [base] };
+    const memory = options?.memory ?? memoryRuntimeFor(deps);
+    await appendPiMemoryTurn(output, memory, {
+      sessionId: sessionID,
+      agentId: agent ?? state.sessionAgentRegistry.get(sessionID),
+      ctx: options?.ctx,
+      event,
+    });
+    return output.system.join("\n");
+  } catch (err) {
+    log.debug("Pi memory-only child transform failed — returning base prompt", {
       error: err instanceof Error ? err.message : String(err),
     });
     return base;

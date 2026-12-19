@@ -34,8 +34,8 @@ memory:
 | `max_inject` | `10` | Maximum summaries, from `0` to `100`. |
 | `min_relevance` | `medium` | Minimum relevance: `low`, `medium`, or `high`. |
 | `scope` | `both` | Filter summaries by `workspace`, `workspace_role`, or `role`. The default `both` includes all visible scopes. |
-| `session_focus` | `true` | Keep and inject the agent-curated session-focus entry across dsh compaction (DSH only). |
-| `recall` | `true` | Inject the per-turn relevant-memory block built from the latest DSH user prompt (DSH only). |
+| `session_focus` | `true` | Keep and inject the agent-curated session-focus entry across DSH/Pi compaction. |
+| `recall` | `true` | Inject the per-turn relevant-memory block built from the latest user prompt (DSH and Pi). |
 
 `inject: false` or `max_inject: 0` disables automatic summaries. It leaves the workflow guidance and permitted tool calls available. A worker with only write capabilities receives guidance without existing memory summaries. A role with no memory tools receives neither block.
 
@@ -79,9 +79,9 @@ the native tool on the next step. On other DSH presets, explicit discovery also
 supports the directory's `call` action. In `code` mode, workers can inspect
 schemas and invoke memory tools through `graph_worker_code`.
 
-## Session focus across compaction (DSH)
+## Session focus across compaction (DSH and Pi)
 
-dsh keeps a long session inside the model's window by replacing older surface history with one model-written summary — automatically when a routed request approaches the window, or on demand through `/compact`. Rolebox never stores that summary: it stays in the session log and the live surface, and it is never copied into memory or the prompt.
+dsh keeps a long session inside the model's window by replacing older surface history with one model-written summary — automatically when a routed request approaches the window, or on demand through `/compact`. Rolebox never stores that summary: it stays in the session log and the live surface, and it is never copied into memory or the prompt. Pi uses the same focus workflow in its `before_agent_start` prompt transform; it reads Pi `compaction` session entries or the `session_compact` event marker only for their timestamp, never the summary field.
 
 Instead, each DSH session keeps **one rolling memory entry the agent curates**. This is the deliberate working-state entry — not a transcript — and it holds only what a continuing agent needs:
 
@@ -106,9 +106,11 @@ memory:
   session_focus: false
 ```
 
-## Turn recall (DSH)
+## Turn recall (DSH and Pi)
 
 A session-start memory table stops matching the work as the conversation moves on. On every turn, DSH assembles one more bounded block — `## Relevant memory` — from the entries that match the **message the turn is working on**. That prompt reaches recall directly: DSH's agent loop claims a step's user message out of the inbox *before* it appends it to the session log, so rolebox's `agent/pre-step` listener hands the same step's admitted message — its stable message id and text — to the recall provider, and the step's context refresh renders from it. This is what makes the first turn work, when the message is not logged yet, and what keeps later turns on the current prompt instead of the previous one; the session log's newest user-authored message is only the fallback for a render with no handoff, such as a session restored from disk. The handoff listener is registered even when the host exposes no LLM, because the handoff never depends on the query scout.
+
+Pi implements the same deterministic recall tier in its `before_agent_start` prompt transform. Its current prompt is captured from Pi `message_start`/`before_agent_start` session state — never from a stale previous-turn transcript — and synthetic injections clear the captured prompt. Pi caches renders per session/prompt/role, excludes focus-owned entries, avoids duplicating an existing `## Relevant memory` heading, and honors role `memory.max_inject` (0 hides the block) and `memory.min_relevance` in addition to `recall`/`recall_mode` and role tool authorization. Child processes run only this memory-aware prompt transform and use the child subagent's own or inherited `memory` settings; worker/child sessions without authorized memory tools receive no blocks.
 
 Recall runs inside prompt assembly, opens the memory store, and searches with a query built from the user's own prompt. The query is not the whole message. A line labelled `Question:`, `Q:`, `Task:`, `Request:`, `问题:`, `任务:` or `请求:` supplies the text from the last such line through the end; otherwise a long prompt (more than 400 characters) whose final blank-line paragraph contains `?` or `？` supplies that paragraph; only when neither applies does the whole message count. The extracted text is tokenized with English function words (`this`, `the`, `what`, `are`, …) dropped, while domain words such as `memory`, `code` or an entity name stay, and the deduplicated list is capped at 24 terms with Han-script bigrams placed first so a Chinese entity is never starved by a Latin preamble. This is what keeps a long instruction prompt searchable: the budget used to fill with its first words (`this`, `is`, `a`, `controlled`, …), leaving the entities the question actually named — an English sentinel code and a Chinese `蓝鲸哨兵` value among them — never searched. The block injects the matching entries' **content**, not just their titles: each entry is listed as its title, its id, its scope and its relevance, followed by an indented excerpt of the content. The block also tells the agent to name an entry (title or id) whenever a retrieved memory changes what it does or says, so the user can see what was remembered. Only a message the user actually authored counts — injected runtime context, model selections, compaction checkpoints and rolebox notices never pose as a prompt — and a prompt that yields fewer than two search terms (or a search with no hits) produces no block. The block is capped in entries (three) and code points (3000), and each render is cached per session, prompt message and role, so the rest of one turn reuses it instead of reopening the store.
 
@@ -137,6 +139,8 @@ memory:
 - `deterministic` never scouts; turn recall stays exactly the lexical search described above.
 
 The scout is one `llm.stream` call bound by a 3-second hard deadline and a 600-token output cap, sent to the step's own provider and model route. That route is resolved the way the host resolves it: the step's model selection when the installed host provides one, otherwise the session's last routed request header, otherwise the agent's creation options. A host that exposes none of them still gets the prompt handed to recall — only the scout is skipped. The scout runs on DSH's async `agent/pre-step` waterfall just before the step is admitted, and only when that step carries a new human prompt — later steps of a tool loop do not trigger it, and the extracted question is truncated before it is sent. The call is fail-open: a timeout, an abort, a provider error, invalid JSON or an empty query list yields no offer, and the turn continues with the deterministic block unchanged. A failed, timed-out or unparseable scout is logged with one closed, content-free reason (`timeout`, `aborted`, `stream-error`, `empty-stream`, `invalid-json` or `empty-queries`) alongside the session and prompt keys — never the prompt, the model's output or the queries — so a live miss is diagnosable while the deterministic recall continues. The offered queries apply to that exact admitted message only, are trimmed to short terms and capped at five, and the rendered block is still bounded and cached. The scout never changes the step's messages. Graph-worker sessions, DSH subagent sessions, roles with `recall: false` and roles with `recall_mode: deterministic` skip it entirely.
+
+On Pi, the optional scout uses the extension context's documented model seam: `ctx.modelRegistry.streamSimple(model, context, options)` with the active `ctx.model` (falling back to `stream` or `complete` when only those are exposed). It applies the same `auto`/`always`/`deterministic` gates, 3-second hard deadline racing the stream, 600-token cap, query sanitizer/cap and closed content-free miss reasons, and runs inside `before_agent_start` before rendering recall. A Pi host or mock context that does not expose both `modelRegistry` and `model` still gets deterministic recall — only the scout is skipped. Pi child/worker sessions skip the scout, and roles with `recall: false` or `recall_mode: deterministic` never call it.
 
 ## Optional session consolidation
 

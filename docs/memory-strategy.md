@@ -851,7 +851,7 @@ rather than through the environment.
 |---|---|---|
 | Project memory database | `<project>/.rolebox/memory.db` | Stores `workspace` (shared project) and `workspace_role` (role-private project) entries. |
 | Cross-project role memory database | `~/.rolebox/memory.db`, or `<ROLEBOX_ROLE_MEMORY_DIR>/memory.db` when that general directory override is set | Stores `role` scope entries visible to the same role ID across workspaces/sessions. |
-| Role `memory:` block in `role.yaml` | `inject: true`, `max_inject: 10`, `min_relevance: medium`, `scope: both`, `session_focus: true`, `recall: true`, `recall_mode: auto` | Controls prompt summary injection, DSH session focus and DSH turn recall (validated fields: `inject`, `max_inject`, `min_relevance`, `scope`, `session_focus`, `recall`, `recall_mode`). |
+| Role `memory:` block in `role.yaml` | `inject: true`, `max_inject: 10`, `min_relevance: medium`, `scope: both`, `session_focus: true`, `recall: true`, `recall_mode: auto` | Controls prompt summary injection plus DSH/Pi session focus and turn recall (validated fields: `inject`, `max_inject`, `min_relevance`, `scope`, `session_focus`, `recall`, `recall_mode`). On Pi, `max_inject: 0` also hides recall and `min_relevance` filters recalled entries; the optional query scout uses Pi's `ctx.modelRegistry`/`ctx.model` seam when available and stays deterministic otherwise. |
 | Memory tools | `memory_write`, `memory_recall`, `memory_list`, `memory_read`, `memory_update` | Registered in the canonical tool assembly and scoped per host/role tool policy; a memory setting never grants a denied tool. |
 
 ---

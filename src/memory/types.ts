@@ -26,20 +26,22 @@ export interface MemoryConfig {
   min_relevance?: MemoryRelevance;
   /** Limit injected summaries to a scope. "both" includes all visible scopes. */
   scope?: MemoryScope | "both";
-  /** Keep and inject a session-focus memory entry across dsh compaction (DSH only; default: true) */
+  /** Keep and inject a session-focus memory entry across dsh/Pi compaction (default: true) */
   session_focus?: boolean;
   /**
-   * Inject a per-turn block of memories retrieved from the current DSH user
-   * prompt (DSH only; default: true).
+   * Inject a per-turn block of memories retrieved from the current user
+   * prompt (DSH and Pi; default: true).
    */
   recall?: boolean;
   /**
-   * How turn recall builds its queries (DSH only; default: "auto").
+   * How turn recall builds its queries (DSH and Pi; default: "auto").
    *
    * `auto` searches with the prompt first and runs the one-shot LLM query
    * scout only when enough entries are visible (at least 20 by default)
    * and the deterministic search is weak (fewer than two hits). `always` runs
-   * the scout on every new human prompt; `deterministic` never runs it.
+   * the scout on every new human prompt; `deterministic` never runs it. DSH
+   * scouts through its `llm.stream` route; Pi scouts through the extension
+   * context's `modelRegistry`/`model` seam when the host exposes it.
    */
   recall_mode?: "auto" | "always" | "deterministic";
 }

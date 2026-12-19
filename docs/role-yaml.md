@@ -35,15 +35,15 @@ functions:                    # Additional functions beyond built-in defaults (m
 disable_functions:            # Remove specific built-in functions
   - execute
 
-# Memory summaries, DSH turn recall and DSH session focus (see Persistent memory)
+# Memory summaries plus DSH/Pi turn recall and session focus (see Persistent memory)
 memory:
   inject: true
   max_inject: 10
   min_relevance: medium
   scope: both
-  session_focus: true         # DSH only; default: true
-  recall: true                # DSH only; default: true
-  recall_mode: auto           # DSH only; auto | always | deterministic
+  session_focus: true         # DSH and Pi; default: true
+  recall: true                # DSH and Pi; default: true
+  recall_mode: auto           # DSH and Pi; auto | always | deterministic
 
 # References (explicit declarations — auto-discovery needs no config)
 references:
@@ -107,7 +107,7 @@ must be finite positive numbers; see [Dispatch Configuration](dispatch-config.md
 
 `memory` controls the summaries included in the system prompt. All fields are optional: `inject` defaults to `true`, `max_inject` to `10` (allowed range `0`–`100`), `min_relevance` to `medium` (`low`, `medium`, or `high`), and `scope` to `both` (`role`, `workspace`, or `both`). Inline subagents inherit the parent block unless they declare their own.
 
-`recall` controls the DSH per-turn `## Relevant memory` block built from the latest user prompt; `session_focus` controls the DSH session-focus block. Both default to `true`. `recall_mode` selects the turn-recall query tier: `auto` (default) adds the one-shot LLM query scout only when workspace memory has at least 20 entries and the deterministic search finds fewer than two, `always` scouts every new human prompt, and `deterministic` never does.
+`recall` controls the per-turn `## Relevant memory` block built from the latest user prompt; `session_focus` controls the agent-curated session-focus block across compaction. Both default to `true` and are implemented on DSH and Pi (Pi captures the current prompt from `message_start`/`before_agent_start` state and reads Pi compaction timestamps only). `recall_mode` selects the turn-recall query tier: `auto` (default) adds the one-shot LLM query scout only when workspace memory has at least 20 entries and the deterministic search finds fewer than two, `always` scouts every new human prompt, and `deterministic` never does. DSH's scout uses its `llm.stream` route; Pi's scout uses the Pi extension model seam (`ctx.modelRegistry.streamSimple`/`stream`/`complete` with `ctx.model`) when exposed and otherwise leaves recall deterministic. On Pi, `max_inject` (0 hides the block) and `min_relevance` also bound the recalled entries.
 
 Setting `inject: false` or `max_inject: 0` turns off automatic summaries while keeping tool-aware memory workflow guidance. Tool permissions still apply; DSH graph workers can use registered memory tools permitted by their node role. In ordinary OpenCode and Pi sessions, `functions: [memory]` makes the optional consolidation function available. In DSH, request consolidation directly; its function listing does not activate `|memory|` instructions. See [Persistent memory](memory.md) for tool usage, role visibility, and DSH behavior.
 

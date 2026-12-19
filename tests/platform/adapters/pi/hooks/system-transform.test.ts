@@ -23,6 +23,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import { runPiSystemTransform } from "../../../../../src/platform/adapters/pi/hooks/system-transform.ts";
+import { createActiveAgentRef } from "../../../../../src/platform/adapters/pi/roles/active-agent.ts";
 import { HookState } from "../../../../../src/hooks/state.ts";
 import type { HookDeps } from "../../../../../src/hooks/deps.ts";
 import type {
@@ -291,6 +292,39 @@ describe("runPiSystemTransform — resolution and early return", () => {
       makeDeps(tmpDir, {}),
     );
     expect(result).toBe("base");
+  });
+
+  it("resolves the acting role per session from a session-aware active-agent lookup", async () => {
+    const activeAgent = createActiveAgentRef();
+    activeAgent.setForSession("sess-role-a", "role-a");
+    activeAgent.setForSession("sess-role-b", "role-b");
+    const roleFunctionsMap = new Map([
+      ["role-a", [makeFn("fn-a")]],
+      ["role-b", [makeFn("fn-b")]],
+    ]);
+    const deps = makeDeps(tmpDir, {
+      roleFunctionsMap,
+      roleMap: new Map([
+        ["role-a", makeRole({ id: "role-a" })],
+        ["role-b", makeRole({ id: "role-b" })],
+      ]),
+    });
+
+    const resultA = await runPiSystemTransform(
+      { event: { systemPrompt: "base", sessionID: "sess-role-a" }, activeAgent },
+      new HookState(),
+      deps,
+    );
+    expect(resultA).toContain("fn-a");
+    expect(resultA).not.toContain("fn-b");
+
+    const resultB = await runPiSystemTransform(
+      { event: { systemPrompt: "base", sessionID: "sess-role-b" }, activeAgent },
+      new HookState(),
+      deps,
+    );
+    expect(resultB).toContain("fn-b");
+    expect(resultB).not.toContain("fn-a");
   });
 
   it("prefers the event agent field over the active-agent ref", async () => {
