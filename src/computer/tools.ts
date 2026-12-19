@@ -70,6 +70,11 @@ import {
 } from "./tool-runtime.ts";
 import { createComputerPermissionsTool } from "./permissions-tool.ts";
 import { createComputerVirtualTool } from "./virtual-tools.ts";
+import {
+  computerNoticeManager,
+  withComputerNotice,
+  type CuaActivityTracker,
+} from "./notice.ts";
 
 export { PROBE_GRANTED_TOKEN, permissionVerdict } from "./permissions.ts";
 export { permissionRefusal, type PermissionRefusalDetail } from "./permissions-tool.ts";
@@ -688,12 +693,13 @@ const recordings = new OperationRecorder("computer");
 export function createComputerTools(options: {
   recorder?: OperationRecorder;
   virtualSessions?: ComputerVirtualSessionManager;
+  notice?: CuaActivityTracker;
 } = {}): Record<string, CanonicalToolDef> {
   const recorder = options.recorder ?? recordings;
   const virtualSessions = options.virtualSessions ?? computerVirtualSessions;
   const shared = { virtualSessions };
   const sampler = createComputerScreenshotTool({ remember: false, virtualSessions });
-  return {
+  const tools: Record<string, CanonicalToolDef> = {
     ...withRecording(recorder, {
       computer_screenshot: createComputerScreenshotTool(shared),
       computer_windows: createComputerWindowsTool(shared),
@@ -744,4 +750,5 @@ export function createComputerTools(options: {
       },
     }),
   };
+  return withComputerNotice(options.notice ?? computerNoticeManager, tools);
 }

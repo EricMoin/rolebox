@@ -8,11 +8,14 @@ import { join } from "node:path";
 import "./log-dir-preload.ts";
 
 const temporaryEnvironment = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP,
-  ROLEBOX_ROLE_MEMORY_DIR: process.env.ROLEBOX_ROLE_MEMORY_DIR };
+  ROLEBOX_ROLE_MEMORY_DIR: process.env.ROLEBOX_ROLE_MEMORY_DIR,
+  ROLEBOX_COMPUTER_NOTICE: process.env.ROLEBOX_COMPUTER_NOTICE };
 const temporaryDirectory = mkdtempSync(join(realpathSync.native(process.env.RUNNER_TEMP || tmpdir()), "rolebox-test-worker-"));
 process.env.TMPDIR = process.env.TMP = process.env.TEMP = temporaryDirectory;
 // Each test and its subprocesses share one role store across their fixture workspaces.
 process.env.ROLEBOX_ROLE_MEMORY_DIR = join(temporaryDirectory, "role-memory");
+// Computer-use user-awareness notices must never spawn OS toasts or indicators in tests.
+process.env.ROLEBOX_COMPUTER_NOTICE = "off";
 // The environment before the test file module was evaluated (still carrying the
 // setup's own temp redirection). Restored once at file teardown so module-level
 // test assignments do not leak into the next file a worker reuses.

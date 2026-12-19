@@ -63,6 +63,26 @@ display** (`computer_virtual` + `session_id`):
   (precedence: per-call `delivery` > `ROLEBOX_COMPUTER_DELIVERY` > project JSON
   > global YAML > `foreground`). Invalid values or malformed config files fail
   closed instead of silently defaulting to foreground.
+- Computer-use user awareness is on by default: the first non-dry-run active
+  call shows a system toast (toast modes) and starts a persistent desktop
+  indicator (macOS menu bar item, Windows tray icon, or Linux desktop
+  notification), kept across repeated, nested or concurrent calls. After the
+  last call finishes, a 5-second idle grace period keeps it alive; new activity
+  during grace cancels the timer without announcing again, and expiry stops the
+  indicator and shows an end toast for toast modes. Active tools are
+  `computer_screenshot`, `computer_windows`, `computer_click`, `computer_move`,
+  `computer_type`, `computer_key`, `computer_scroll`, `computer_drag`,
+  `computer_focus` and `computer_record` (`start`/`stop`); `dry_run: true`,
+  `computer_record` `action: "status"`, and `computer_status`,
+  `computer_permissions`, `computer_displays` and `computer_virtual` never
+  trigger notices. Configure `computerNotice` (`"both"` default, `"toast"`,
+  `"indicator"`, or `"off"`) in `<rolebox-config-home>/config.yaml` or
+  `<workspace>/.rolebox/config.json`, or `ROLEBOX_COMPUTER_NOTICE` (precedence:
+  environment > project JSON > global YAML > `"both"`). Invalid values or
+  malformed files log a warning and skip notices without failing or altering
+  the tool result. Notices contain static text only (no screen content, input
+  text, session IDs or secrets); the Linux persistent indicator is best-effort
+  via `notify-send` and closes through `gdbus` or `busctl` when available.
 - Use `computer_virtual` for completely isolated off-screen desktops with full
   pointer/drag/keyboard fidelity and per-session operation queues:
   `{"action":"start","kind":"xvfb"}` on Linux (uses `-displayfd`, supports

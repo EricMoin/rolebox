@@ -22,4 +22,11 @@ export { linuxComputerUse } from "./drivers/linux/index.ts";
 export { win32ComputerUse } from "./drivers/win32/index.ts";
 export { unsupportedComputerUse } from "./drivers/unsupported.ts";
 export { resolveComputerDelivery } from "./delivery.ts";
+export {
+  clearComputerNoticeCache,
+  computerNoticeManager,
+  ComputerNoticeManager,
+  resolveComputerNotice,
+} from "./notice.ts";
+export { createPlatformCuaNoticeDriver, PlatformCuaNoticeDriver } from "./indicator.ts";
 export { ComputerVirtualSessionManager, computerVirtualSessions } from "./virtual/manager.ts";

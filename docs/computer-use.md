@@ -101,6 +101,50 @@ desktop or another virtual session. Serialization prevents rolebox calls in one
 scope from interleaving, but does not lock out a person, another application or
 another host process. Delivered input has no rollback.
 
+## User awareness (toast and desktop indicator)
+
+While rolebox is actively driving Computer Use, it can show a system toast and
+a persistent visible desktop indicator so a person at the machine knows that an
+agent is controlling the desktop. Both are on by default
+(`computerNotice: "both"`). Notices contain only static text — the start and end
+toast bodies are `rolebox is controlling the desktop` and
+`Desktop control ended`, and the indicator shows `● CUA` with the tooltip
+`rolebox is controlling the desktop` — and never include screen content, typed
+text, keys, session IDs or secrets.
+
+- The first non-dry-run call to an active tool shows the start toast (toast
+  modes) and starts the persistent indicator (indicator modes): a macOS menu bar
+  item, a Windows notification-area tray icon, or a Linux desktop notification
+  with no expiration. Repeated, nested or concurrent active calls keep the same
+  indicator and never duplicate the start notice. The Linux indicator is
+  best-effort: it relies on `notify-send`, and closing it uses `gdbus` or
+  `busctl` when available.
+- After the last active call finishes, an idle grace period of 5 seconds begins.
+  New activity during that period cancels the timer and keeps the indicator
+  without announcing again. When the grace period expires, the indicator stops
+  and (for toast modes) the end toast appears.
+- Active tools: `computer_screenshot`, `computer_windows`, `computer_click`,
+  `computer_move`, `computer_type`, `computer_key`, `computer_scroll`,
+  `computer_drag`, `computer_focus`, and `computer_record` (`start`/`stop`).
+  Calls with `dry_run: true`, `computer_record` with `action: "status"`, and all
+  calls to `computer_status`, `computer_permissions`, `computer_displays` and
+  `computer_virtual` do not show notices. Notices are not part of any tool
+  result.
+- Notice failures — an unavailable platform helper, an invalid configuration or
+  an OS rejection — are logged and skipped; they never fail, block or alter a
+  computer-use tool result. Timers and child helpers are detached so they do not
+  keep the host alive. On macOS and Windows, a crashed host or helper is cleaned
+  up by heartbeat-file staleness, so no long-lived indicator process remains.
+
+Configure notices with `computerNotice` in the global
+`<rolebox-config-home>/config.yaml` or the project
+`<workspace>/.rolebox/config.json`, or with the `ROLEBOX_COMPUTER_NOTICE`
+environment variable. Values are `"both"` (default), `"toast"`, `"indicator"`
+and `"off"`. Precedence is `ROLEBOX_COMPUTER_NOTICE` > project
+`.rolebox/config.json` > global `config.yaml` > `"both"`. An invalid value or
+malformed config file logs a warning and skips notices for that activity
+instead of blocking Computer Use.
+
 ## Tools and arguments
 
 Every tool accepts optional `dry_run` and `timeout_ms`. The timeout is an integer

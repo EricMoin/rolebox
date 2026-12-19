@@ -33,6 +33,7 @@ describe.sequential("node-setup environment isolation", () => {
     expect(memoryDir.length).toBeGreaterThan(0);
     expect(process.env.TMPDIR).toBe(process.env.TMP);
     expect(process.env.TMPDIR).toBe(process.env.TEMP);
+    expect(process.env.ROLEBOX_COMPUTER_NOTICE).toBe("off");
     expect(memoryDir.startsWith(process.env.TMPDIR ?? "")).toBe(true);
     firstMemoryDir = memoryDir;
 
@@ -40,12 +41,14 @@ describe.sequential("node-setup environment isolation", () => {
     // these changes back without touching the file/suite baseline.
     process.env[SCRATCH_KEY] = "dirty";
     delete process.env[RESTORED_KEY];
+    delete process.env.ROLEBOX_COMPUTER_NOTICE;
     process.env[MODULE_KEY] = "mutated-by-test";
   });
 
   it("rolls back per-test mutations but keeps the file and beforeAll baseline across teardown", () => {
     expect(process.env[SCRATCH_KEY]).toBeUndefined();
     expect(process.env[RESTORED_KEY]).toBe("original");
+    expect(process.env.ROLEBOX_COMPUTER_NOTICE).toBe("off");
     expect(process.env[MODULE_KEY]).toBe("module-level");
     expect(process.env[BEFORE_ALL_KEY]).toBe("before-all");
     const memoryDir = process.env.ROLEBOX_ROLE_MEMORY_DIR ?? "";
@@ -59,6 +62,7 @@ describe.sequential("node-setup environment isolation", () => {
 
   it("assigns every test a distinct role-memory directory", () => {
     expect(process.env[MODULE_KEY]).toBe("module-level");
+    expect(process.env.ROLEBOX_COMPUTER_NOTICE).toBe("off");
     const memoryDir = process.env.ROLEBOX_ROLE_MEMORY_DIR ?? "";
     expect(memoryDir).not.toBe(firstMemoryDir);
     expect(memoryDir).not.toBe(secondMemoryDir);
