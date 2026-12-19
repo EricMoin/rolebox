@@ -43,8 +43,10 @@ import { PiSessionAdapter } from "./session.ts";
 import { hasInFlightToolPart } from "./session-transcript.ts";
 import {
   readSession,
+  getSidecarPath,
   MAX_RETAINED_SIDECARS,
 } from "./sidecar-persister.ts";
+import { isValidSessionId } from "./session-id.ts";
 import type {
   SessionInfo,
   Message,
@@ -172,6 +174,70 @@ export class PiProcessSessionAdapter implements ISessionClient {
   /** Whether this adapter currently holds a process record for the session. */
   hasSession(id: string): boolean {
     return this.processes.has(id);
+  }
+
+  /** Whether the session currently has a live child process. */
+  hasRunningProcess(id: string): boolean {
+    const record = this.processes.get(id);
+    return Boolean(
+      record &&
+      record.proc !== null &&
+      record.exitCode === null &&
+      record.exited !== true &&
+      isChildProcessAlive(record.proc),
+    );
+  }
+
+  /**
+   * Ensure a session record exists for a persisted or externally named team
+   * session id without spawning a child. An existing record keeps its
+   * transcript and process handle; a missing record is created inert with the
+   * sidecar path so `messages()` can replay retained history.
+   */
+  restoreSession(id: string, config?: PiProcessAgentConfig): boolean {
+    if (!isValidSessionId(id)) return false;
+    let sidecarPath: string;
+    try {
+      sidecarPath = getSidecarPath(id);
+    } catch {
+      return false;
+    }
+    const existing = this.processes.get(id);
+    if (existing) {
+      if (config && !this.hasRunningProcess(id)) existing.agentConfig = config;
+      return true;
+    }
+    const record: ProcessRecord = {
+      id,
+      runId: 0,
+      proc: null,
+      messages: [],
+      exitCode: 0,
+      stderr: "",
+      agentConfig: config ?? {
+        ...DEFAULT_AGENT_CONFIG,
+        tools: [...DEFAULT_AGENT_CONFIG.tools],
+      },
+      resolve: null,
+      reject: null,
+      idleEmitted: false,
+      lastActivityEmittedAt: 0,
+      sidecarPath,
+    };
+    this.processes.set(id, record);
+    this.pruneProcessRecords(id);
+    return true;
+  }
+
+  /** Drop an idle session record from the in-memory map (never a live child). */
+  dropSession(id: string): boolean {
+    if (!this.processes.has(id) || this.hasRunningProcess(id)) return false;
+    return this.processes.delete(id);
+  }
+
+  /** Wait briefly for a stopped child process to finalize its exit record. */
+  async confirmStopped(id: string): Promise<boolean> {
+    return this.confirmGraphWorkerStopped(id);
   }
 
   // Marker scope for "this launch is a graph worker": the ONLY thing it selects

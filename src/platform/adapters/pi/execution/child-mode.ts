@@ -29,7 +29,7 @@
  */
 
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 /**
  * Detect whether the current Pi process is a spawned subagent child.
@@ -44,6 +44,33 @@ export function isPiChildProcess(
 ): boolean {
   const agent = env.ROLEBOX_ACTIVE_AGENT;
   return typeof agent === "string" && agent.trim().length > 0;
+}
+
+/**
+ * Detect a spawned Pi team-peer child process. Team peers are ordinary Pi
+ * children (`ROLEBOX_ACTIVE_AGENT` seeded) additionally marked by the team
+ * session spawn path via `ROLEBOX_TEAM_MEMBER=1`. Only these children expose
+ * the member-side team tools; ordinary dispatch children stay team-free.
+ */
+export function isPiTeamMemberProcess(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (!isPiChildProcess(env)) return false;
+  const marker = env.ROLEBOX_TEAM_MEMBER;
+  return typeof marker === "string" && marker.trim().toLowerCase() === "1";
+}
+
+/**
+ * Resolve the workspace that owns a team peer's shared team store. The team
+ * spawn path records the absolute workspace in `ROLEBOX_TEAM_WORKSPACE`; when
+ * absent, the Pi process workspace is used.
+ */
+export function resolvePiTeamWorkspace(
+  env: Record<string, string | undefined> = process.env,
+  cwd: string = process.cwd(),
+): string {
+  const configured = env.ROLEBOX_TEAM_WORKSPACE?.trim();
+  return configured && isAbsolute(configured) ? configured : cwd;
 }
 
 /**

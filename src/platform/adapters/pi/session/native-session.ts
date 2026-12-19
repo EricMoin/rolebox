@@ -20,10 +20,7 @@ import { basename } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Logger, ILogObj } from "../../../../logger.ts";
 import type { Message, MessageInfo, Part } from "../../../../session/types.ts";
-import type {
-  SessionEntry,
-  SessionProjection,
-} from "@earendil-works/pi-coding-agent";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 /** Host module type for the lazily imported Pi SDK. */
 export type PiSessionHost = typeof import("@earendil-works/pi-coding-agent");
@@ -434,63 +431,17 @@ function convertProjectedMessage(
 }
 
 /**
- * Parse one Pi native v3 session file using the host's public
- * `parseSessionEntries` + `buildSessionProjection` APIs and map the projected
- * `AgentMessage`s to canonical rolebox messages.
+ * Project one selected Pi session entry path into canonical messages using
+ * the host's public `buildSessionProjection` API.
  */
-export async function readPiNativeSessionFile(
-  filePath: string,
-  log?: Logger<ILogObj>,
-): Promise<PiNativeSessionData | null> {
-  if (!existsSync(filePath)) return null;
-  let raw: string;
-  let mtimeMs = 0;
-  try {
-    raw = readFileSync(filePath, "utf-8");
-    mtimeMs = statSync(filePath).mtimeMs;
-  } catch (error) {
-    log?.debug("Failed to read Pi session file", {
-      filePath,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
-  }
-  let host: PiSessionHost;
-  try {
-    host = await loadPiSessionHost();
-  } catch (error) {
-    log?.warn("Pi host session API unavailable", {
-      filePath,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
-  }
-
-  let header: PiNativeSessionHeader;
-  let id: string;
-  let entries: SessionEntry[];
-  let projection: SessionProjection;
-  try {
-    const parsed = host.parseSessionEntries(raw);
-    if (parsed.length === 0) return null;
-    const first = parsed[0];
-    if (!isPlainObject(first) || first.type !== "session") return null;
-    header = normalizeHeader(first);
-    id =
-      header.id && header.id.length > 0
-        ? header.id
-        : parsePiSessionFilename(basename(filePath)).id;
-    if (!id) return null;
-    entries = parsed.slice(1).filter(isSessionEntry);
-    projection = host.buildSessionProjection(entries);
-  } catch (error) {
-    log?.debug("Failed to parse Pi session entries", {
-      filePath,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
-  }
-
+function projectedPiMessages(
+  host: PiSessionHost,
+  entries: readonly SessionEntry[],
+  sessionId: string,
+  header: PiNativeSessionHeader,
+  leafId?: string | null,
+): Message[] {
+  const projection = host.buildSessionProjection([...entries], leafId);
   const projectedRecords: ProjectedMessageRecord[] = [];
   projection.entries.forEach((projected, entryIndex) => {
     const sourceEntry = projected.sourceEntry;
@@ -530,9 +481,109 @@ export async function readPiNativeSessionFile(
     });
   }
 
-  const messages = projectedRecords.map((record) =>
-    convertProjectedMessage(record, id, header, toolResults),
+  return projectedRecords.map((record) =>
+    convertProjectedMessage(record, sessionId, header, toolResults),
   );
+}
+
+/**
+ * Convert live host session entries (as returned by `sessionManager.getEntries()`)
+ * into canonical messages. Returns `null` when the optional host projection API
+ * is unavailable or the entries cannot be projected.
+ */
+export async function messagesFromPiSessionEntries(
+  entries: readonly unknown[],
+  sessionId: string,
+  log?: Logger<ILogObj>,
+  leafId?: string | null,
+): Promise<Message[] | null> {
+  if (!Array.isArray(entries) || sessionId.length === 0) return null;
+  const validEntries = entries.filter(isSessionEntry);
+  if (validEntries.length === 0) return [];
+  let host: PiSessionHost;
+  try {
+    host = await loadPiSessionHost();
+  } catch (error) {
+    log?.warn("Pi host session API unavailable", {
+      sessionId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+  try {
+    return projectedPiMessages(
+      host,
+      validEntries,
+      sessionId,
+      { type: "session", id: sessionId },
+      leafId,
+    );
+  } catch (error) {
+    log?.debug("Failed to project Pi session entries", {
+      sessionId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * Parse one Pi native v3 session file using the host's public
+ * `parseSessionEntries` + `buildSessionProjection` APIs and map the projected
+ * `AgentMessage`s to canonical rolebox messages.
+ */
+export async function readPiNativeSessionFile(
+  filePath: string,
+  log?: Logger<ILogObj>,
+): Promise<PiNativeSessionData | null> {
+  if (!existsSync(filePath)) return null;
+  let raw: string;
+  let mtimeMs = 0;
+  try {
+    raw = readFileSync(filePath, "utf-8");
+    mtimeMs = statSync(filePath).mtimeMs;
+  } catch (error) {
+    log?.debug("Failed to read Pi session file", {
+      filePath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+  let host: PiSessionHost;
+  try {
+    host = await loadPiSessionHost();
+  } catch (error) {
+    log?.warn("Pi host session API unavailable", {
+      filePath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+
+  let header: PiNativeSessionHeader;
+  let id: string;
+  let entries: SessionEntry[];
+  let messages: Message[];
+  try {
+    const parsed = host.parseSessionEntries(raw);
+    if (parsed.length === 0) return null;
+    const first = parsed[0];
+    if (!isPlainObject(first) || first.type !== "session") return null;
+    header = normalizeHeader(first);
+    id =
+      header.id && header.id.length > 0
+        ? header.id
+        : parsePiSessionFilename(basename(filePath)).id;
+    if (!id) return null;
+    entries = parsed.slice(1).filter(isSessionEntry);
+    messages = projectedPiMessages(host, entries, id, header);
+  } catch (error) {
+    log?.debug("Failed to parse Pi session entries", {
+      filePath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
 
   let sessionName: string | undefined;
   for (const entry of entries) {

@@ -27,7 +27,9 @@ import { tmpdir } from "node:os";
 
 import {
   isPiChildProcess,
+  isPiTeamMemberProcess,
   resolveChildDispatchStoreDir,
+  resolvePiTeamWorkspace,
 } from "../../../../../src/platform/adapters/pi/execution/child-mode.ts";
 import {
   wirePiChatActivation,
@@ -114,6 +116,24 @@ describe("isPiChildProcess — predicate", () => {
         process.env.ROLEBOX_ACTIVE_AGENT = prev;
       }
     }
+  });
+});
+
+describe("isPiTeamMemberProcess — team peer marker", () => {
+  it("requires both the child role seed and ROLEBOX_TEAM_MEMBER=1", () => {
+    expect(isPiTeamMemberProcess({})).toBe(false);
+    expect(isPiTeamMemberProcess({ ROLEBOX_TEAM_MEMBER: "1" })).toBe(false);
+    expect(isPiTeamMemberProcess({ ROLEBOX_ACTIVE_AGENT: "designer" })).toBe(false);
+    expect(isPiTeamMemberProcess({ ROLEBOX_ACTIVE_AGENT: "designer", ROLEBOX_TEAM_MEMBER: "0" })).toBe(false);
+    expect(isPiTeamMemberProcess({ ROLEBOX_ACTIVE_AGENT: "designer", ROLEBOX_TEAM_MEMBER: " 1 " })).toBe(true);
+  });
+
+  it("resolves the shared team workspace from the environment or cwd", () => {
+    expect(resolvePiTeamWorkspace({}, "/workspace/project")).toBe("/workspace/project");
+    expect(resolvePiTeamWorkspace({ ROLEBOX_TEAM_WORKSPACE: "/team/workspace" }, "/workspace/project"))
+      .toBe("/team/workspace");
+    expect(resolvePiTeamWorkspace({ ROLEBOX_TEAM_WORKSPACE: "relative/path" }, "/workspace/project"))
+      .toBe("/workspace/project");
   });
 });
 

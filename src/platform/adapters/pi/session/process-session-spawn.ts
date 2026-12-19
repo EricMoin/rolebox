@@ -15,7 +15,7 @@ import type { Logger, ILogObj } from "../../../../logger.ts";
 import type { IEventBridge } from "../../../ports/event-bridge.ts";
 import type { WorkerChannelGrant } from "../../../../graph/application/worker-channel.ts";
 import type { OutcomeDispatchRequest } from "../../../../graph/outcome/dispatch-effects.ts";
-import { piWorkerToolAllowed, type PiWorkerToolConfig } from "../tools/worker-tools.ts";
+import { piWorkerSpawnTools, piWorkerToolAllowed, type PiWorkerToolConfig } from "../tools/worker-tools.ts";
 import { resolveSpawnCommand } from "../../../system/spawn-command.ts";
 import { buildProcessSystemPrompt } from "../../../../prompt/process-system-prompt.ts";
 import { childSessionFile } from "./child-session.ts";
@@ -102,13 +102,14 @@ export async function spawnPiProcessSession(input: SpawnPiProcessInput): Promise
       graphDispatchAgent: graphDispatch?.request?.agent,
       workerTools,
       workerToolAllowed: workerTools ? (name) => piWorkerToolAllowed(name, workerTools) : undefined,
+      teamMember: record.agentConfig.teamMember === true,
       log,
     });
     await writeFile(sysPromptPath, effectivePrompt, "utf-8");
 
     // Build CLI arguments (ordering locked by buildSpawnArgs + unit tests).
     const nativeSessionFile = await childSessionFile(process.cwd(), id);
-    const args = buildSpawnArgs(model, workerTools ? [...workerTools.baseline] : tools, sysPromptPath, promptText, undefined, nativeSessionFile);
+    const args = buildSpawnArgs(model, workerTools ? piWorkerSpawnTools(workerTools) : tools, sysPromptPath, promptText, undefined, nativeSessionFile);
 
     log.debug("Spawning Pi process", { id, model, toolCount: tools.length, agent: agentId });
 
@@ -118,6 +119,15 @@ export async function spawnPiProcessSession(input: SpawnPiProcessInput): Promise
     const childEnv = { ...process.env };
     if (agentId) {
       childEnv.ROLEBOX_ACTIVE_AGENT = agentId;
+    }
+    // Team peer children get member-only team tools against the same workspace
+    // store and fixed seeded role. Non-team children must not inherit a
+    // parent's team marker when a team peer itself spawns a child.
+    delete childEnv.ROLEBOX_TEAM_MEMBER;
+    delete childEnv.ROLEBOX_TEAM_WORKSPACE;
+    if (record.agentConfig.teamMember) {
+      childEnv.ROLEBOX_TEAM_MEMBER = "1";
+      childEnv.ROLEBOX_TEAM_WORKSPACE = record.agentConfig.teamWorkspace ?? process.cwd();
     }
 
     // How THIS system starts that binary. An npm-installed pi on Windows is a

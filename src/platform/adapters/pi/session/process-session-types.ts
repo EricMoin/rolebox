@@ -20,6 +20,14 @@ export interface PiProcessAgentConfig {
   graphWorkerSystemPrompt?: string;
   memory?: MemoryConfig;
   toolPolicy?: Record<string, boolean>;
+  /**
+   * True when this process runs a durable-team peer session. The spawned Pi
+   * child then enables its member-only team tools against the shared workspace
+   * team store and records its workspace for that store.
+   */
+  teamMember?: boolean;
+  /** Absolute workspace that owns the team store and team session history. */
+  teamWorkspace?: string;
 }
 
 /**
@@ -203,4 +211,3 @@ export const DEFAULT_AGENT_CONFIG: Readonly<PiProcessAgentConfig> = Object.freez
   tools: Object.freeze([]) as unknown as string[],
   systemPrompt: "",
 });
-
