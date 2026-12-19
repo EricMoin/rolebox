@@ -49,9 +49,9 @@ describe("DispatchService", () => {
     it("sets degraded=true when hasSessionCreate=false and no sessionClient", async () => {
       const svc = new DispatchService();
       const ctx = makeContext({
-        // Exactly the Pi declaration (src/platform/capabilities.ts:76-89); the
-        // hand-copied literal above was piCapabilities() minus hasRoleSwitch.
-        capabilities: piCapabilities(),
+        // A Pi-like host whose session-create capability is false must still
+        // degrade DispatchService (gating remains keyed on the flag).
+        capabilities: { ...piCapabilities(), hasSessionCreate: false },
       });
       await svc.init(ctx);
 

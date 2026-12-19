@@ -23,7 +23,7 @@ import { bootstrapRoles, type BootstrapRolesResult } from "../resolver/bootstrap
 import { syncAllAgents } from "../sync/agent-files.ts";
 import { syncBuiltinSkills } from "../sync/builtin-skills.ts";
 import type { IAgentRegistrar } from "./ports/agent-registrar.ts";
-import type { ResolvedFunction } from "../types.ts";
+import type { ResolvedFunction, ResolvedRole } from "../types.ts";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -72,6 +72,13 @@ export interface InitializeRuntimeOptions {
    * When omitted, agent sync is skipped (caller handles it separately).
    */
   registrar?: IAgentRegistrar;
+  /**
+   * Optional hook invoked with the resolved roles after bootstrapRoles()
+   * and BEFORE syncAllAgents() registers them with the host. Project config
+   * promotion (for example `defaultRole`) must run here so the registered
+   * definitions observe the promoted primary role.
+   */
+  beforeSync?: (resolvedRoles: ResolvedRole[]) => void | Promise<void>;
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
@@ -140,6 +147,10 @@ export async function initializeRoleboxRuntime(
     builtinDir: dirs.builtinDir,
     roleFunctionsMap,
   });
+
+  if (opts.beforeSync) {
+    await opts.beforeSync(result.resolvedRoles);
+  }
 
   if (registrar) {
     await syncAllAgents(result.resolvedRoles, registrar);

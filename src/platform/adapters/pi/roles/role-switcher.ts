@@ -11,6 +11,15 @@
  *   - `/role none|off`    — clear the active role (back to the base agent)
  *   - `Ctrl+Shift+R`      — cycle to the next primary role
  *
+ * Relation to Pi sessions: a Pi extension can observe multiple sessions
+ * (session switches, resume, fork). The active role and the pre-role base
+ * model are therefore keyed by the session id resolved from the command /
+ * event / extension context (`sessionManager.getSessionId()`); consumers read
+ * the same session-keyed store (`ActiveAgentRef`). When no session id is
+ * available the store's legacy session-less slot is used. A child Pi process
+ * seeded with `ROLEBOX_ACTIVE_AGENT` keeps that process default, and the
+ * extension entry does not wire this switcher in child/graph-worker processes.
+ *
  * Switching a role does three things:
  *   1. `pi.setModel()`               — adopt the role's model (alias already resolved)
  *   2. `before_agent_start` injection — append the role's system prompt each turn
@@ -19,6 +28,22 @@
  * Clearing the role restores the model that was active before the first switch
  * (the base model). Its provider/id is persisted with the role entry so a later
  * `/resume` followed by `/role none` can still restore the pre-role model.
+ *
+ * On `session_start` the switcher restores that session's own persisted
+ * `rolebox-active-role` entry (including an explicit `null` clear). A fork
+ * with no own selection inherits the parent session's selection from the
+ * host-exposed `previousSessionFile` (or explicit previous entries). A
+ * `new`/`startup` session with no persisted selection, no in-memory selection
+ * and no env-seeded child role activates the configured `defaultRole` when it
+ * names a registered primary role. Restores apply model, status and prompt
+ * state without re-persisting or announcing the switch; a default-role
+ * activation or fork-inherited selection is persisted as that session's own
+ * entry (without announcing it) so reload/resume and later forks inherit it.
+ *
+ * A model that cannot be resolved or applied no longer fails silently: the
+ * role still switches (or keeps the current model on restore) and the user is
+ * warned through `ui.notify(..., "warning")` when UI exists, with a `warn` log
+ * line either way. Non-UI/print/json hosts never throw.
  *
  * This lives in the Pi adapter only. opencode has its own native agent picker
  * and is unaffected. Gated by `PlatformCapabilities.hasRoleSwitch`.
@@ -30,6 +55,7 @@
  * @module
  */
 
+import { readFileSync } from "node:fs";
 import { RoleMode } from "../../../../constants.ts";
 import { createSubLogger, formatError } from "../../../../logger.ts";
 import { splitModel } from "../../../model-ref.ts";
@@ -40,10 +66,14 @@ import { createActiveAgentRef } from "./active-agent.ts";
 import type { PiEventType } from "../hooks/event-bridge.ts";
 import {
   extensionContext,
+  extensionEventSessionId,
   extensionField,
+  extensionNonEmptyString,
+  extensionSessionId,
   extensionString,
   isExtensionRecord,
   subscribeExtensionEvent,
+  type PiExtensionContext,
   type PiExtensionRoleSwitcherHost,
 } from "../extension-api.ts";
 import {
@@ -61,6 +91,12 @@ const STATUS_KEY = "rolebox-role";
 /** Default shortcut for cycling through primary roles. */
 const CYCLE_SHORTCUT = "ctrl+shift+r";
 
+/** A persisted selection read from a session entry (role id or explicit clear). */
+interface PersistedSelection {
+  readonly id: string | null;
+  readonly baseModel?: BaseModelState;
+}
+
 /**
  * Options for {@link wireRoleSwitcher}.
  */
@@ -77,11 +113,106 @@ export interface RoleSwitcherOptions {
   /** Keybinding for cycling roles. Defaults to {@link CYCLE_SHORTCUT}. */
   cycleShortcut?: string;
   /**
-   * Shared active-agent ref bridging the switched role into the dispatch
-   * tool's "direct child" gate. When omitted, a private ref is created (the
-   * switcher still works, but dispatch scoping is not shared).
+   * Shared session-aware active-agent ref bridging the switched role into
+   * tools, memory, prompts and dispatch. When omitted, a private ref is
+   * created (the switcher still works, but state is not shared).
    */
   activeAgent?: ActiveAgentRef;
+  /**
+   * Default primary role for `new`/`startup` sessions that have no persisted
+   * selection, no in-memory selection and no env-seeded child role. Must name
+   * a registered primary role; an invalid value is logged and ignored rather
+   * than overriding a selection.
+   */
+  defaultRoleId?: string;
+}
+
+/** True when an agent definition is a top-level switchable role. */
+function isPrimaryRole(role: AgentDefinition): boolean {
+  return (role.mode ?? RoleMode.Primary) === RoleMode.Primary;
+}
+
+/**
+ * Extract the most recent persisted active-role selection from session
+ * entries. Returns `undefined` when no entry exists; `{ id: null }` is an
+ * explicit base-agent clear.
+ */
+function extractPersistedSelection(
+  entries: readonly unknown[],
+): PersistedSelection | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    const type = extensionField(entry, "customType") ?? extensionField(entry, "type");
+    if (type !== ACTIVE_ROLE_ENTRY) continue;
+    const data = extensionField(entry, "data");
+    // `{ id: null }` is an explicit clear; do NOT fall back to the host
+    // custom entry's own `id` (the session-entry id, not a role id).
+    const hasDataId = isExtensionRecord(data) && "id" in data;
+    const rawId = hasDataId
+      ? extensionField(data, "id")
+      : extensionField(entry, "id");
+    if (rawId === null) {
+      return { id: null };
+    }
+    if (typeof rawId === "string" && rawId.length > 0) {
+      const baseModel = persistedBaseModelOf(data);
+      return baseModel === undefined ? { id: rawId } : { id: rawId, baseModel };
+    }
+    return { id: null };
+  }
+  return undefined;
+}
+
+/** Safely read an extension context's session entries as an array. */
+function safeSessionEntries(context: unknown): readonly unknown[] {
+  try {
+    const raw = extensionField(context, "sessionManager");
+    const getEntries = extensionField(raw, "getEntries");
+    if (typeof getEntries !== "function") return [];
+    const entries = (getEntries as () => unknown).call(raw);
+    return Array.isArray(entries) ? entries : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Snapshot of a native Pi JSONL session file: header id + entry lines. */
+interface SessionFileSnapshot {
+  readonly sessionId?: string;
+  readonly entries: readonly unknown[];
+}
+
+/**
+ * Read a previous Pi session file without loading the host SDK. The first
+ * `{ type: "session" }` object is the header; every other parsed JSON object
+ * is treated as a session entry (malformed/non-object lines are ignored).
+ */
+function readSessionFileSnapshot(filePath: string): SessionFileSnapshot | undefined {
+  try {
+    const raw = readFileSync(filePath, "utf-8");
+    let sessionId: string | undefined;
+    const entries: unknown[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      if (line.trim().length === 0) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!isExtensionRecord(parsed)) continue;
+      if (parsed.type === "session") {
+        if (typeof parsed.id === "string" && parsed.id.length > 0) {
+          sessionId = parsed.id;
+        }
+        continue;
+      }
+      entries.push(parsed);
+    }
+    return { ...(sessionId === undefined ? {} : { sessionId }), entries };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -98,6 +229,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
   const { pi, registrar } = options;
   const cycleShortcut = options.cycleShortcut ?? CYCLE_SHORTCUT;
   const activeAgent = options.activeAgent ?? createActiveAgentRef();
+  const defaultRoleId = options.defaultRoleId;
   const log = createSubLogger("pi-role-switcher");
 
   if (typeof pi.on !== "function") {
@@ -110,8 +242,11 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
   const unsubscribers: Array<() => void> = [];
   let active = true;
   let shutdownUnsubscribe: (() => void) | undefined;
-  /** Model active before the first role switch; undefined in base state. */
-  let baseModel: BaseModelState | undefined;
+  /** Pre-role base model per session key ("" is the session-less slot). */
+  const baseModels = new Map<string, BaseModelState>();
+
+  const keyOf = (sessionId: string | undefined): string => sessionId ?? "";
+
   const cleanup = (): void => {
     if (!active) return;
     active = false;
@@ -138,11 +273,17 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
     if (result.unsubscribe !== undefined) unsubscribers.push(result.unsubscribe);
   };
 
+  /** Resolve the Pi session id from an event and/or extension context. */
+  function resolveSessionId(event: unknown, ctx: unknown): string | undefined {
+    const eventRecord = isExtensionRecord(event) ? event : {};
+    return extensionEventSessionId(eventRecord, ctx) ?? extensionSessionId(pi.ctx);
+  }
+
   /** List primary (top-level) roles — the only switchable targets. */
   function primaryRoles(): AgentDefinition[] {
     return registrar
       .getRegisteredAgents()
-      .filter((a) => (a.mode ?? RoleMode.Primary) === RoleMode.Primary)
+      .filter(isPrimaryRole)
       .sort((a, b) => a.id.localeCompare(b.id));
   }
 
@@ -156,12 +297,34 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
     );
   }
 
+  /** Look up a registered role by id (restore/fork persistence paths). */
+  function findRegisteredRole(id: string): AgentDefinition | undefined {
+    return registrar.getRegisteredAgents().find((a) => a.id === id);
+  }
+
+  /** Look up a switchable primary role for defaultRole. */
+  function findDefaultRole(id: string): AgentDefinition | undefined {
+    const role = findRegisteredRole(id);
+    return role !== undefined && isPrimaryRole(role) ? role : undefined;
+  }
+
+  /** Handler context first, then the attached host context when distinct. */
+  function uiContexts(ctx: unknown): PiExtensionContext[] {
+    const contexts: PiExtensionContext[] = [];
+    for (const candidate of [extensionContext(ctx), extensionContext(pi.ctx)]) {
+      if (candidate !== undefined && !contexts.includes(candidate)) contexts.push(candidate);
+    }
+    return contexts;
+  }
+
   /** Update the footer status indicator, if the UI supports it. */
   function setStatus(ctx: unknown, label: string | null): void {
     try {
-      const context = extensionContext(ctx) ?? extensionContext(pi.ctx);
-      if (context?.hasUI && typeof context.ui?.setStatus === "function") {
-        context.ui.setStatus(STATUS_KEY, label ?? "");
+      for (const context of uiContexts(ctx)) {
+        if (context.hasUI && typeof context.ui?.setStatus === "function") {
+          context.ui.setStatus(STATUS_KEY, label ?? "");
+          return;
+        }
       }
     } catch (err) {
       log.debug("setStatus failed", { error: formatError(err) });
@@ -203,44 +366,98 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
     }
   }
 
-  /** Remember the base model before the first role switch. */
-  function captureBaseModel(ctx: unknown): void {
-    if (baseModel !== undefined) return;
-    const state = modelStateOf(currentModelValue(ctx));
-    if (state !== undefined) baseModel = state;
-  }
-
-  /** Attempt to switch the active model to the role's model. */
-  async function applyModel(ctx: unknown, role: AgentDefinition): Promise<void> {
-    const parsed = splitModel(role.model);
-    if (!parsed) return;
+  /** Log and (when UI exists) surface a warning without throwing into Pi. */
+  function warnModelFailure(
+    ctx: unknown,
+    message: string,
+    details: Record<string, unknown>,
+  ): void {
+    log.warn(message, details);
     try {
-      const model = findRegisteredModel(ctx, parsed.provider, parsed.id);
-      if (model && typeof setModel === "function") {
-        const ok = await setModel.call(pi, model);
-        if (!ok) {
-          log.debug("setModel returned false", { role: role.id, model: role.model });
+      for (const context of uiContexts(ctx)) {
+        if (context.hasUI === false) continue;
+        if (typeof context.ui?.notify === "function") {
+          context.ui.notify(message, "warning");
+          return;
         }
-      } else {
-        log.debug("Model not found in registry — keeping current model", {
-          role: role.id,
-          model: role.model,
-        });
       }
     } catch (err) {
-      log.debug("applyModel failed", { role: role.id, error: formatError(err) });
+      log.debug("model warning notification failed", {
+        error: formatError(err),
+      });
+    }
+  }
+
+  /** Remember the base model before the first role switch in a session. */
+  function captureBaseModel(ctx: unknown, key: string): void {
+    if (baseModels.has(key)) return;
+    const state = modelStateOf(currentModelValue(ctx));
+    if (state !== undefined) baseModels.set(key, state);
+  }
+
+  /**
+   * Attempt to switch the active model to the role's model. Returns without
+   * throwing; failures keep the current model and surface a visible warning.
+   */
+  async function applyModel(ctx: unknown, role: AgentDefinition): Promise<void> {
+    const requested = role.model;
+    if (requested === undefined || requested.length === 0 || requested === "default") {
+      return;
+    }
+    const parsed = splitModel(requested);
+    if (!parsed) {
+      warnModelFailure(
+        ctx,
+        `Role "${role.name}" declares model "${requested}" which cannot be resolved — keeping the current model`,
+        { role: role.id, model: requested, reason: "invalid-model-ref" },
+      );
+      return;
+    }
+    if (typeof setModel !== "function") {
+      warnModelFailure(
+        ctx,
+        `Role "${role.name}" declares model "${requested}", but this Pi host cannot switch models — keeping the current model`,
+        { role: role.id, model: requested, reason: "setModel-unavailable" },
+      );
+      return;
+    }
+    try {
+      const model = findRegisteredModel(ctx, parsed.provider, parsed.id);
+      if (!model) {
+        warnModelFailure(
+          ctx,
+          `Role "${role.name}" model "${requested}" was not found in the Pi model registry — keeping the current model`,
+          { role: role.id, model: requested, reason: "model-not-found" },
+        );
+        return;
+      }
+      const ok = await setModel.call(pi, model);
+      if (!ok) {
+        warnModelFailure(
+          ctx,
+          `Pi rejected the model switch to "${requested}" for role "${role.name}" — keeping the current model`,
+          { role: role.id, model: requested, reason: "setModel-rejected" },
+        );
+      }
+    } catch (err) {
+      warnModelFailure(
+        ctx,
+        `Failed to switch to model "${requested}" for role "${role.name}" — keeping the current model`,
+        { role: role.id, model: requested, error: formatError(err) },
+      );
     }
   }
 
   /**
-   * Restore the pre-role base model and forget it. Safe when no base model was
-   * captured, the model is already active, or the host rejects the switch.
+   * Restore the pre-role base model for one session and forget it. Safe when
+   * no base model was captured, the model is already active, or the host
+   * rejects the switch (a warning is surfaced instead of throwing).
    */
-  async function restoreBaseModel(ctx: unknown): Promise<void> {
-    const snapshot = baseModel;
-    baseModel = undefined;
+  async function restoreBaseModel(ctx: unknown, key: string): Promise<void> {
+    const snapshot = baseModels.get(key);
+    baseModels.delete(key);
     if (snapshot === undefined) return;
-    if (typeof setModel !== "function") return;
+    const requested = `${snapshot.provider}/${snapshot.id}`;
     const current = modelStateOf(currentModelValue(ctx));
     if (
       current !== undefined &&
@@ -249,37 +466,53 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
     ) {
       return;
     }
+    if (typeof setModel !== "function") {
+      warnModelFailure(
+        ctx,
+        `Could not restore the previous model "${requested}" — this Pi host cannot switch models; keeping the current model`,
+        { model: requested, reason: "setModel-unavailable" },
+      );
+      return;
+    }
     const model =
       snapshot.model ??
       findRegisteredModel(ctx, snapshot.provider, snapshot.id);
     if (!model) {
-      log.debug("Base model not found in registry — keeping current model", {
-        model: `${snapshot.provider}/${snapshot.id}`,
-      });
+      warnModelFailure(
+        ctx,
+        `Could not restore the previous model "${requested}" — it was not found in the Pi model registry; keeping the current model`,
+        { model: requested, reason: "model-not-found" },
+      );
       return;
     }
     try {
       const ok = await setModel.call(pi, model);
       if (!ok) {
-        log.debug("setModel returned false while restoring base model", {
-          model: `${snapshot.provider}/${snapshot.id}`,
-        });
+        warnModelFailure(
+          ctx,
+          `Pi rejected restoring the previous model "${requested}" — keeping the current model`,
+          { model: requested, reason: "setModel-rejected" },
+        );
       }
     } catch (err) {
-      log.debug("restoreBaseModel failed", {
-        model: `${snapshot.provider}/${snapshot.id}`,
-        error: formatError(err),
-      });
+      warnModelFailure(
+        ctx,
+        `Failed to restore the previous model "${requested}" — keeping the current model`,
+        { model: requested, error: formatError(err) },
+      );
     }
   }
 
   /** Persist the active-role selection into the session for cross-resume restore. */
-  function persist(id: string | null): void {
+  function persist(sessionId: string | undefined, id: string | null): void {
     try {
       if (typeof appendEntry === "function") {
         const data: Record<string, unknown> = { id };
-        if (id !== null && baseModel !== undefined) {
-          data.baseModel = { provider: baseModel.provider, id: baseModel.id };
+        if (id !== null) {
+          const baseModel = baseModels.get(keyOf(sessionId));
+          if (baseModel !== undefined) {
+            data.baseModel = { provider: baseModel.provider, id: baseModel.id };
+          }
         }
         appendEntry.call(pi, ACTIVE_ROLE_ENTRY, data);
       }
@@ -289,49 +522,159 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
   }
 
   /**
-   * Activate a role by id (or clear when id is null). Sets model, status, and
-   * persists. The system prompt itself is applied lazily in before_agent_start.
+   * Activate a role by id (or clear when id is null) for one session. Sets
+   * model, status, and optionally persists. The system prompt itself is
+   * applied lazily in before_agent_start.
    */
   async function activate(
     ctx: unknown,
     id: string | null,
-    opts: { persist?: boolean; announce?: boolean; captureBase?: boolean } = {},
+    opts: {
+      sessionId?: string;
+      persist?: boolean;
+      announce?: boolean;
+      captureBase?: boolean;
+    } = {},
   ): Promise<boolean> {
+    const sessionId = opts.sessionId;
+    const key = keyOf(sessionId);
     const doPersist = opts.persist ?? true;
     const announce = opts.announce ?? true;
 
     if (id === null) {
-      await restoreBaseModel(ctx);
-      activeAgent.set(null);
+      await restoreBaseModel(ctx, key);
+      activeAgent.setForSession(sessionId, null);
       setStatus(ctx, null);
-      if (doPersist) persist(null);
-      const context = extensionContext(ctx);
+      if (doPersist) persist(sessionId, null);
+      const context = extensionContext(ctx) ?? extensionContext(pi.ctx);
       if (announce && context?.hasUI) {
         context.ui?.notify?.("Role cleared — using base agent", "info");
       }
       return true;
     }
 
-    const role = registrar.getRegisteredAgents().find((a) => a.id === id);
+    const role = findRegisteredRole(id);
     if (!role) {
-      const context = extensionContext(ctx);
+      const context = extensionContext(ctx) ?? extensionContext(pi.ctx);
       if (announce && context?.hasUI) context.ui?.notify?.(`Unknown role: ${id}`, "warning");
       return false;
     }
 
-    if ((opts.captureBase ?? true) && activeAgent.get() === null) {
-      captureBaseModel(ctx);
+    if ((opts.captureBase ?? true) && activeAgent.get(sessionId) === null) {
+      captureBaseModel(ctx, key);
     }
-    activeAgent.set(role.id);
+    activeAgent.setForSession(sessionId, role.id);
     await applyModel(ctx, role);
     setStatus(ctx, `role: ${role.name}`);
-    if (doPersist) persist(role.id);
-    const context = extensionContext(ctx);
+    if (doPersist) persist(sessionId, role.id);
+    const context = extensionContext(ctx) ?? extensionContext(pi.ctx);
     if (announce && context?.hasUI) {
       context.ui?.notify?.(`Switched to ${role.name} (${role.id})`, "info");
     }
-    log.info("Active role switched", { role: role.id, model: role.model });
+    log.info("Active role switched", { role: role.id, model: role.model, ...(sessionId ? { sessionId } : {}) });
     return true;
+  }
+
+  /**
+   * Apply a persisted/inherited/default selection to a session without
+   * announcing it. Own-session restores do not re-persist; a default-role or
+   * fork-inherited selection is written as the session's own entry so later
+   * reload/resume and forks inherit it. Model, status and prompt state stay
+   * consistent; unknown persisted roles resolve to the base agent.
+   */
+  async function applySelection(
+    ctx: unknown,
+    sessionId: string | undefined,
+    key: string,
+    selection: PersistedSelection,
+    meta: {
+      readonly source: string;
+      readonly parentSessionFile?: string;
+      readonly persist?: boolean;
+    },
+  ): Promise<void> {
+    const shouldPersist = meta.persist === true;
+    if (selection.id === null) {
+      baseModels.delete(key);
+      activeAgent.setForSession(sessionId, null);
+      setStatus(ctx, null);
+      if (shouldPersist) persist(sessionId, null);
+      log.info("Restored explicit base-agent selection", {
+        ...(sessionId ? { sessionId } : {}),
+        source: meta.source,
+      });
+      return;
+    }
+    const role = findRegisteredRole(selection.id);
+    if (!role) {
+      baseModels.delete(key);
+      activeAgent.setForSession(sessionId, null);
+      setStatus(ctx, null);
+      log.warn("Persisted active role is no longer registered — keeping base agent", {
+        role: selection.id,
+        ...(sessionId ? { sessionId } : {}),
+        source: meta.source,
+      });
+      return;
+    }
+    if (selection.baseModel !== undefined) {
+      baseModels.set(key, selection.baseModel);
+    } else {
+      baseModels.delete(key);
+    }
+    const restored = await activate(ctx, role.id, {
+      sessionId,
+      persist: shouldPersist,
+      announce: false,
+      captureBase: false,
+    });
+    if (restored) {
+      log.info(
+        meta.source === "fork"
+          ? "Inherited active role from parent session"
+          : "Restored active role from session",
+        {
+          role: role.id,
+          ...(sessionId ? { sessionId } : {}),
+          ...(meta.parentSessionFile ? { parentSessionFile: meta.parentSessionFile } : {}),
+        },
+      );
+    }
+  }
+
+  /**
+   * Resolve a fork session's inherited selection from the host-exposed
+   * `previousSessionFile` (or explicit previous entries). The parent's
+   * in-memory selection takes precedence when the file header names a known
+   * parent session; otherwise the parent's last persisted entry is used.
+   */
+  function resolveForkSelection(
+    eventRecord: Record<string, unknown>,
+  ): { readonly selection: PersistedSelection; readonly parentSessionFile: string } | undefined {
+    const previousFile = extensionNonEmptyString(eventRecord, "previousSessionFile");
+    const previousSessionId = extensionNonEmptyString(eventRecord, "previousSessionId");
+    const rawEntries = extensionField(eventRecord, "previousSessionEntries");
+    const snapshot = previousFile === undefined ? undefined : readSessionFileSnapshot(previousFile);
+    const entries = Array.isArray(rawEntries)
+      ? (rawEntries as readonly unknown[])
+      : snapshot?.entries ?? [];
+    const persisted = extractPersistedSelection(entries);
+    const parentSessionId = previousSessionId ?? snapshot?.sessionId;
+    if (parentSessionId !== undefined && activeAgent.has(parentSessionId)) {
+      const parentRole = activeAgent.get(parentSessionId);
+      const parentBase =
+        baseModels.get(keyOf(parentSessionId)) ??
+        (parentRole !== null ? persisted?.baseModel : undefined);
+      const selection: PersistedSelection =
+        parentRole === null
+          ? { id: null }
+          : parentBase === undefined
+            ? { id: parentRole }
+            : { id: parentRole, baseModel: parentBase };
+      return { selection, parentSessionFile: previousFile ?? parentSessionId };
+    }
+    if (persisted === undefined) return undefined;
+    return { selection: persisted, parentSessionFile: previousFile ?? "<previousSessionEntries>" };
   }
 
   // ── /role command ─────────────────────────────────────────────────────
@@ -342,10 +685,11 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
       description: "Switch the active rolebox role (arg, selector, or 'none' to clear)",
       handler: async (args: string, ctx: unknown) => {
         const arg = (args ?? "").trim();
-        const context = extensionContext(ctx);
+        const context = extensionContext(ctx) ?? extensionContext(pi.ctx);
+        const sessionId = resolveSessionId(undefined, ctx);
 
         if (arg === "none" || arg === "off" || arg === "clear") {
-          await activate(ctx, null);
+          await activate(ctx, null, { sessionId });
           return;
         }
 
@@ -355,7 +699,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
             context?.ui?.notify?.(`Unknown role: ${arg}`, "warning");
             return;
           }
-          await activate(ctx, role.id);
+          await activate(ctx, role.id, { sessionId });
           return;
         }
 
@@ -381,10 +725,10 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
         if (!choice) return;
         const idx = labels.indexOf(choice);
         if (idx === -1) {
-          await activate(ctx, null);
+          await activate(ctx, null, { sessionId });
           return;
         }
-        await activate(ctx, roles[idx].id);
+        await activate(ctx, roles[idx].id, { sessionId });
       },
     });
     log.debug("/role command registered");
@@ -399,11 +743,13 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
       handler: async (ctx: unknown) => {
         const roles = primaryRoles();
         if (roles.length === 0) return;
-        const current = activeAgent.get()
-          ? roles.findIndex((r) => r.id === activeAgent.get())
+        const sessionId = resolveSessionId(undefined, ctx);
+        const currentId = activeAgent.get(sessionId);
+        const current = currentId
+          ? roles.findIndex((r) => r.id === currentId)
           : -1;
         const next = roles[(current + 1) % roles.length];
-        await activate(ctx, next.id);
+        await activate(ctx, next.id, { sessionId });
       },
     });
     log.debug("Role cycle shortcut registered", { shortcut: cycleShortcut });
@@ -413,12 +759,13 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
 
   // `satisfies PiEventType` keeps the hook name checked against the host's Extension API
   // union even though `pi` is a structural optional-peer surface (see the module doc).
-  subscribe("before_agent_start" satisfies PiEventType, async (event: unknown) => {
+  subscribe("before_agent_start" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
     if (!active) return undefined;
-    const activeRoleId = activeAgent.get();
+    const sessionId = resolveSessionId(event, ctx);
+    const activeRoleId = activeAgent.get(sessionId);
     if (!activeRoleId) return undefined;
     try {
-      const role = registrar.getRegisteredAgents().find((a) => a.id === activeRoleId);
+      const role = findRegisteredRole(activeRoleId);
       if (!role) return undefined;
       const current = extensionString(event, "systemPrompt") ?? "";
       return { systemPrompt: `${current}\n\n${role.systemPrompt}` };
@@ -430,59 +777,60 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
 
   // ── Cross-session restore ───────────────────────────────────────────────
 
-  subscribe("session_start" satisfies PiEventType, async (_event: unknown, ctx: unknown) => {
+  subscribe("session_start" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
     if (!active) return;
     try {
+      const eventRecord = isExtensionRecord(event) ? event : {};
       const context = extensionContext(ctx) ?? extensionContext(pi.ctx);
-      const rawEntries = context?.sessionManager?.getEntries?.();
-      const entries: readonly unknown[] = Array.isArray(rawEntries) ? rawEntries : [];
-      // Find the most recent persisted active-role entry.
-      let restoredId: string | null | undefined;
-      let restoredBase: BaseModelState | undefined;
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const e = entries[i];
-        const type = extensionField(e, "customType") ?? extensionField(e, "type");
-        if (type !== ACTIVE_ROLE_ENTRY) continue;
-        const data = extensionField(e, "data");
-        // `{ id: null }` is an explicit clear; do NOT fall back to the host
-        // custom entry's own `id` (the session-entry id, not a role id).
-        const hasDataId = isExtensionRecord(data) && "id" in data;
-        const rawId = hasDataId
-          ? extensionField(data, "id")
-          : extensionField(e, "id");
-        if (rawId === null) {
-          restoredId = null;
-        } else if (typeof rawId === "string" && rawId.length > 0) {
-          restoredId = rawId;
-        } else {
-          restoredId = null;
-        }
-        restoredBase =
-          restoredId === null ? undefined : persistedBaseModelOf(data);
-        break;
-      }
-      if (restoredId === undefined) return;
-      if (restoredId === null) {
-        baseModel = undefined;
-        activeAgent.set(null);
-        setStatus(ctx, null);
+      const sessionId = resolveSessionId(eventRecord, ctx);
+      const key = keyOf(sessionId);
+      const reason = extensionString(eventRecord, "reason");
+
+      const ownSelection = extractPersistedSelection(safeSessionEntries(context));
+      if (ownSelection !== undefined) {
+        await applySelection(ctx, sessionId, key, ownSelection, { source: "session" });
         return;
       }
-      // Restore the recorded base model ref (if any) without capturing the
-      // role's already-active model as the base, then activate without
-      // re-persisting or re-announcing.
-      baseModel = restoredBase;
-      const restored = await activate(ctx, restoredId, {
-        persist: false,
-        announce: false,
-        captureBase: false,
-      });
-      if (restored) {
-        log.info("Restored active role from session", { role: restoredId });
-      } else {
-        log.warn("Persisted active role is no longer registered — keeping base agent", {
-          role: restoredId,
+
+      if (reason === "fork") {
+        const inherited = resolveForkSelection(eventRecord);
+        if (inherited !== undefined) {
+          await applySelection(ctx, sessionId, key, inherited.selection, {
+            source: "fork",
+            parentSessionFile: inherited.parentSessionFile,
+            persist: true,
+          });
+        }
+        return;
+      }
+
+      if (reason === "new" || reason === "startup") {
+        // A child Pi process is seeded through ROLEBOX_ACTIVE_AGENT; its role
+        // is fixed for the process and must not be replaced by the project
+        // default. An explicit in-memory selection/clear also wins.
+        if (activeAgent.getDefault() !== null) return;
+        if (activeAgent.has(sessionId)) return;
+        if (defaultRoleId === undefined) return;
+        const role = findDefaultRole(defaultRoleId);
+        if (role === undefined) {
+          log.warn("Configured defaultRole is not a registered primary role — ignoring", {
+            defaultRole: defaultRoleId,
+            ...(sessionId ? { sessionId } : {}),
+          });
+          return;
+        }
+        const applied = await activate(ctx, role.id, {
+          sessionId,
+          persist: true,
+          announce: false,
+          captureBase: true,
         });
+        if (applied) {
+          log.info("Activated default role for new session", {
+            role: role.id,
+            ...(sessionId ? { sessionId } : {}),
+          });
+        }
       }
     } catch (err) {
       log.debug("session_start restore failed", { error: formatError(err) });

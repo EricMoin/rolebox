@@ -12,8 +12,12 @@ export interface PiExtensionModelRegistry {
 
 export interface PiExtensionSessionManager {
   getSessionId?(): string | undefined;
+  /** Session file path for the current session, when the host exposes it. */
+  getSessionFile?(): string | undefined;
   /** Session entries used to restore persisted extension state. */
   getEntries?(): readonly unknown[];
+  /** Current leaf entry id, when the host exposes tree navigation state. */
+  getLeafId?(): string | null;
 }
 
 export interface PiExtensionUi {
@@ -29,6 +33,8 @@ export interface PiExtensionContext {
   sessionManager?: PiExtensionSessionManager;
   hasUI?: boolean;
   ui?: PiExtensionUi;
+  /** Host reports whether the current agent turn is idle, when exposed. */
+  isIdle?(): boolean;
 }
 
 /** Minimal event-subscription surface shared by the Pi hook adapters. */
@@ -125,6 +131,20 @@ export function extensionSessionId(ctx: unknown): string | undefined {
   }
 }
 
+/** Read the current session file path from a Pi context's session manager. */
+export function extensionSessionFile(ctx: unknown): string | undefined {
+  const sessionManager = extensionField(ctx, "sessionManager");
+  if (!isExtensionRecord(sessionManager)) return undefined;
+  const getSessionFile = sessionManager.getSessionFile;
+  if (typeof getSessionFile !== "function") return undefined;
+  try {
+    const file = (getSessionFile as () => unknown).call(sessionManager);
+    return typeof file === "string" && file.length > 0 ? file : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Narrow a context bag to the typed structural context when it is an object. */
 export function extensionContext(ctx: unknown): PiExtensionContext | undefined {
   return isExtensionRecord(ctx) ? ctx as PiExtensionContext : undefined;
@@ -151,14 +171,25 @@ export function extensionEventSessionId(
 }
 
 /**
+ * Session-aware active-role lookup. `ActiveAgentRef` satisfies this shape;
+ * `get` receives the resolved session id when one is available (otherwise
+ * `undefined`, which reads the legacy session-less/process-default slot).
+ */
+export interface PiActiveAgentLookup {
+  get(sessionId?: string): string | null;
+}
+
+/**
  * Extract the acting rolebox agent from an event, extension context, or the
- * Pi active-agent ref. Empty/mistyped fields are skipped; a throwing
- * active-agent ref reports through `onActiveAgentError` and degrades to
- * `undefined`.
+ * Pi active-agent lookup. An explicit event/ctx `agent` field always wins;
+ * otherwise the session id is resolved from the event/context and the
+ * session-scoped active role is read. Empty/mistyped fields are skipped, and
+ * a throwing active-agent lookup reports through `onActiveAgentError` and
+ * degrades to `undefined`.
  */
 export function extensionEventAgent(
   event: Record<string, unknown>,
-  activeAgent?: { get(): string | null } | undefined,
+  activeAgent?: PiActiveAgentLookup | undefined,
   ctx?: Record<string, unknown> | undefined,
   onActiveAgentError?: (error: unknown) => void,
 ): string | undefined {
@@ -172,7 +203,8 @@ export function extensionEventAgent(
   if (fromEvent !== undefined) return fromEvent;
   if (activeAgent === undefined) return undefined;
   try {
-    const value = activeAgent.get();
+    const sessionId = extensionEventSessionId(event, ctx);
+    const value = activeAgent.get(sessionId);
     return typeof value === "string" && value.length > 0 ? value : undefined;
   } catch (err) {
     onActiveAgentError?.(err);

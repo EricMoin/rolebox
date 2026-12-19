@@ -41,6 +41,7 @@ import type { ResolvedFunction, ResolvedRole } from "../../../../../src/types.ts
 import { functionSessionState } from "../../../../../src/function/session-state.ts";
 import { functionRuntime } from "../../../../../src/function/runtime-state.ts";
 import { COPILOT_MARKER } from "../../../../../src/copilot/constants.ts";
+import { createActiveAgentRef } from "../../../../../src/platform/adapters/pi/roles/active-agent.ts";
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -275,6 +276,46 @@ describe("runPiChatActivation — auto-activation", () => {
     expect(state.autoActivatedSessions.has(SID)).toBe(true);
     // Runtime state initialized for the auto-activated function.
     expect(functionRuntime.get(SID, "guard-fn")).toBeDefined();
+  });
+
+  it("resolves the acting role per session from a session-aware active-agent lookup", async () => {
+    const state = new HookState();
+    state.roleAutoActivateMap.set("role-a", ["fn-a"]);
+    state.roleAutoActivateMap.set("role-b", ["fn-b"]);
+    const activeAgent = createActiveAgentRef();
+    activeAgent.setForSession("sess-role-a", "role-a");
+    activeAgent.setForSession("sess-role-b", "role-b");
+    const deps = makeDeps(tmpDir, {
+      roleFunctionsMap: new Map([
+        ["role-a", [makeFn("fn-a")]],
+        ["role-b", [makeFn("fn-b")]],
+      ]),
+    });
+    try {
+      await runPiChatActivation(
+        {
+          type: "message_start",
+          sessionID: "sess-role-a",
+          message: { role: "user", content: "hello" },
+        },
+        { state, deps, activeAgent },
+      );
+      await runPiChatActivation(
+        {
+          type: "message_start",
+          sessionID: "sess-role-b",
+          message: { role: "user", content: "hello" },
+        },
+        { state, deps, activeAgent },
+      );
+      expect(functionSessionState.getActive("sess-role-a").has("fn-a")).toBe(true);
+      expect(functionSessionState.getActive("sess-role-a").has("fn-b")).toBe(false);
+      expect(functionSessionState.getActive("sess-role-b").has("fn-b")).toBe(true);
+      expect(functionSessionState.getActive("sess-role-b").has("fn-a")).toBe(false);
+    } finally {
+      functionSessionState.clear("sess-role-a");
+      functionSessionState.clear("sess-role-b");
+    }
   });
 
   it("does not re-run auto-activation on later user messages", async () => {

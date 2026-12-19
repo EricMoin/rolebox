@@ -1,7 +1,7 @@
 /**
  * Pi degradation tests — DispatchService and LoopService graceful degradation.
  *
- * Verifies that when platform capabilities indicate Pi (hasSessionCreate=false):
+ * Verifies that when a Pi-like host has hasSessionCreate=false:
  *   - DispatchService.init() resolves and marks itself degraded
  *   - DispatchService provides stub tools with clear "not available" messages
  *   - LoopService.init() resolves and marks itself degraded
@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { DispatchService } from "../../../../src/core/services/dispatch-service.ts";
 import { LoopService } from "../../../../src/core/services/loop-service.ts";
 import { EventBus } from "../../../../src/core/event-bus.ts";
-import { minimalCapabilities, opencodeCapabilities, piCapabilities, sessionCreateUnavailableMessage } from "../../../../src/platform/capabilities.ts";
+import { minimalCapabilities, opencodeCapabilities, piCapabilities, sessionCreateUnavailableMessage, type PlatformCapabilities } from "../../../../src/platform/capabilities.ts";
 import type { PluginCoreLike } from "../../../../src/core/service.ts";
 import { SERVICE_NAMES, type ServiceName } from "../../../../src/core/service-names.ts";
 import { hookState } from "../../../../src/hooks/state.ts";
@@ -104,6 +104,16 @@ function stubToolContext(): CanonicalToolContext {
   };
 }
 
+/**
+ * Pi with session creation disabled. The real `piCapabilities()` now reports
+ * `hasSessionCreate: true` (PiProcessSessionAdapter creates child sessions),
+ * so degradation tests for the no-create path use this explicit variant to
+ * keep testing DispatchService/LoopService gating on the capability flag.
+ */
+function piWithoutSessionCreate(): PlatformCapabilities {
+  return { ...piCapabilities(), hasSessionCreate: false };
+}
+
 let tempDir: string;
 
 beforeEach(() => {
@@ -120,11 +130,11 @@ afterEach(() => {
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 describe("DispatchService — Pi graceful degradation", () => {
-  it("init() with piCapabilities() resolves and marks itself degraded", async () => {
+  it("init() with hasSessionCreate=false resolves and marks itself degraded", async () => {
     const { core, serviceMap } = createMiniCore();
     const svc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
 
     await expect(svc.init(ctx)).resolves.toBeUndefined();
 
@@ -136,7 +146,7 @@ describe("DispatchService — Pi graceful degradation", () => {
     const { core, serviceMap } = createMiniCore();
     const svc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
 
     await svc.init(ctx);
     const health = svc.health();
@@ -149,7 +159,7 @@ describe("DispatchService — Pi graceful degradation", () => {
     const { core, serviceMap } = createMiniCore();
     const svc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
 
     await svc.init(ctx);
 
@@ -166,7 +176,7 @@ describe("DispatchService — Pi graceful degradation", () => {
     const { core, serviceMap } = createMiniCore();
     const svc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
 
     await svc.init(ctx);
     const tools = svc.getTools();
@@ -226,7 +236,7 @@ describe("LoopService — Pi graceful degradation", () => {
     const loopSvc = new LoopService();
     serviceMap.set(SERVICE_NAMES.loop, loopSvc);
 
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
 
     await dispatchSvc.init(ctx);
     await expect(loopSvc.init(ctx)).resolves.toBeUndefined();
@@ -242,7 +252,7 @@ describe("LoopService — Pi graceful degradation", () => {
     const loopSvc = new LoopService();
     serviceMap.set(SERVICE_NAMES.loop, loopSvc);
 
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
 
     await dispatchSvc.init(ctx);
     await loopSvc.init(ctx);
@@ -258,7 +268,7 @@ describe("LoopService — Pi graceful degradation", () => {
     const loopSvc = new LoopService();
     serviceMap.set(SERVICE_NAMES.loop, loopSvc);
 
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
 
     await dispatchSvc.init(ctx);
     await loopSvc.init(ctx);
@@ -273,7 +283,7 @@ describe("LoopService — Pi graceful degradation", () => {
     const loopSvc = new LoopService();
     serviceMap.set(SERVICE_NAMES.loop, loopSvc);
 
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
 
     await dispatchSvc.init(ctx);
     await loopSvc.init(ctx);
@@ -290,7 +300,7 @@ describe("Pi degraded services — disposal", () => {
     serviceMap.set(SERVICE_NAMES.dispatch, dispatchSvc);
     const loopSvc = new LoopService();
     serviceMap.set(SERVICE_NAMES.loop, loopSvc);
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
 
     await dispatchSvc.init(ctx);
     await loopSvc.init(ctx);
@@ -320,7 +330,7 @@ describe("PiLightweightServiceStack — integration", () => {
     const { core, serviceMap } = createMiniCore();
     const dispatchSvc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, dispatchSvc);
-    const ctx = createServiceCtx(core, piCapabilities());
+    const ctx = createServiceCtx(core, piWithoutSessionCreate());
     await dispatchSvc.init(ctx);
 
     const dispatchStubTools = dispatchSvc.getTools();
@@ -357,7 +367,7 @@ describe("Pi degraded services — pairing", () => {
   it("initializes both degraded services and exposes five unavailable dispatch stubs", async () => {
     // This tests the full flow used in pi-extension.ts
     const { core, serviceMap } = createMiniCore();
-    const capabilities = piCapabilities();
+    const capabilities = piWithoutSessionCreate();
 
     const dispatchService = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, dispatchService);

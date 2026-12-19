@@ -70,14 +70,19 @@ export function minimalCapabilities(platformId: string): PlatformCapabilities {
 
 /**
  * Capabilities for the Pi coding agent platform (pi.dev).
- * Supports event streaming and multi-step tools, but not background
- * dispatch, session management, or agent file sync.
+ *
+ * Session create/abort run through `PiProcessSessionAdapter` (spawned Pi
+ * child processes) and session fork/list/read run through the native Pi JSONL
+ * session adapter; in-session role switching is the extension's `/role`
+ * switcher. Background dispatch, event streaming and multi-step tools are
+ * supported; only persistent host agent-file sync is absent (Pi agents are
+ * registered in memory by `PiAgentRegistrar`).
  */
 export function piCapabilities(): PlatformCapabilities {
   return {
     hasBackgroundTasks: true,
-    hasSessionFork: false,
-    hasSessionCreate: false,
+    hasSessionFork: true,
+    hasSessionCreate: true,
     hasSessionAbort: true,
     hasAgentFileSync: false,
     hasMultiStepTools: true,

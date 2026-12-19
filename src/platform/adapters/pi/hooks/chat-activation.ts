@@ -64,6 +64,7 @@ import {
   extensionEventSessionId,
   extensionField,
   isExtensionRecord,
+  type PiActiveAgentLookup,
   subscribeExtensionEvent,
   type PiExtensionEventHost,
 } from "../extension-api.ts";
@@ -257,8 +258,12 @@ export interface PiChatActivationRunOptions {
   state: HookState;
   /** S6 hook deps (session client, role maps, custom hooks, …). */
   deps: HookDeps;
-  /** Pi active-agent ref (role switcher) used as the agent fallback. */
-  activeAgent?: { get(): string | null } | undefined;
+  /**
+   * Session-aware Pi active-agent lookup (role switcher) used as the agent
+   * fallback after an explicit event/ctx agent field. The session id is
+   * resolved from the event/context.
+   */
+  activeAgent?: PiActiveAgentLookup | undefined;
   /**
    * Optional per-pipeline dedup map (`sessionID → fingerprint`). Wiring owns
    * one map per subscription so two pipelines in one process cannot suppress
@@ -405,8 +410,12 @@ export interface WirePiChatActivationOptions {
   state: HookState;
   /** S6 hook deps (the shared pipeline's `deps`). */
   deps: HookDeps;
-  /** Pi active-agent ref (role switcher) used as the agent fallback. */
-  activeAgent?: { get(): string | null } | undefined;
+  /**
+   * Session-aware Pi active-agent lookup (role switcher) used as the agent
+   * fallback after an explicit event/ctx agent field. The session id is
+   * resolved from the event/context.
+   */
+  activeAgent?: PiActiveAgentLookup | undefined;
   /**
    * Opt-out switch (child-process mode, subtask S2). When `false` the
    * wiring is skipped entirely — no `message_start` subscription is

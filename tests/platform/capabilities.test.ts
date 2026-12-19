@@ -31,6 +31,14 @@ describe("platform capability declarations", () => {
     expect(dshCapabilities().hasRoleSwitch).toBe(true);
   });
 
+  it("declares Pi's implemented session create/fork/abort operations", () => {
+    const pi = piCapabilities();
+    expect(pi.hasSessionCreate).toBe(true);
+    expect(pi.hasSessionFork).toBe(true);
+    expect(pi.hasSessionAbort).toBe(true);
+    expect(pi.hasAgentFileSync).toBe(false);
+  });
+
   it("every registry descriptor carries a capability declaration", () => {
     for (const descriptor of PLATFORM_REGISTRY) {
       expect(typeof descriptor.capabilities).toBe("function");
