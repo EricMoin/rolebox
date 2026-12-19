@@ -23,6 +23,9 @@ import {
 } from "../../../../loader/browse-grants.ts";
 import { createSubLogger, formatError } from "../../../../logger.ts";
 import { MEMORY_TOOL_NAMES } from "../../../../memory/tool-policy.ts";
+import { roleToolRule } from "../../../role-tool-rule.ts";
+
+export { roleToolRule as dshRoleToolRule } from "../../../role-tool-rule.ts";
 
 const roleLog = createSubLogger("dsh-role-tool-policy");
 const computerLog = createSubLogger("dsh-computer-use-policy");
@@ -58,25 +61,6 @@ export interface DshToolGuardRegistry {
   ): (() => void) | undefined;
 }
 
-const nativeToolAliases = new Map(Object.entries({
-  bash: "Bash", read: "Read", write: "Write", edit: "Edit", glob: "Glob", grep: "Grep",
-  apply_patch: "ApplyPatch", read_image: "ReadImage", web_fetch: "WebFetch", web_search: "WebSearch",
-}));
-
-/** An absent rule leaves the decision to the host and other per-tool policies. */
-export function dshRoleToolRule(
-  policy: Readonly<Record<string, boolean>> | undefined, name: string, canonicalName = name,
-): boolean | undefined {
-  if (!policy) return undefined;
-  if (name !== canonicalName && policy[name] === false) return false;
-  if (Object.hasOwn(policy, canonicalName)) return policy[canonicalName];
-  const alias = nativeToolAliases.get(canonicalName);
-  if (alias && Object.hasOwn(policy, alias)) return policy[alias];
-  const pattern = Object.keys(policy).filter(key => key.endsWith("*") && canonicalName.startsWith(key.slice(0, -1)))
-    .sort((a, b) => b.length - a.length)[0];
-  return pattern === undefined ? undefined : policy[pattern];
-}
-
 interface PrimaryRoleGuardOptions {
   tools: DshToolGuardRegistry;
   contextOf(agent: NonNullable<DshToolGuardExecution["agent"]>): {
@@ -110,7 +94,7 @@ export function installDshRoleToolGuard(options: PrimaryRoleGuardOptions): (() =
       if (!role || worker || role.parentId) return;
       // Family policies enforce canonical rules. A collision name can also be explicitly disabled.
       if (hasFamilyPolicy && role.config.tools?.[execution.name] !== false) return;
-      if (dshRoleToolRule(role.config.tools, execution.name, name) === false) {
+      if (roleToolRule(role.config.tools, execution.name, name) === false) {
         return `Tool ${JSON.stringify(execution.name)} is disabled for the active role ${JSON.stringify(role.id)}.`;
       }
     } catch (error) {

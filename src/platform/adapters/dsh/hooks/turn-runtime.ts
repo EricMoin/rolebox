@@ -17,6 +17,7 @@ import type { HookContext } from "../../../../hooks/custom/types.ts";
 import { clearHookModuleCache } from "../../../../hooks/custom/loader.ts";
 import type { ResolvedFunction, ResolvedRole } from "../../../../types.ts";
 import { createRoleCustomHooks, type RoleCustomHooks } from "./custom-hooks.ts";
+import { normalizedToolResultOutput } from "../../shared/tool-result-content.ts";
 import {
   DshFunctionKernel,
   type DshFunctionObservation,
@@ -94,8 +95,7 @@ function textContent(content: unknown): string {
 }
 
 function toolOutput(result: DshToolResultLike): string {
-  const text = textContent(result.content);
-  return result.isError ? `[tool error]\n${text}` : text;
+  return normalizedToolResultOutput(result.content, result.isError === true);
 }
 
 function messageText(message: DshUserMessageLike): string {

@@ -8,6 +8,8 @@ Host support: rolebox host hooks are installed by OpenCode (1.x and v2) and the 
 
 DSH runs `hooks.custom` through a role-scoped turn runtime: a hook declared by role R only runs when R is the acting role, and graph-worker sessions are excluded. `chat.message` maps to `agent/pre-step` (before) and `turn/end` (after); `tool.execute.before/after` map to the `tools/pre-execute`/`tools/post-execute` waterfalls; `event` maps `turn/start`, `turn/end`, `assistant/message`, `tool/result` and `session/disposed` to canonical event types. `inject(text)` adds a correction to a later prompt. `system.transform`, `hooks.builtin` and `hooks.recovery` remain unsupported on DSH, and tool hooks cannot rewrite arguments or short-circuit a tool. See [Runtime features](../skills/rolebox-config/references/runtime.md) for the exact table.
 
+Pi runs `hooks.custom` through its hook pipeline: `chat.message` comes from user `message_start` events (and session restore), `tool.execute.before` runs in the tool-execution interceptor, `tool.execute.after` comes from the host `tool_result` event, `system.transform` runs from `before_agent_start`, and `event` comes from the Pi event bridge. Hook modules resolve relative to the declaring role directory. The `tool_result` handler maps the event into the shared tool-after pipeline with the shared text projection of the result content (`[tool error]` prefix on errors), so custom `tool.execute.after` hooks and function `tool_after` observe/`onToolAfter` handlers run once per result. The handler returns `undefined` and never blocks or modifies the Pi tool result; failures are contained and logged, and shutdown unsubscribes the handler. `hooks.builtin` and `hooks.recovery` are not composed on Pi.
+
 ## Schema
 
 ```yaml

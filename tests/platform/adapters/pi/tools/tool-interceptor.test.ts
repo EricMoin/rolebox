@@ -60,6 +60,9 @@ const {
 } = await import("../../../../../src/hooks/tool-before.ts");
 const { HookState } = await import("../../../../../src/hooks/state.ts");
 const { CustomHookRegistry } = await import("../../../../../src/hooks/custom/registry.ts");
+const { interceptToolBefore } = await import(
+  "../../../../../src/platform/adapters/pi/tools/tool-interceptor.ts"
+);
 
 // ── Fixtures / helpers ──────────────────────────────────────────────────────
 
@@ -370,5 +373,326 @@ describe("Pi tool interceptor — custom hook before phase", () => {
     const result = await invoke(tool, {}, "sess-policy");
     expect(result.content[0].text).toContain("role lookup exploded");
     expect(state.pendingCorrections.get("sess-policy")).toContain("role lookup exploded");
+  });
+});
+
+// ── (d) general role tool policy (role.config.tools) ───────────────────────
+
+function roleWithTools(
+  id: string,
+  tools?: Record<string, boolean>,
+  extra?: Partial<ResolvedRole>,
+): ResolvedRole {
+  return {
+    ...emptyRole,
+    id,
+    ...extra,
+    config: {
+      ...emptyRole.config,
+      ...(tools === undefined ? {} : { tools }),
+    },
+  };
+}
+
+function piToolContext(sessionID = "sess-role-policy") {
+  return {
+    sessionID,
+    messageID: "msg-1",
+    agent: "",
+    directory: "/tmp/rolebox-workspace",
+    worktree: "/tmp/rolebox-workspace",
+    abort: new AbortController().signal,
+    metadata() {},
+    async ask() {},
+  };
+}
+
+function rolePolicy(
+  roleId: string | null,
+  roles: readonly ResolvedRole[],
+): { roleToolPolicy: { activeRoleFor: () => string | null; roles: () => readonly ResolvedRole[] } } {
+  return {
+    roleToolPolicy: {
+      activeRoleFor: () => roleId,
+      roles: () => roles,
+    },
+  };
+}
+
+describe("Pi tool interceptor — general role tool policy", () => {
+  it("denies a tool disabled by the acting role (including host aliases) and never runs it", async () => {
+    const execute = vi.fn(async () => "ran");
+    const def = defineTool({
+      description: "bash spy",
+      args: { command: z.string() },
+      execute: execute as any,
+    });
+    const state = new HookState();
+    const deps = minimalDeps();
+    const role = roleWithTools("tester", { Bash: false });
+    const tool = compileTool("bash", def, {
+      state,
+      deps,
+      ...rolePolicy("tester", [role]),
+    } as never);
+
+    const result = await invoke(tool, { command: "echo hi" }, "sess-deny");
+    expect(execute).not.toHaveBeenCalled();
+    const text = result.content[0].text as string;
+    expect(text).toContain('"bash"');
+    expect(text).toContain('"tester"');
+    expect(text).toContain("disabled for the active role");
+    // The denial is surfaced in the next system transform as well.
+    expect(state.pendingCorrections.get("sess-deny")).toContain("disabled for the active role");
+  });
+
+  it("allows the base agent (no active role) and a role with no rules", async () => {
+    for (const roleId of [null, "plain-role"]) {
+      const roles = [roleWithTools("plain-role")];
+      const outcome = await interceptToolBefore(
+        "hashline_read",
+        "call-allow",
+        { filePath: "/tmp/x.ts" },
+        piToolContext(),
+        rolePolicy(roleId, roles) as never,
+      );
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) throw new Error("unreachable");
+      expect(outcome.value).toEqual({ filePath: "/tmp/x.ts" });
+    }
+  });
+
+  it("applies canonical names, aliases and exact-over-longest-wildcard precedence", async () => {
+    const cases: Array<{
+      policy: Record<string, boolean>;
+      tool: string;
+      expected: boolean;
+    }> = [
+      { policy: { Bash: false }, tool: "bash", expected: false },
+      { policy: { bash: false }, tool: "bash", expected: false },
+      { policy: { WebFetch: false }, tool: "web_fetch", expected: false },
+      { policy: { web_fetch: true, WebFetch: false }, tool: "web_fetch", expected: true },
+      { policy: { "*": false, WebFetch: true }, tool: "web_fetch", expected: true },
+      { policy: { "*": false }, tool: "read", expected: false },
+      { policy: { "*": false, "custom_*": true }, tool: "custom_probe", expected: true },
+      {
+        policy: { "*": false, "custom_*": true, custom_probe: false },
+        tool: "custom_probe",
+        expected: false,
+      },
+      {
+        policy: { "*": false, "custom_*": false, "custom_probe*": true },
+        tool: "custom_probe_two",
+        expected: true,
+      },
+    ];
+    for (const testCase of cases) {
+      const role = roleWithTools("tester", testCase.policy);
+      const params = testCase.tool === "web_fetch"
+        ? { url: "https://example.com" }
+        : {};
+      const outcome = await interceptToolBefore(
+        testCase.tool,
+        "call-rule",
+        params,
+        piToolContext(),
+        rolePolicy("tester", [role]) as never,
+      );
+      expect(outcome.ok, JSON.stringify(testCase)).toBe(testCase.expected);
+      if (!outcome.ok) {
+        expect(outcome.error).toContain("disabled for the active role");
+      }
+    }
+  });
+
+  it("fails closed when the role policy lookup throws or names an unknown role", async () => {
+    const throwingRole = {
+      roleToolPolicy: {
+        activeRoleFor: () => {
+          throw new Error("role lookup exploded");
+        },
+        roles: () => [],
+      },
+    };
+    const throwingRoles = {
+      roleToolPolicy: {
+        activeRoleFor: () => "tester",
+        roles: () => {
+          throw new Error("roles lookup exploded");
+        },
+      },
+    };
+    for (const hooks of [throwingRole, throwingRoles]) {
+      const state = new HookState();
+      const outcome = await interceptToolBefore(
+        "bash",
+        "call-fail-closed",
+        {},
+        piToolContext("sess-fail-closed"),
+        { ...hooks, state } as never,
+      );
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) throw new Error("unreachable");
+      expect(outcome.error).toContain('"bash"');
+      expect(outcome.error).toContain("fail closed");
+      expect(state.pendingCorrections.get("sess-fail-closed")).toContain("fail closed");
+    }
+
+    const unknown = await interceptToolBefore(
+      "bash",
+      "call-unknown",
+      {},
+      piToolContext(),
+      rolePolicy("ghost-role", [roleWithTools("tester")]) as never,
+    );
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) throw new Error("unreachable");
+    expect(unknown.error).toContain('"ghost-role"');
+    expect(unknown.error).toContain("fail closed");
+  });
+
+  it("preserves family policy behavior and enforces general rules on non-family tools", async () => {
+    // Family seams keep owning their own denial wording when enabled.
+    const state = new HookState();
+    const role = roleWithTools("tester", { browse_open: false, "computer_*": true });
+    const browseDenied = await interceptToolBefore(
+      "browse_open",
+      "call-browse",
+      { url: "https://example.com" },
+      piToolContext("sess-browse"),
+      {
+        ...rolePolicy("tester", [role]),
+        state,
+        browseUse: { enabled: true, activeRoleFor: () => "tester", roles: () => [role] },
+      } as never,
+    );
+    expect(browseDenied.ok).toBe(false);
+    if (browseDenied.ok) throw new Error("unreachable");
+    expect(browseDenied.error).toContain("Browse use denied");
+
+    const familyRole = roleWithTools("operator", { "*": false, "browse_*": true, "computer_*": true });
+    const browseAllowed = await interceptToolBefore(
+      "browse_status",
+      "call-browse-ok",
+      {},
+      piToolContext(),
+      {
+        ...rolePolicy("operator", [familyRole]),
+        browseUse: { enabled: true, activeRoleFor: () => "operator", roles: () => [familyRole] },
+      } as never,
+    );
+    expect(browseAllowed.ok).toBe(true);
+    const computerAllowed = await interceptToolBefore(
+      "computer_screenshot",
+      "call-computer-ok",
+      {},
+      piToolContext(),
+      {
+        ...rolePolicy("operator", [familyRole]),
+        computerUse: { enabled: true, activeRoleFor: () => "operator", roles: () => [familyRole] },
+      } as never,
+    );
+    expect(computerAllowed.ok).toBe(true);
+
+    // Memory tools have no separate Pi family seam; the general rule enforces them.
+    const memoryRole = roleWithTools("writer", { "*": false, memory_write: false, memory_read: true });
+    const memoryDenied = await interceptToolBefore(
+      "memory_write",
+      "call-memory",
+      {},
+      piToolContext(),
+      rolePolicy("writer", [memoryRole]) as never,
+    );
+    expect(memoryDenied.ok).toBe(false);
+    if (memoryDenied.ok) throw new Error("unreachable");
+    expect(memoryDenied.error).toContain("disabled for the active role");
+    const memoryAllowed = await interceptToolBefore(
+      "memory_read",
+      "call-memory-ok",
+      { id: "mem-1" },
+      piToolContext(),
+      rolePolicy("writer", [memoryRole]) as never,
+    );
+    expect(memoryAllowed.ok).toBe(true);
+
+    // Without an active family seam the general rule still refuses a disabled
+    // family tool (fail closed rather than silently bypassing the seam).
+    const noSeam = await interceptToolBefore(
+      "browse_status",
+      "call-browse-no-seam",
+      {},
+      piToolContext(),
+      rolePolicy("tester", [roleWithTools("tester", { "browse_*": false })]) as never,
+    );
+    expect(noSeam.ok).toBe(false);
+  });
+
+  it("skips child subagent roles (DSH parity) and discovery tools", async () => {
+    const child = roleWithTools("parent--child", { "*": false }, {
+      subagents: [],
+      parentId: "parent",
+    } as never);
+    const parent = roleWithTools("parent", undefined, { subagents: [child as never] });
+    const childCall = await interceptToolBefore(
+      "hashline_read",
+      "call-child",
+      { filePath: "/tmp/x.ts" },
+      piToolContext(),
+      rolePolicy("parent--child", [parent]) as never,
+    );
+    expect(childCall.ok).toBe(true);
+
+    const discovery = await interceptToolBefore(
+      "role_tools",
+      "call-discovery",
+      {},
+      piToolContext(),
+      rolePolicy("tester", [roleWithTools("tester", { "*": false })]) as never,
+    );
+    expect(discovery.ok).toBe(true);
+  });
+
+  it("prefers an explicit tool-context agent over the session-scoped role", async () => {
+    const restricted = roleWithTools("restricted", { Bash: false });
+    const open = roleWithTools("open", { Bash: true });
+    const policy = {
+      roleToolPolicy: {
+        activeRoleFor: (_sessionID: string, agent?: string) => agent ?? "restricted",
+        roles: () => [restricted, open],
+      },
+    };
+    const outcome = await interceptToolBefore(
+      "bash",
+      "call-explicit-agent",
+      {},
+      { ...piToolContext("sess-explicit"), agent: "open" },
+      policy as never,
+    );
+    expect(outcome.ok).toBe(true);
+
+    const familyRole = roleWithTools("operator", { "*": false, "browse_*": true });
+    const seen: Array<{ sessionID: string; agent?: string }> = [];
+    const family = await interceptToolBefore(
+      "browse_open",
+      "call-family-explicit",
+      { url: "https://example.com" },
+      { ...piToolContext("sess-family"), agent: "operator" },
+      {
+        roleToolPolicy: {
+          activeRoleFor: () => "open",
+          roles: () => [restricted, open],
+        },
+        browseUse: {
+          enabled: true,
+          activeRoleFor: (sessionID: string, agent?: string) => {
+            seen.push({ sessionID, ...(agent === undefined ? {} : { agent }) });
+            return agent ?? "restricted";
+          },
+          roles: () => [restricted, familyRole],
+        },
+      } as never,
+    );
+    expect(family.ok).toBe(true);
+    expect(seen).toEqual([{ sessionID: "sess-family", agent: "operator" }]);
   });
 });

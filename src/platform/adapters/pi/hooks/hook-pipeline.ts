@@ -245,6 +245,12 @@ export async function createPiHookPipeline(
     unsubscribe,
     dispose: async () => {
       unsubscribe();
+      // The loop coordinator is owned by the entry; drop the borrowed
+      // reference so a disposed pipeline can never hand a stale manager to a
+      // later chat-message activation.
+      if (state.activeLoopManager !== undefined) {
+        state.activeLoopManager = undefined;
+      }
       try {
         await customHooks.dispose();
       } catch {

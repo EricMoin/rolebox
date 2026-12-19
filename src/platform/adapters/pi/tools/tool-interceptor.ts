@@ -22,13 +22,13 @@
  * self-correct on the next turn without polluting the session with a
  * thrown error.
  *
- * Computer-use and browse calls follow the acting role's optional tool
- * restrictions. Missing role rules allow the tools; explicit denials return an
- * error and enter pendingCorrections when hook state is wired. The policy
- * checks run BEFORE `handleToolBefore` so a family tool that is not (or no
- * longer) in the schema registry cannot slip past them. Nothing changes for
- * every other tool: without the seam, or for a name outside both families, the
- * pipeline below is byte-for-byte the previous behavior.
+ * Computer-use, browse-use and every other role-scoped tool follow the acting
+ * role's optional `tools:` restrictions through the shared evaluator
+ * (`role-tool-policy.ts`, also used by the host `tool_call` hook that covers
+ * Pi built-ins). Missing role rules allow the tools; explicit denials return
+ * an error and enter pendingCorrections when hook state is wired. The policy
+ * checks run BEFORE `handleToolBefore` so a tool that is not (or no longer) in
+ * the schema registry cannot slip past them.
  *
  * @module
  */
@@ -49,6 +49,10 @@ import {
 } from "../../../../loader/browse-grants.ts";
 import { createSubLogger } from "../../../../logger.ts";
 import { err, ok, type Result } from "../../../../utils/result.ts";
+import {
+  evaluatePiRoleToolPolicy,
+  type PiRoleToolPolicy,
+} from "./role-tool-policy.ts";
 
 const log = createSubLogger("pi-tool-interceptor");
 
@@ -74,6 +78,11 @@ export interface ToolInterceptorHooks {
    * {@link ToolInterceptorBrowseUse}.
    */
   browseUse?: ToolInterceptorBrowseUse;
+  /**
+   * General per-role `tools:` policy seam. Absent → no general role policy
+   * runs. See {@link ToolInterceptorRoleToolPolicy}.
+   */
+  roleToolPolicy?: ToolInterceptorRoleToolPolicy;
 }
 
 /**
@@ -85,8 +94,12 @@ export interface ToolInterceptorHooks {
 export interface ToolInterceptorFamilyPolicy {
   /** The resolved global gate; `false` makes the seam inert. */
   enabled: boolean;
-  /** The role id acting in a session, or `null` for the base agent. */
-  activeRoleFor(sessionID: string): string | null;
+  /**
+   * The role id acting in a session, or `null` for the base agent. An
+   * explicit context `agent` wins over the session-scoped selection when
+   * the host supplies one.
+   */
+  activeRoleFor(sessionID: string, agent?: string): string | null;
   /** The CURRENT resolved roles (read at call time so a role reload is seen). */
   roles(): readonly ResolvedRole[];
 }
@@ -96,6 +109,20 @@ export type ToolInterceptorBrowseUse = ToolInterceptorFamilyPolicy;
 
 /** Computer-use policy seam (see {@link ToolInterceptorFamilyPolicy}). */
 export type ToolInterceptorComputerUse = ToolInterceptorFamilyPolicy;
+
+/**
+ * General role tool-policy seam. Pi carries the acting role in its shared
+ * active-agent ref (normal tools) or in the worker-channel context (graph
+ * worker tools), so the entry supplies the call-time lookup and the current
+ * resolved roles instead of the interceptor reaching into the platform.
+ *
+ * A base agent (no active role) is unrestricted here, matching DSH. Child
+ * subagent roles are skipped like DSH because spawned children run under their
+ * own tool allowlist/worker grant. Family tools with an active family seam
+ * (computer-use/browse-use) are left to that seam; every other tool, including
+ * memory tools, is checked against the role's `tools:` map.
+ */
+export type ToolInterceptorRoleToolPolicy = PiRoleToolPolicy;
 
 /** Outcome of running the tool-before pipeline against a Pi invocation.
  * `ok: false` carries the human-readable error to return to the model. */
@@ -173,13 +200,15 @@ export async function interceptToolBefore(
   };
 
   try {
+    // Explicit tool-context agent wins over the session-scoped active role.
+    const explicitAgent = context.agent.length > 0 ? context.agent : undefined;
     // Family policies first: a denial must not depend on the tool being in the
     // schema registry (an unregistered name returns early below).
     const browseUse = hooks?.browseUse;
     if (browseUse?.enabled === true && isBrowseToolName(tool)) {
       const decision = decideBrowseToolGrant({
         toolName: tool,
-        roleId: browseUse.activeRoleFor(context.sessionID),
+        roleId: browseUse.activeRoleFor(context.sessionID, explicitAgent),
         roles: browseUse.roles(),
       });
       if (!decision.granted) {
@@ -196,7 +225,7 @@ export async function interceptToolBefore(
     if (computerUse?.enabled === true && isComputerToolName(tool)) {
       const decision = decideComputerToolGrant({
         toolName: tool,
-        roleId: computerUse.activeRoleFor(context.sessionID),
+        roleId: computerUse.activeRoleFor(context.sessionID, explicitAgent),
         roles: computerUse.roles(),
       });
       if (!decision.granted) {
@@ -205,6 +234,24 @@ export async function interceptToolBefore(
           sessionID: context.sessionID,
           reason: decision.reason,
         });
+        injectCorrection(decision.reason);
+        return err(decision.reason);
+      }
+    }
+
+    const roleToolPolicy = hooks?.roleToolPolicy;
+    if (roleToolPolicy !== undefined) {
+      const decision = evaluatePiRoleToolPolicy(
+        tool,
+        context.sessionID,
+        roleToolPolicy,
+        {
+          browseUseEnabled: hooks?.browseUse?.enabled === true,
+          computerUseEnabled: hooks?.computerUse?.enabled === true,
+        },
+        explicitAgent,
+      );
+      if (decision.denied) {
         injectCorrection(decision.reason);
         return err(decision.reason);
       }

@@ -63,3 +63,29 @@ export function structuredToolResultBlocks(result: {
     ...imageAttachmentBlocks(result.attachments),
   ];
 }
+
+/**
+ * Extract the joined text of a host tool result's content blocks. Accepts a
+ * plain string, a string array, or an array of `{ type: "text", text }`
+ * blocks (the shape both Pi and DSH use); non-text blocks are skipped.
+ */
+export function toolResultContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.flatMap((block) => {
+    if (typeof block === "string") return [block];
+    if (!block || typeof block !== "object") return [];
+    const item = block as { type?: unknown; text?: unknown };
+    return item.type === "text" && typeof item.text === "string" ? [item.text] : [];
+  }).join("\n");
+}
+
+/**
+ * The shared text projection of a tool result for after-the-fact hooks and
+ * function observation: the joined text content, prefixed with an error marker
+ * when the tool reported an error.
+ */
+export function normalizedToolResultOutput(content: unknown, isError: boolean): string {
+  const text = toolResultContentText(content);
+  return isError ? `[tool error]\n${text}` : text;
+}
