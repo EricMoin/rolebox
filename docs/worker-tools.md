@@ -103,7 +103,11 @@ schema set. Code invocation is available only on hosts that support it.
 
 Explicit presentation settings are part of the compiled plan revision and are
 restored after a restart. The host checks authorization again. Pi and OpenCode
-2 retain `bash` and `graph_submit_outcome` as worker entry points. DSH keeps
+2 retain `bash` and `graph_submit_outcome` as worker entry points. In Pi's
+`code` mode the granted native and proxy tools stay active and callable through
+`ctx.executeTool` while `prepareLoadout` hides their declarations from the
+model; `graph_worker_tools`, `graph_worker_code`, `graph_submit_outcome` and
+granted delegation graph tools stay declared. DSH keeps
 `graph_submit_outcome` alongside native tools permitted for the node's role,
 including `bash` when registered and allowed.
 
@@ -116,7 +120,11 @@ In DSH Standard and Workbench, the directory exposes `list`, `search` and
 `describe`. Call preloaded tools directly. After describing another tool, call
 its native entry on the next step. Each execution appears under the tool's own
 name in the trace. Other DSH presets with explicit discovery also support a
-directory `call` action through the host's execution pipeline.
+directory `call` action through the host's execution pipeline. Pi supports the
+`call` action in discovery and code modes: the broker invokes the target
+through the per-call Pi `ctx.executeTool` pipeline, so validation, `tool_call`
+and `tool_result` hooks, permissions and nested-call semantics apply. A
+discovery `call` activates the granted direct target for the call.
 
 Only registered task tools authorized for the worker appear in the catalog. Listing by source or paging through the catalog provides a fallback when a text search has
 no matches. Calls recheck registration and authorization; discovery never changes
@@ -131,15 +139,22 @@ a provider identifier.
 | Host | Native | Discovery | Code invocation |
 | --- | --- | --- | --- |
 | dsh | Registered built-in, custom and MCP tools | Native schema activation in Standard and Workbench. Other presets with explicit discovery also support broker invocation. | Granted host tools through the host registry in presets that allow code mode |
-| Pi | Tools actually loaded in the worker process | Native schema activation | Explicitly unsupported |
+| Pi | Tools actually loaded in the worker process | Native schema activation and broker `call` through `ctx.executeTool` | Granted host/native/proxy tools through `ctx.executeTool`; granted tools stay callable while hidden from model declarations via `prepareLoadout` |
 | OpenCode 1.x | Existing default behavior; explicit presentation unsupported | Explicitly unsupported | Explicitly unsupported |
 | OpenCode 2 | Tools in the worker's actual session context | Native schema activation | Explicitly unsupported |
 | Codex | Native Codex task tools plus scoped rolebox resource reads and outcome submission in managed graph workers | Explicitly unsupported | Explicitly unsupported |
 
-Pi and OpenCode do not provide an extension API for invoking tools through the
-complete native execution pipeline, including other plugins' permission hooks.
-Their adapters reject code mode before starting the worker and reject broker
-call operations. Native calls continue through the host's normal tool pipeline.
+Pi exposes `ctx.executeTool` on its tool execution context (Pi 1.9), so both
+`graph_worker_tools(action: "call")` and `graph_worker_code` broker granted
+tools through Pi's normal validation, `tool_call`/`tool_result` hooks,
+permissions and nested-call semantics, mapping Pi's never-reject `isError`
+outcomes into failed worker results. A Pi host that does not expose
+`ctx.executeTool` (or the `exposure`/`prepareLoadout` controls used for code
+mode) reports broker unavailability or lacks the hidden-declaration view;
+native calls still use the host's tool pipeline. OpenCode does not provide an
+extension API for invoking tools through the complete native execution
+pipeline, including other plugins' permission hooks; its adapters reject code
+mode before starting the worker and reject broker call operations.
 OpenCode 1.x also lacks an independent tool-presentation hook: its prompt-level
 tool switches change permission rules, and its exposed registry does not include
 the complete MCP catalog. It therefore rejects any explicit `toolPresentation`

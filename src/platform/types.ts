@@ -52,6 +52,23 @@ export interface CanonicalAssetLoadObservation {
 }
 
 /**
+ * Optional host execution seam for a worker tool broker.
+ *
+ * A host that can execute another tool through its complete native pipeline
+ * (validation, permission checks, before/after hooks and nested-call
+ * semantics) installs this on the tool context; the worker capability tools
+ * call it for `graph_worker_tools(call)` and `graph_worker_code`. The promise
+ * resolves to a normalized, JSON-serializable tool result (hosts must not rely
+ * on the callee throwing for an ordinary tool failure). Hosts without a safe
+ * broker leave it undefined and the broker refuses with an explicit error.
+ */
+export type CanonicalHostToolCall = (
+  name: string,
+  args: Record<string, unknown>,
+  options?: { signal?: AbortSignal },
+) => Promise<unknown>;
+
+/**
  * Context provided to a tool's execute function.
  * Platform adapters map their native context to this shape.
  */
@@ -90,6 +107,11 @@ export type CanonicalToolContext = {
    * swallowed by the tool and never change the tool result.
    */
   observeAssetLoad?(event: CanonicalAssetLoadObservation): Promise<void> | void;
+  /**
+   * Optional host tool-execution seam used by the worker broker tools. The Pi
+   * adapter maps `ctx.executeTool` onto it; other hosts leave it undefined.
+   */
+  hostToolCall?: CanonicalHostToolCall;
 };
 
 /**

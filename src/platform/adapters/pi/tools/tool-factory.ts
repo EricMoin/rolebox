@@ -20,7 +20,7 @@ import {
   imageAttachmentBlocks,
   type ToolResultContentBlock,
 } from "../../shared/tool-result-content.ts";
-import type { CanonicalToolDef, CanonicalToolContext, ToolResult } from "../../../types.ts";
+import type { CanonicalHostToolCall, CanonicalToolDef, CanonicalToolContext, ToolResult } from "../../../types.ts";
 import { interceptToolBefore } from "./tool-interceptor.ts";
 import type { ToolInterceptorHooks } from "./tool-interceptor.ts";
 import { MEMORY_TOOL_NAMES } from "../../../../memory/tool-policy.ts";
@@ -113,6 +113,51 @@ function extractPiSessionId(c: Record<string, unknown>, toolCallId: string): str
 /** A never-aborting signal used when the host passes no `signal`. */
 const NEVER_ABORTED_SIGNAL = new AbortController().signal;
 
+/**
+ * Normalize the outcome `ctx.executeTool()` resolves to.
+ *
+ * Pi's nested-call contract is that the promise NEVER rejects for tool
+ * failures: unknown tools, validation errors, blocked calls and thrown errors
+ * come back as an outcome with `isError: true` (and often `result.isError`).
+ * The worker broker needs the plain content/details/error shape so its
+ * formatting preserves text, images, structured details and failure state
+ * instead of serializing the host envelope.
+ */
+export function normalizePiHostToolOutcome(outcome: unknown): Record<string, unknown> {
+  const envelope = isExtensionRecord(outcome) ? outcome : {};
+  const result = isExtensionRecord(envelope.result) ? envelope.result : envelope;
+  const rawContent = result.content;
+  const content = Array.isArray(rawContent)
+    ? rawContent
+    : typeof rawContent === "string"
+      ? [{ type: "text", text: rawContent }]
+      : [];
+  const isError = envelope.isError === true || result.isError === true;
+  return {
+    content,
+    ...("details" in result ? { details: result.details } : {}),
+    ...("structuredContent" in result ? { structuredContent: result.structuredContent } : {}),
+    isError,
+    ...(typeof envelope.durationMs === "number" ? { durationMs: envelope.durationMs } : {}),
+  };
+}
+
+function piHostToolCall(executeTool: unknown, ctx: Record<string, unknown>): CanonicalHostToolCall | undefined {
+  if (typeof executeTool !== "function") return undefined;
+  return async (name, args, options) => normalizePiHostToolOutcome(
+    await (executeTool as (
+      toolName: string,
+      toolArgs: unknown,
+      callOptions?: { signal?: AbortSignal },
+    ) => Promise<unknown>).call(
+      ctx,
+      name,
+      args,
+      options?.signal === undefined ? {} : { signal: options.signal },
+    ),
+  );
+}
+
 function toCanonicalContext(
   toolCallId: string,
   signal: AbortSignal | undefined,
@@ -123,6 +168,7 @@ function toCanonicalContext(
   const directory = firstNonEmptyString(c.directory, c.dir, c.cwd) ?? "";
   const worktree =
     firstNonEmptyString(c.worktree, c.workTree, c.workspace, c.root) ?? directory;
+  const hostToolCall = piHostToolCall(c.executeTool, c);
 
   return {
     sessionID: extractPiSessionId(c, toolCallId),
@@ -153,6 +199,7 @@ function toCanonicalContext(
         )(input);
       }
     },
+    ...(hostToolCall === undefined ? {} : { hostToolCall }),
   };
 }
 

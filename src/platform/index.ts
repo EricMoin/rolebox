@@ -17,6 +17,7 @@ export type { IAgentRegistrar } from "./ports/agent-registrar.ts";
 // ── Canonical types ──────────────────────────────────────────────────────────
 export type {
   CanonicalToolDef,
+  CanonicalHostToolCall,
   CanonicalToolContext,
   ToolResult,
   ToolAttachment,

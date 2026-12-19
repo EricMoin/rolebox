@@ -1,16 +1,19 @@
 /**
- * THE REMOTE WORKER CHANNEL'S GRAPH FACE IS THE DELIVERY CHANNEL ALONE.
+ * THE REMOTE WORKER CHANNEL'S BASELINE GRAPH FACE IS THE DELIVERY CHANNEL ALONE.
  *
  * WHAT THIS FILE PINS. `WORKER_CHANNEL_GRAPH_TOOLS`
  * (`src/graph/application/worker-channel.ts`) is the ONE declaration that is at
- * once the face the Pi worker process is handed, the face the channel serves
- * (`allowedTools`) and — now — the face the host's own per-call boundary
+ * once the baseline face the Pi worker process is handed, the face the channel
+ * serves (`allowedTools`) and — now — the face the host's own per-call boundary
  * enforces (`WORKER_GRANTED_GRAPH_TOOLS`, `src/graph/host/tool-binding.ts`).
  * The two lists agree exactly: a worker's contract is the attempt credential,
  * its prompt and its input view, and it settles by SUBMITTING AN OUTCOME.
- * `graph_status` and `graph_audit` read the authoritative store, which the
- * boundary reserves to the declaring/operating principal, and the worker's
- * input view IS its information boundary — a store reader would bypass it.
+ * Host-authorized downward delegation tools extend that face per caller only
+ * through the channel's `delegationToolsOf` resolver; `graph_audit` and
+ * non-granted graph tools stay refused. `graph_status` and `graph_audit` read
+ * the authoritative store, which the boundary reserves to the
+ * declaring/operating principal, and the worker's input view IS its information
+ * boundary — a store reader would bypass it.
  *
  * WHAT IS ASSERTED, and how.
  *
@@ -163,5 +166,89 @@ describe("the remote worker channel's graph face", () => {
     await expect(
       invokeGraphWorkerChannel(grant, "graph_submit_outcome", { value: "x", sessionID: "two" }),
     ).rejects.toThrow("400");
+  });
+
+  it("serves delegation graph tools only when the host grant authorizes them", async () => {
+    const root = mkdtempSync(join(tmpdir(), "worker-delegation-channel-"));
+    roots.push(root);
+    const executed: string[] = [];
+    const definitions: Record<string, CanonicalToolDef> = {};
+    for (const name of ["graph_declare", "graph_wait", "graph_status", "graph_control", "graph_audit"] as const) {
+      definitions[name] = {
+        description: name,
+        args: {},
+        execute: async (_args, context) => {
+          executed.push(`${name}:${context?.sessionID}`);
+          return JSON.stringify({ tool: name, caller: context?.sessionID });
+        },
+      };
+    }
+    const channel = await openGraphWorkerChannel(
+      { ...definitions, graph_submit_outcome: { description: "submit", args: {}, execute: async () => "submitted" } },
+      root,
+      join(root, "store"),
+      {
+        routeDir: join(root, "routes"),
+        delegationToolsOf(context) {
+          if (context.sessionID === "delegator") return ["graph_declare", "graph_wait"];
+          if (context.sessionID === "all-four") {
+            return ["graph_declare", "graph_wait", "graph_status", "graph_control", "graph_audit"];
+          }
+          if (context.sessionID === "throws") throw new Error("grant unavailable");
+          return undefined;
+        },
+      },
+    );
+    channels.push(channel);
+    const delegator = channel.issue("delegator", "coordinator");
+    const allFour = channel.issue("all-four", "coordinator");
+    const leaf = channel.issue("leaf", "coordinator--leaf");
+    const broken = channel.issue("throws", "coordinator");
+
+    await expect(invokeGraphWorkerChannel(delegator, "graph_declare", {})).resolves.toContain('"tool":"graph_declare"');
+    await expect(invokeGraphWorkerChannel(delegator, "graph_wait", {})).resolves.toContain('"tool":"graph_wait"');
+    await expect(invokeGraphWorkerChannel(delegator, "graph_submit_outcome", {})).resolves.toBe("submitted");
+    for (const name of ["graph_status", "graph_control", "graph_audit"]) {
+      await expect(invokeGraphWorkerChannel(delegator, name, {})).rejects.toThrow("403");
+    }
+    // graph_audit stays outside the delegation vocabulary even if a resolver names it.
+    for (const name of ["graph_declare", "graph_wait", "graph_status", "graph_control"]) {
+      await expect(invokeGraphWorkerChannel(allFour, name, {})).resolves.toContain(`"tool":"${name}"`);
+    }
+    await expect(invokeGraphWorkerChannel(allFour, "graph_audit", {})).rejects.toThrow("403");
+
+    // No grant (or a throwing resolver) defaults to the strict delivery-only face.
+    for (const grant of [leaf, broken]) {
+      for (const name of ["graph_declare", "graph_wait", "graph_status", "graph_control", "graph_audit"]) {
+        await expect(invokeGraphWorkerChannel(grant, name, {})).rejects.toThrow("403");
+      }
+      await expect(invokeGraphWorkerChannel(grant, "graph_submit_outcome", {})).resolves.toBe("submitted");
+    }
+    expect(executed.sort()).toEqual([
+      "graph_control:all-four",
+      "graph_declare:all-four",
+      "graph_declare:delegator",
+      "graph_status:all-four",
+      "graph_wait:all-four",
+      "graph_wait:delegator",
+    ]);
+  });
+
+  it("refuses a granted delegation name when the channel holds no definition for it", async () => {
+    const root = mkdtempSync(join(tmpdir(), "worker-delegation-missing-"));
+    roots.push(root);
+    const channel = await openGraphWorkerChannel(
+      { graph_submit_outcome: { description: "submit", args: {}, execute: async () => "submitted" } },
+      root,
+      join(root, "store"),
+      {
+        routeDir: join(root, "routes"),
+        delegationToolsOf: () => ["graph_declare", "graph_wait"],
+      },
+    );
+    channels.push(channel);
+    const grant = channel.issue("delegator", "coordinator");
+    await expect(invokeGraphWorkerChannel(grant, "graph_declare", {})).rejects.toThrow("403");
+    await expect(invokeGraphWorkerChannel(grant, "graph_wait", {})).rejects.toThrow("403");
   });
 });

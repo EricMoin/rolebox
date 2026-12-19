@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { GraphStore, isWorkerChannelSessionId } from "../store/graph-store.ts";
-import { isGraphToolName, type GraphToolName } from "../host/tool-binding.ts";
+import { WORKER_DELEGATION_GRAPH_TOOLS, isGraphToolName, type GraphToolName } from "../host/tool-binding.ts";
 import { z } from "zod";
 import type {
   CanonicalToolDef,
@@ -19,39 +19,42 @@ export interface WorkerChannelGrant {
 }
 
 /**
- * THE GRAPH FACE THIS REMOTE CHANNEL EXPOSES to the worker process it serves.
+ * THE BASELINE GRAPH FACE THIS REMOTE CHANNEL EXPOSES to the worker process it
+ * serves.
  *
- * The list is the channel's own access decision (`allowedTools` below), the set
- * the Pi worker process registers as model-facing tools
- * (`src/platform/adapters/pi/execution/graph-worker.ts`) AND the host's own per-call
- * worker boundary ({@link WORKER_GRANTED_GRAPH_TOOLS},
- * `src/graph/host/tool-binding.ts`), so the face a worker process is HANDED, the
- * face the channel SERVES and the face the host ENFORCES are one and the same
+ * The list is the channel's own baseline access decision (`allowedTools`
+ * below), the set the Pi worker process always registers as model-facing graph
+ * tools (`src/platform/adapters/pi/execution/graph-worker.ts`) AND the host's
+ * own per-call worker boundary ({@link WORKER_GRANTED_GRAPH_TOOLS},
+ * `src/graph/host/tool-binding.ts`), so the baseline face a worker process is
+ * HANDED, the face the channel SERVES and the face the host ENFORCES are one
  * declaration and cannot drift apart. Typed by the closed vocabulary
  * ({@link GraphToolName}), so a misspelled or renamed entry is a compile error
  * rather than a 403 a worker only discovers at runtime.
  *
- * THE FACE IS THE DELIVERY CHANNEL ALONE, because that is the whole contract a
- * dispatched worker holds: the attempt credential it was handed, the prompt it
- * was dispatched with, and its input view. It settles its node by SUBMITTING AN
- * OUTCOME — `graph_submit_outcome` — and nothing else of the graph face.
- * `graph_status` and `graph_audit` read the authoritative store, which
- * {@link WORKER_GRANTED_GRAPH_TOOLS}' boundary reserves to the
- * declaring/operating principal, and the worker's input view IS its information
- * boundary: a worker that could read the store would bypass the very view the
- * dispatch derived for it, learning the runs, nodes and effects it was never
- * given. A forwarded `graph_status` or `graph_audit` is therefore refused BY
- * NAME through the channel's existing refusal path (403, "This worker channel
- * does not expose that tool"), fail-closed, with no tool body run and no store
- * read — the same call the host refuses to the same worker in process with
- * `worker-tool-forbidden`. Widening this list would hand a worker the readers
- * the boundary withholds; the two faces are kept in step, never allowed to
- * drift.
+ * THE BASELINE IS THE DELIVERY CHANNEL ALONE, because that is the whole
+ * contract a dispatched worker holds by default: the attempt credential it was
+ * handed, the prompt it was dispatched with, and its input view. It settles its
+ * node by SUBMITTING AN OUTCOME — `graph_submit_outcome`. A host whose worker
+ * role owns direct private subagents may additionally authorize the shared
+ * downward delegation set through {@link GraphWorkerChannelOptions.delegationToolsOf};
+ * the channel serves those names only for the calling worker grant that names
+ * them, while `graph_audit` and every other graph tool stay outside both faces.
+ * `graph_status` and `graph_audit` read the authoritative store, which the
+ * boundary reserves to the declaring/operating principal, and the worker's
+ * input view IS its information boundary: a worker that could read the store
+ * would bypass the very view the dispatch derived for it, learning the runs,
+ * nodes and effects it was never given. A forwarded non-granted `graph_status`
+ * or `graph_audit` is therefore refused BY NAME through the channel's existing
+ * refusal path (403, "This worker channel does not expose that tool"),
+ * fail-closed, with no tool body run and no store read — the same call the host
+ * refuses to the same worker in process with `worker-tool-forbidden`.
  */
 export const WORKER_CHANNEL_GRAPH_TOOLS: readonly GraphToolName[] = Object.freeze([
   "graph_submit_outcome",
 ]);
 const allowedTools: ReadonlySet<GraphToolName> = new Set(WORKER_CHANNEL_GRAPH_TOOLS);
+const delegationToolNames: ReadonlySet<string> = new Set(WORKER_DELEGATION_GRAPH_TOOLS);
 const tokenDigest = (token: string) => createHash("sha256").update(token).digest("hex");
 const MAX_REQUEST_BYTES = 1024 * 1024;
 
@@ -150,6 +153,29 @@ export interface GraphWorkerChannelOptions {
   /** Directory the per-session `<sessionId>.channel.json` route files land in. */
   routeDir: string;
   resolveTool?(name: string, context: CanonicalToolContext): CanonicalToolDef | undefined;
+  /**
+   * Host-authorized downward delegation tools for the calling worker. The
+   * channel serves these in addition to {@link WORKER_CHANNEL_GRAPH_TOOLS}
+   * only when this resolver names them; it fails closed (no tools) when the
+   * resolver is absent, throws, or returns an entry outside the shared
+   * delegation vocabulary. `graph_audit` is never delegation and stays refused.
+   */
+  delegationToolsOf?(context: CanonicalToolContext): readonly GraphToolName[] | undefined;
+}
+
+function channelDelegationTools(
+  resolve: GraphWorkerChannelOptions["delegationToolsOf"],
+  context: CanonicalToolContext,
+): readonly GraphToolName[] {
+  if (resolve === undefined) return [];
+  try {
+    const resolved = resolve(context);
+    if (!Array.isArray(resolved)) return [];
+    return resolved.filter((name): name is GraphToolName =>
+      typeof name === "string" && delegationToolNames.has(name));
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -233,8 +259,11 @@ export async function openGraphWorkerChannel<T extends Record<string, CanonicalT
         messageID: "worker-channel", abort: controller.signal,
         metadata() { }, async ask() { throw new Error("Worker channel cannot approve permissions"); },
       };
+      const delegationTools = channelDelegationTools(options.delegationToolsOf, context);
       const tool = isGraphToolName(envelope.tool)
-        ? allowedTools.has(envelope.tool) ? workerChannelToolOf(tools, envelope.tool) : undefined
+        ? allowedTools.has(envelope.tool) || delegationTools.includes(envelope.tool)
+          ? workerChannelToolOf(tools, envelope.tool)
+          : undefined
         : envelope.tool.startsWith("graph_") ? undefined : options?.resolveTool?.(envelope.tool, context);
       if (!tool) { reply(403, { error: "This worker channel does not expose that tool" }); return; }
       const result = await invokeWorkerChannelTool(tool, envelope.args, context);

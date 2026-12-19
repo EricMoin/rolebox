@@ -6,7 +6,7 @@ import { COMPUTER_TOOL_NAMES, roleGrantsComputerTool } from "../loader/computer-
 import { BROWSE_TOOL_NAMES, roleGrantsBrowseTool } from "../loader/browse-grants.ts";
 import { MEMORY_TOOL_NAMES } from "../memory/tool-policy.ts";
 import { buildGraphWorkerToolGrantBlock } from "./graph-worker.ts";
-import { isWorkerTaskTool, type WorkerToolPresentation } from "../graph/domain/worker-tools.ts";
+import { isWorkerTaskTool, type GraphToolName, type WorkerToolPresentation } from "../graph/domain/worker-tools.ts";
 import type { MemoryConfig } from "../memory/types.ts";
 import type { Logger, ILogObj } from "../logger.ts";
 
@@ -23,6 +23,7 @@ export interface ProcessSystemPromptWorkerTools {
   readonly inheritedTools?: readonly string[];
   readonly presentation?: WorkerToolPresentation;
   readonly proxies: readonly { readonly name: string }[];
+  readonly delegationTools?: readonly GraphToolName[];
 }
 
 export interface ProcessSystemPromptInput {
@@ -36,8 +37,13 @@ export interface ProcessSystemPromptInput {
   /** Resolved per-worker tool face; absent for ordinary child sessions. */
   readonly workerTools?: ProcessSystemPromptWorkerTools;
   readonly workerToolAllowed?: (name: string) => boolean;
+  /** True for a spawned durable-team member child process. */
+  readonly teamMember?: boolean;
   readonly log: Logger<ILogObj>;
 }
+
+const TEAM_MEMBER_INSTRUCTIONS =
+  "You are a durable team member session. Use team_send_event to publish every answer, task claim, completion or handoff to the team; your final assistant text is private. Use team_status to inspect team events and tasks and team_list_roles to list top-level roles. Team creation, membership changes and team resume are owned by the creator's top-level session and are not available in this session.";
 
 function defaultWorkerToolAllowed(name: string, tools: ProcessSystemPromptWorkerTools): boolean {
   if (name === "graph_submit_outcome") return true;
@@ -61,7 +67,12 @@ export function buildProcessSystemPrompt(input: ProcessSystemPromptInput): strin
     ? agentConfig.graphWorkerSystemPrompt ?? systemPrompt ?? agentConfig.systemPrompt
     : systemPrompt ?? agentConfig.systemPrompt;
   let effectivePrompt = workerTools
-    ? rolePrompt + "\n\n" + buildGraphWorkerToolGrantBlock(workerTools.grants, workerTools.presentation, workerTools.baseline)
+    ? rolePrompt + "\n\n" + buildGraphWorkerToolGrantBlock(
+      workerTools.grants,
+      workerTools.presentation,
+      workerTools.baseline,
+      workerTools.delegationTools ?? [],
+    )
     : rolePrompt;
   if (workerTools) {
     const allowed = (name: string) => input.workerToolAllowed
@@ -106,6 +117,9 @@ export function buildProcessSystemPrompt(input: ProcessSystemPromptInput): strin
       block = buildMemoryContext(options);
     }
     if (block) effectivePrompt += "\n\n" + block;
+  }
+  if (input.teamMember) {
+    effectivePrompt += "\n\n" + TEAM_MEMBER_INSTRUCTIONS;
   }
   return effectivePrompt;
 }

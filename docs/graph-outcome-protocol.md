@@ -1043,8 +1043,8 @@ What a worker actually gets depends on the host:
 
 | Host | Worker-facing tools |
 | --- | --- |
-| pi | Native worker tools and `graph_submit_outcome`, with the latter delivered through a loopback channel to its owning host process |
-| dsh | Standard and Workbench expose `graph_submit_outcome`, `graph_worker_tools` and the worker role's available `tool_preload` tools. Workers discover other permitted tools from the declaring session's preset. |
+| pi | Granted native/proxy tools under native, discover or code presentation, `graph_submit_outcome`, presentation capability tools (`graph_worker_tools`, and `graph_worker_code` in code mode) and host-granted downward delegation graph tools (`graph_declare`, `graph_wait`, `graph_status`, `graph_control`) for roles with direct private subagents. Graph calls travel through a loopback channel to the owning host process; code/discovery broker calls use the per-call Pi `ctx.executeTool` pipeline. |
+| dsh | Standard and Workbench expose `graph_submit_outcome`, `graph_worker_tools` and the worker role's available `tool_preload` tools; other presets with explicit presentation also expose `graph_worker_code` and granted host tools. A worker role with direct private subagents receives scoped downward delegation graph tools. Workers discover other permitted tools from the declaring session's preset. |
 
 Worker grants, discovery and code invocation are described in [Worker tools](worker-tools.md).
 
