@@ -329,4 +329,91 @@ describe("createRecoveryReportAccumulator report and sweep log", () => {
     accumulator.recordSettledRecoveryStop("first", "loop-exhausted");
     expect(accumulator.report([]).stopped).toHaveLength(2);
   });
+
+  it("caps every logged sweep array while keeping the full report intact", () => {
+    const COUNT = 25;
+    const accumulator = createRecoveryReportAccumulator();
+    for (let i = 0; i < COUNT; i++) {
+      accumulator.recordGraphResult(`started-${i}`, result("started", {
+        state: state({ planRevision: `rev-${i}` }),
+      }));
+      accumulator.recordGraphResult(`resumed-${i}`, result("resumed", {
+        state: state({ phase: "executing" }),
+      }));
+      accumulator.recordGraphResult(`reexecuted-${i}`, result("resumed", {
+        reexecuted: { runId: `r2-${i}`, runSeq: 2, fromRunId: `r1-${i}`, planRevision: "rev-1" },
+      }));
+      accumulator.recordGraphResult(`divergence-${i}`, result("resumed", {
+        divergences: [{ ...DIVERGENCE, effectId: `dispatch:effect-${i}` }],
+      }));
+      accumulator.recordGraphFailure(`refused-${i}`, new Error("boom"));
+      accumulator.recordEffectRefusal({
+        graphId: `effect-${i}`,
+        code: "credential-missing",
+        path: "$.x",
+        message: "missing",
+      });
+      accumulator.recordCompleted(`completed-${i}`, `a-${i}`, "accepted");
+      accumulator.recordAwaiting({ ...AWAITING, graphId: `awaiting-${i}`, attemptId: `a-${i}` });
+      accumulator.recordControlled(`controlled-${i}`, "cancel");
+      accumulator.recordSettledRecoveryStop(`stopped-${i}`, "loop-exhausted");
+      accumulator.recordFailedAttempt(`failed-${i}`, "work", `a-${i}`, "failure");
+      accumulator.recordControlDeliveries(`control-${i}`, {
+        graphId: `control-${i}`,
+        entries: [{ ...CANCEL_ENTRY, graphId: `control-${i}`, attemptId: `a-${i}` }],
+        blocked: `blocked-${i}`,
+      });
+      accumulator.recordUnconfirmed([{ ...UNCONFIRMED, graphId: `unconfirmed-${i}`, attemptId: `a-${i}` }]);
+    }
+
+    const report = accumulator.report([]);
+    const sweep = accumulator.sweepLog()!;
+    const reportArrays: Record<keyof typeof sweep.fields, readonly unknown[]> = {
+      started: report.started,
+      resumed: report.resumed,
+      reexecuted: report.reexecuted,
+      refused: report.refused,
+      effectRefusals: report.effectRefusals,
+      divergences: report.divergences,
+      completed: report.completed,
+      awaiting: report.awaitingCompletion,
+      controlled: report.controlled,
+      stopped: report.stopped,
+      failedAttempts: report.failedAttempts,
+      cancellations: report.cancellations,
+      cancelBlocked: report.cancelBlocked,
+      unconfirmed: report.unconfirmedExecutions,
+    };
+    const expected: Record<keyof typeof sweep.fields, readonly string[]> = {
+      started: report.started,
+      resumed: report.resumed,
+      reexecuted: report.reexecuted,
+      refused: report.refused,
+      effectRefusals: report.effectRefusals.map((entry) => `${entry.graphId}:${entry.code}`),
+      divergences: report.divergences.map((entry) =>
+        `${entry.graphId}:${entry.effectId}:${entry.local}->${entry.host}`),
+      completed: report.completed,
+      awaiting: report.awaitingCompletion.map((entry) =>
+        `${entry.graphId}:${entry.attemptId}:${entry.status}`),
+      controlled: report.controlled,
+      stopped: report.stopped,
+      failedAttempts: report.failedAttempts,
+      cancellations: report.cancellations.map((entry) =>
+        `${entry.graphId}:${entry.attemptId}:${entry.state}`),
+      cancelBlocked: report.cancelBlocked,
+      unconfirmed: report.unconfirmedExecutions.map((entry) =>
+        `${entry.graphId}:${entry.attemptId}:${entry.state}`),
+    };
+
+    for (const [key, full] of Object.entries(expected) as Array<
+      [keyof typeof sweep.fields, readonly string[]]
+    >) {
+      expect(full.length, key).toBeGreaterThan(20);
+      expect(reportArrays[key], key).toHaveLength(full.length);
+      const logged = sweep.fields[key];
+      expect(logged, key).toHaveLength(21);
+      expect(logged.slice(0, 20), key).toEqual(full.slice(0, 20));
+      expect(logged[20], key).toBe(`... (${full.length - 20} more)`);
+    }
+  });
 });

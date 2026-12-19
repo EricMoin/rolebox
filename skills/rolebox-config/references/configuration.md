@@ -26,9 +26,12 @@ trimmed before use. Pi session reads resolve `<harness-home>/sessions`
 
 Pi also enforces these host-side limits:
 
-- `resources_discover` receives the deduplicated union of every registered
-  role/subagent skill directory. A role with two distinct skills exposes both
-  directories; a later skill registration never overwrites an earlier one.
+- `resources_discover` receives the deduplicated union of registered
+  role/subagent skill directories. Each skill `name` is assigned to its first
+  occurrence in role/subagent traversal order, so another directory exposing
+  the same skill name does not emit a second path (Pi treats duplicate names as
+  collisions and skips them). A role with two distinct skill names exposes
+  both directories; each unique skill directory is returned once.
 - `session_*` tools validate the model-controlled `session_id`: non-empty,
   at most 200 characters, characters `[A-Za-z0-9._-]` only, not `.`/`..`, no
   `..` substring, no trailing `.`, no Windows reserved device name

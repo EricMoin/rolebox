@@ -24,7 +24,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readdirSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -382,6 +382,65 @@ describe("Pi hook pipeline — custom hooks", () => {
       });
     } finally {
       delete (globalThis as Record<string, unknown>).__piHookFired;
+      await pipeline.dispose();
+    }
+  });
+
+  it("resolves a custom hook module relative to the role directory instead of the pipeline dir", async () => {
+    const roleDir = join(tmpDir, "roles", "probe-role");
+    const pipelineDir = join(tmpDir, "workspace");
+    mkdirSync(join(roleDir, "hooks"), { recursive: true });
+    mkdirSync(pipelineDir, { recursive: true });
+    writeFileSync(
+      join(roleDir, "hooks", "probe.mjs"),
+      [
+        `export const onEvent = (ctx, input) => {`,
+        `  globalThis.__piRoleRelativeHookFired = { type: input.type, sessionID: ctx.sessionID };`,
+        `};`,
+      ].join("\n"),
+    );
+
+    const role = makeRole({
+      directory: roleDir,
+      config: {
+        name: "Probe Role",
+        description: "A role whose hook lives under its own directory",
+        prompt: "You are a test role.",
+        hooks: {
+          custom: [
+            {
+              name: "probe-hook",
+              events: ["event"],
+              module: "./hooks/probe.mjs",
+            },
+          ],
+        },
+      },
+    });
+
+    const bridge = new PiEventBridge();
+    const pipeline = await buildPipeline({
+      bridge,
+      client: makeSessionClient(),
+      roles: [role],
+      roleFunctionsMap: new Map(),
+      dispatch: makeDispatchManager().manager,
+      dir: pipelineDir,
+    });
+
+    try {
+      (globalThis as Record<string, unknown>).__piRoleRelativeHookFired = undefined;
+      await bridge.emit({
+        type: "session.idle",
+        rawType: "agent_end",
+        properties: { sessionID: "sess-role-hook" },
+      });
+      expect((globalThis as Record<string, unknown>).__piRoleRelativeHookFired).toEqual({
+        type: "session.idle",
+        sessionID: "sess-role-hook",
+      });
+    } finally {
+      delete (globalThis as Record<string, unknown>).__piRoleRelativeHookFired;
       await pipeline.dispose();
     }
   });

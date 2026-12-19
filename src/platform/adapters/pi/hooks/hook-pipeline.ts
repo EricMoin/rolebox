@@ -179,7 +179,9 @@ export async function createPiHookPipeline(
       const hookConfigs = role.config.hooks?.custom;
       if (hookConfigs && hookConfigs.length > 0) {
         for (const hook of hookConfigs) {
-          await customHooks.register(hook, dir);
+          // Hook module paths are role-relative (`hooks/probe.mjs`), so resolve
+          // them against the declaring role's directory, not the workspace cwd.
+          await customHooks.register(hook, role.directory ?? dir);
           log.debug("Registered custom hook for role", {
             role: role.id,
             hook: hook.name,

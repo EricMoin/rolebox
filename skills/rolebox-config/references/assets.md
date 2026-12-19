@@ -133,7 +133,12 @@ characters, with no path separators, `..`, leading `.`, whitespace, control or
 NUL characters. Resolved function, skill and reference files must keep their
 real path inside the corresponding root; uncontained symlink targets (including
 a `functions/` or `skills/` directory symlinked outside) are warned about and
-skipped. The sole skill-resolution exception is the rolebox-managed packaged
+skipped. Role-local skills declared by a subagent are looked up under the
+subagent's own directory (falling back to its parent role directory) but are
+contained by the top-level role directory, so a subagent skill may symlink to a
+sibling skill inside the same top-level role; links escaping the top-level role
+directory are still rejected. Global skills remain contained by the global
+skills directory. The sole skill-resolution exception is the rolebox-managed packaged
 built-in skill directory link described under Skills above (exact built-in name,
 direct target at the packaged source directory, and realpath verification);
 ordinary and non-built-in skills receive no exception. Reference files must

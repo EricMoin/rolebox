@@ -28,11 +28,12 @@ function buildCandidates(
   name: string,
   roleDir: string,
   globalSkillsDir: string,
+  containmentRoot: string,
 ): Candidate[] {
   const roleSkillsDir = join(roleDir, "skills");
   return [
-    { scope: SkillScope.Rolebox, pattern: skillDirPath(roleSkillsDir, name), root: roleDir },
-    { scope: SkillScope.Rolebox, pattern: skillFilePath(roleSkillsDir, name), root: roleDir },
+    { scope: SkillScope.Rolebox, pattern: skillDirPath(roleSkillsDir, name), root: containmentRoot },
+    { scope: SkillScope.Rolebox, pattern: skillFilePath(roleSkillsDir, name), root: containmentRoot },
     { scope: SkillScope.Global, pattern: skillDirPath(globalSkillsDir, name), root: globalSkillsDir },
     { scope: SkillScope.Global, pattern: skillFilePath(globalSkillsDir, name), root: globalSkillsDir },
   ];
@@ -57,11 +58,18 @@ async function isContainedSkillFile(rootDir: string, filePath: string): Promise<
  * For each skill name the four candidate locations are checked in priority
  * order. The first existing file wins. Skills that cannot be found in any
  * location are logged at info and skipped (no error is thrown).
+ *
+ * Role-local candidates are located relative to `roleDir` but contained by
+ * `containmentRoot` (defaults to `roleDir`). Subagents pass their top-level
+ * role directory so a subagent skill may link to a sibling skill inside the
+ * same role, while links escaping that directory are still rejected. Global
+ * candidates remain contained by `globalSkillsDir`.
  */
 export async function resolveSkills(
   skillNames: string[],
   roleDir: string,
   globalSkillsDir: string,
+  containmentRoot: string = roleDir,
 ): Promise<ResolvedSkill[]> {
   if (skillNames.length === 0) return [];
 
@@ -75,7 +83,10 @@ export async function resolveSkills(
       continue;
     }
     seenNames.add(name);
-    candidateTasks.push({ name, candidates: buildCandidates(name, roleDir, globalSkillsDir) });
+    candidateTasks.push({
+      name,
+      candidates: buildCandidates(name, roleDir, globalSkillsDir, containmentRoot),
+    });
   }
   if (candidateTasks.length === 0) return [];
 

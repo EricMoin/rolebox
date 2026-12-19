@@ -29,6 +29,19 @@ import { describeFinishedAttempt } from "./outcome-host-diagnostics.ts";
 
 const sweepLog = createLogger("graph:host");
 
+/** Maximum entries logged per string-array field in the boot sweep log. */
+const SWEEP_LOG_ARRAY_LIMIT = 20;
+
+/**
+ * Cap a logged sweep array with an explicit remainder marker while leaving the
+ * full recovery report untouched. Arrays within the cap keep their identity.
+ */
+function capSweepLogArray(values: readonly string[]): readonly string[] {
+  if (values.length <= SWEEP_LOG_ARRAY_LIMIT) return values;
+  const remaining = values.length - SWEEP_LOG_ARRAY_LIMIT;
+  return [...values.slice(0, SWEEP_LOG_ARRAY_LIMIT), `... (${remaining} more)`];
+}
+
 /** The event and fields the boot sweep logs once its per-graph loop finished. */
 export interface RecoverySweepLog {
   readonly event: "sweep.attention" | "sweep.summary";
@@ -197,12 +210,14 @@ export function createRecoveryReportAccumulator(): RecoveryReportAccumulator {
       return {
         event: attention ? "sweep.attention" : "sweep.summary",
         fields: {
-          started,
-          resumed,
-          reexecuted,
-          refused,
-          effectRefusals: effectRefusals.map((refusal) => refusal.graphId + ":" + refusal.code),
-          divergences: divergences.map(
+          started: capSweepLogArray(started),
+          resumed: capSweepLogArray(resumed),
+          reexecuted: capSweepLogArray(reexecuted),
+          refused: capSweepLogArray(refused),
+          effectRefusals: capSweepLogArray(
+            effectRefusals.map((refusal) => refusal.graphId + ":" + refusal.code),
+          ),
+          divergences: capSweepLogArray(divergences.map(
             (divergence) =>
               divergence.graphId +
               ":" +
@@ -211,21 +226,21 @@ export function createRecoveryReportAccumulator(): RecoveryReportAccumulator {
               divergence.local +
               "->" +
               divergence.host,
-          ),
-          completed,
-          awaiting: awaiting.map(
+          )),
+          completed: capSweepLogArray(completed),
+          awaiting: capSweepLogArray(awaiting.map(
             (entry) => entry.graphId + ":" + entry.attemptId + ":" + entry.status,
-          ),
-          controlled,
-          stopped: stopped(),
-          failedAttempts,
-          cancellations: cancellations.map(
+          )),
+          controlled: capSweepLogArray(controlled),
+          stopped: capSweepLogArray(stopped()),
+          failedAttempts: capSweepLogArray(failedAttempts),
+          cancellations: capSweepLogArray(cancellations.map(
             (entry) => entry.graphId + ":" + entry.attemptId + ":" + entry.state,
-          ),
-          cancelBlocked,
-          unconfirmed: unconfirmed.map(
+          )),
+          cancelBlocked: capSweepLogArray(cancelBlocked),
+          unconfirmed: capSweepLogArray(unconfirmed.map(
             (entry) => entry.graphId + ":" + entry.attemptId + ":" + entry.state,
-          ),
+          )),
         },
       };
     },

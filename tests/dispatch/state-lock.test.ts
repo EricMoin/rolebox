@@ -3,6 +3,9 @@ import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "no
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { acquireStateLock, StaleLockTimeoutMs, HeartbeatIntervalMs } from "../../src/dispatch/concurrency/state-lock.ts";
+import { configureLogging } from "../../src/log/index.ts";
+import { createMemorySink } from "../../src/log/sinks/memory.ts";
+import { beginLogTest, endLogTest } from "../helpers/log.ts";
 
 const dirs: string[] = [];
 
@@ -262,6 +265,70 @@ describe("acquireStateLock", () => {
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("logs normal contention and reclaim at info while keeping acquisition failures at warn", () => {
+    const logState = beginLogTest();
+    try {
+      const memory = createMemorySink({ capacity: 64 });
+      configureLogging({ sinks: [memory], level: "debug" });
+
+      const path = makePath();
+      writeFileSync(
+        path + ".lock",
+        JSON.stringify({ pid: process.pid, startedAt: Date.now(), lastHeartbeat: Date.now() }),
+        "utf-8",
+      );
+      const contended = acquireStateLock(path);
+      expect(contended.ok).toBe(false);
+
+      const deadPath = makePath();
+      writeFileSync(
+        deadPath + ".lock",
+        JSON.stringify({ pid: 99999, startedAt: Date.now(), lastHeartbeat: Date.now() }),
+        "utf-8",
+      );
+      const reclaimed = acquireStateLock(deadPath);
+      expect(reclaimed.ok).toBe(true);
+      reclaimed.release();
+
+      const stalePath = makePath();
+      writeFileSync(
+        stalePath + ".lock",
+        JSON.stringify({
+          pid: 99998,
+          startedAt: Date.now() - StaleLockTimeoutMs - 10_000,
+          lastHeartbeat: Date.now() - StaleLockTimeoutMs - 10_000,
+        }),
+        "utf-8",
+      );
+      const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+        const err = new Error("EPERM: operation not permitted") as NodeJS.ErrnoException;
+        err.code = "EPERM";
+        throw err;
+      });
+      try {
+        const stale = acquireStateLock(stalePath);
+        expect(stale.ok).toBe(true);
+        stale.release();
+      } finally {
+        killSpy.mockRestore();
+      }
+
+      const failed = acquireStateLock(join(makePath() + "-missing", "state.json"));
+      expect(failed.ok).toBe(false);
+
+      const records = memory.records().filter((record) => record.channel === "state-lock");
+      expect(records.some((record) => record.level === "warn" && record.message.includes("Lock contention"))).toBe(false);
+      expect(records.some((record) => record.level === "warn" && record.message.includes("Reclaiming lock"))).toBe(false);
+      expect(records.some((record) => record.level === "warn" && record.message.includes("Stale unverifiable lock"))).toBe(false);
+      expect(records.some((record) => record.level === "info" && record.message.includes("Lock contention"))).toBe(true);
+      expect(records.some((record) => record.level === "info" && record.message.includes("Reclaiming lock"))).toBe(true);
+      expect(records.some((record) => record.level === "info" && record.message.includes("Stale unverifiable lock"))).toBe(true);
+      expect(records.some((record) => record.level === "warn" && record.message === "State lock acquisition failed")).toBe(true);
+    } finally {
+      endLogTest(logState);
     }
   });
 

@@ -207,4 +207,59 @@ describe("resolveAllRoles subagent name, depth and directory containment", () =>
     const child = resolved.subagents[0]!;
     expect(child.functions.some(fn => fn.name === "secret")).toBe(false);
   });
+
+  it.skipIf(process.platform === "win32")("allows a subagent skill symlink to a sibling skill inside the top-level role directory", async () => {
+    const { roleboxDir, ctx } = setup();
+    const roleDir = join(roleboxDir, "parent");
+    const skillDir = join(roleDir, "skills", "shared");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\ndescription: shared\n---\nbody",
+      "utf-8",
+    );
+    const subagentSkills = join(roleDir, "subagents", "role-creator", "skills");
+    mkdirSync(subagentSkills, { recursive: true });
+    symlinkSync(join("..", "..", "..", "skills", "shared"), join(subagentSkills, "shared"), "dir");
+    writeRoleFile(roleboxDir, "parent", { name: "Parent", prompt: "parent" });
+    const parent = role("Parent", {
+      subagents: [{
+        name: "Role Creator",
+        description: "Child",
+        prompt: "child",
+        skills: ["shared"],
+      }],
+    });
+
+    const [resolved] = await resolveAllRoles(new Map([["parent", parent]]), ctx);
+    const child = resolved.subagents[0]!;
+    expect(child.skills.map(skill => skill.name)).toEqual(["shared"]);
+  });
+
+  it.skipIf(process.platform === "win32")("rejects a subagent skill symlink escaping the top-level role directory", async () => {
+    const { root, roleboxDir, ctx } = setup();
+    const roleDir = join(roleboxDir, "parent");
+    const outside = join(root, "outside-skill");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(
+      join(outside, "SKILL.md"),
+      "---\ndescription: outside\n---\nbody",
+      "utf-8",
+    );
+    const subagentSkills = join(roleDir, "subagents", "child", "skills");
+    mkdirSync(subagentSkills, { recursive: true });
+    symlinkSync(outside, join(subagentSkills, "escaped"), "dir");
+    writeRoleFile(roleboxDir, "parent", { name: "Parent", prompt: "parent" });
+    const parent = role("Parent", {
+      subagents: [{
+        name: "Child",
+        description: "Child",
+        prompt: "child",
+        skills: ["escaped"],
+      }],
+    });
+
+    const [resolved] = await resolveAllRoles(new Map([["parent", parent]]), ctx);
+    expect(resolved.subagents[0]!.skills).toEqual([]);
+  });
 });

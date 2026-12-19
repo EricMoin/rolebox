@@ -22,6 +22,7 @@ import { mergeNotificationConfigs } from "./config.ts";
 import {
   detectPlatform,
   preWarmCommandCache,
+  prewarmCommandsForPlatform,
 } from "./platform.ts";
 import { createChannels } from "./channels.ts";
 import type { NotificationChannel } from "./channels.ts";
@@ -72,15 +73,7 @@ export class NotificationManager {
     this.quietHours = new QuietHours(opts.globalConfig.quietHours);
 
     this.platform = detectPlatform();
-    preWarmCommandCache([
-      "terminal-notifier",
-      "osascript",
-      "notify-send",
-      "afplay",
-      "paplay",
-      "aplay",
-      "powershell",
-    ]).catch((err) => {
+    preWarmCommandCache(prewarmCommandsForPlatform(this.platform.os)).catch((err) => {
       log.warn("Failed to pre-warm command cache", { err });
     });
   }

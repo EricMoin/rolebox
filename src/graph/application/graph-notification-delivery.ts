@@ -67,7 +67,11 @@ export class GraphNotifications {
   }
 
   private write<T>(work: () => T): T {
-    return this.store.transaction(work);
+    // BEGIN IMMEDIATE takes the write lock before the callback's first read.
+    // A deferred transaction that reads and then writes must promote its
+    // shared lock, which SQLite rejects immediately without waiting on
+    // busy_timeout while another process holds the write lock.
+    return this.store.transaction(work, "immediate");
   }
 
   private capture(graphIds: readonly string[], listedOrigins = false): boolean {

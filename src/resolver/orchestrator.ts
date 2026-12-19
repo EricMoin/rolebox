@@ -27,6 +27,8 @@ interface ResolveAgentBundleInput {
   skillNames: string[];
   roleDir: string;
   globalSkillsDir: string;
+  /** Role-local skill containment root; defaults to `roleDir`. */
+  containmentRoot?: string;
   enabledFunctionNames: string[];
   globalFunctionsDir: string;
   builtinDir: string;
@@ -84,6 +86,7 @@ async function resolveAgentBundle(
     skillNames,
     roleDir,
     globalSkillsDir,
+    containmentRoot,
     enabledFunctionNames,
     globalFunctionsDir,
     builtinDir,
@@ -93,7 +96,7 @@ async function resolveAgentBundle(
   } = input;
 
   const skills = skillNames.length > 0
-    ? await resolveSkills(skillNames, roleDir, globalSkillsDir)
+    ? await resolveSkills(skillNames, roleDir, globalSkillsDir, containmentRoot ?? roleDir)
     : [];
 
   const functions = enabledFunctionNames.length > 0
@@ -119,6 +122,7 @@ async function resolveSubagents(
   depth: number,
   roleId: string,
   roleDir: string,
+  containmentRoot: string,
   ctx: ResolveContext,
   roleReferences: ResolvedReference[],
   inheritedParent: RoleConfig | SubAgentConfig,
@@ -178,6 +182,7 @@ async function resolveSubagents(
         skillNames: saAllSkillNames,
         roleDir: saRoleDir,
         globalSkillsDir: ctx.globalSkillsDir,
+        containmentRoot,
         enabledFunctionNames: saEnabledFunctions,
         globalFunctionsDir,
         builtinDir: ctx.builtinDir,
@@ -192,10 +197,11 @@ async function resolveSubagents(
         ? await resolveSubagents(
             childId,
             saConfig.subagents,
-            depth + 1,
-            roleId,
-            saRoleDir,
-            ctx,
+             depth + 1,
+             roleId,
+             saRoleDir,
+             containmentRoot,
+             ctx,
             saReferences,
             saConfig,
             functionsOut,
@@ -311,6 +317,7 @@ export async function resolveAllRoles(
             config.subagents,
             0,
             roleId,
+            roleDir,
             roleDir,
             ctx,
             roleReferences,

@@ -610,4 +610,51 @@ describe("skill resolver path containment", () => {
     const result = await resolveSkills(["external-skill"], roleDir, globalDir);
     expect(result).toEqual([]);
   });
+
+  it.skipIf(process.platform === "win32")("allows a subagent skill symlink to a sibling skill inside the top-level role directory", async () => {
+    const root = tmpDir();
+    const roleDir = join(root, "role");
+    const subagentDir = join(roleDir, "subagents", "child");
+    const globalDir = join(root, "global");
+    mkdirSync(join(roleDir, "skills", "shared"), { recursive: true });
+    writeFileSync(
+      join(roleDir, "skills", "shared", "SKILL.md"),
+      "---\ndescription: shared\n---\nbody",
+      "utf-8",
+    );
+    mkdirSync(join(subagentDir, "skills"), { recursive: true });
+    mkdirSync(globalDir, { recursive: true });
+    symlinkSync(
+      join("..", "..", "..", "skills", "shared"),
+      join(subagentDir, "skills", "shared"),
+      "dir",
+    );
+
+    const result = await resolveSkills(["shared"], subagentDir, globalDir, roleDir);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.name).toBe("shared");
+    expect(result[0]!.filePath).toBe(
+      join(subagentDir, "skills", "shared", "SKILL.md"),
+    );
+  });
+
+  it.skipIf(process.platform === "win32")("still rejects a subagent skill symlink escaping the top-level role directory", async () => {
+    const root = tmpDir();
+    const roleDir = join(root, "role");
+    const subagentDir = join(roleDir, "subagents", "child");
+    const globalDir = join(root, "global");
+    const outside = join(root, "outside-skills");
+    mkdirSync(join(subagentDir, "skills"), { recursive: true });
+    mkdirSync(globalDir, { recursive: true });
+    mkdirSync(join(outside, "escaped"), { recursive: true });
+    writeFileSync(
+      join(outside, "escaped", "SKILL.md"),
+      "---\ndescription: outside\n---\nbody",
+      "utf-8",
+    );
+    symlinkSync(join(outside, "escaped"), join(subagentDir, "skills", "escaped"), "dir");
+
+    const result = await resolveSkills(["escaped"], subagentDir, globalDir, roleDir);
+    expect(result).toEqual([]);
+  });
 });

@@ -502,12 +502,19 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // surfaces every directory; getSkillPaths() returns their unique union
     // (de-duplication is by path value across all agents).
 
+    // Pi treats two skill directories that expose the same skill name as a
+    // collision and skips that name. Assign each skill name to its first
+    // occurrence in role/subagent traversal order so every role's directory
+    // list still covers unique skills without re-emitting duplicate names.
     let skillPathRegistrations = 0;
+    const registeredSkillNames = new Set<string>();
     const registerAgentSkillPaths = (
       agentId: string,
       skills: ResolvedSkill[],
     ): void => {
       for (const skill of skills) {
+        if (registeredSkillNames.has(skill.name)) continue;
+        registeredSkillNames.add(skill.name);
         registrar.registerSkillPath(agentId, dirname(skill.filePath));
         skillPathRegistrations++;
       }

@@ -44,6 +44,9 @@ import initExtension, { getPiNotificationManager } from "../../../src/entries/pi
 //   {workspace}/rolebox/engineer/skills/security-check/SKILL.md ← second role-local skill
 //   {workspace}/rolebox/doctor/role.yaml          opencode_skills: [shared-tools]
 //                                                 subagents: [assistant w/ assistant-kit]
+//   {workspace}/rolebox/reviewer-a/role.yaml      skills: [shared-duplicate, reviewer-a-kit]
+//   {workspace}/rolebox/reviewer-b/role.yaml      skills: [shared-duplicate, reviewer-b-kit]
+//   {workspace}/rolebox/reviewer-{a,b}/skills/shared-duplicate/SKILL.md ← duplicate name, distinct directories
 //   {workspace}/pi-agent/skills/shared-tools/SKILL.md      ← global skill
 //   {workspace}/pi-agent/skills/assistant-kit/SKILL.md     ← subagent global skill
 
@@ -72,6 +75,26 @@ subagents:
       You are a test assistant.
     opencode_skills:
       - assistant-kit
+`;
+
+const REVIEWER_A_ROLE_YAML = `\
+name: Reviewer A
+description: Test role sharing a skill name with another role
+prompt: |
+  You are test reviewer A.
+skills:
+  - shared-duplicate
+  - reviewer-a-kit
+`;
+
+const REVIEWER_B_ROLE_YAML = `\
+name: Reviewer B
+description: Test role sharing a skill name with another role
+prompt: |
+  You are test reviewer B.
+skills:
+  - shared-duplicate
+  - reviewer-b-kit
 `;
 
 function writeSkillMarkdown(filePath: string, description: string): void {
@@ -164,6 +187,25 @@ beforeAll(async () => {
   const doctorDir = join(roleboxDir, "doctor");
   mkdirSync(doctorDir, { recursive: true });
   writeFileSync(join(doctorDir, "role.yaml"), DOCTOR_ROLE_YAML, "utf-8");
+
+  // ── reviewer-a / reviewer-b — same skill name in distinct dirs ───────
+  for (const [roleId, roleYaml, uniqueSkill] of [
+    ["reviewer-a", REVIEWER_A_ROLE_YAML, "reviewer-a-kit"],
+    ["reviewer-b", REVIEWER_B_ROLE_YAML, "reviewer-b-kit"],
+  ] as const) {
+    const reviewerDir = join(roleboxDir, roleId);
+    mkdirSync(join(reviewerDir, "skills", "shared-duplicate"), { recursive: true });
+    mkdirSync(join(reviewerDir, "skills", uniqueSkill), { recursive: true });
+    writeFileSync(join(reviewerDir, "role.yaml"), roleYaml, "utf-8");
+    writeSkillMarkdown(
+      join(reviewerDir, "skills", "shared-duplicate", "SKILL.md"),
+      `Shared duplicate skill for ${roleId}`,
+    );
+    writeSkillMarkdown(
+      join(reviewerDir, "skills", uniqueSkill, "SKILL.md"),
+      `Unique skill ${uniqueSkill}`,
+    );
+  }
 
   // ── global skills directory ──────────────────────────────────────────
   for (const skill of ["shared-tools", "assistant-kit"]) {
@@ -330,6 +372,44 @@ describe("pi-extension skill path registration", () => {
     expect(skillPaths.filter((p) => p === codeReviewDir)).toHaveLength(1);
     expect(skillPaths.filter((p) => p === securityCheckDir)).toHaveLength(1);
     // No duplicate entries across all agents either.
+    expect(new Set(skillPaths).size).toBe(skillPaths.length);
+  });
+
+  it("returns only one path for a skill name exposed by two roles in different directories", async () => {
+    const skillPaths = await discoverSkillPaths();
+    const reviewerA = join(
+      workspace,
+      "rolebox",
+      "reviewer-a",
+      "skills",
+      "shared-duplicate",
+    );
+    const reviewerB = join(
+      workspace,
+      "rolebox",
+      "reviewer-b",
+      "skills",
+      "shared-duplicate",
+    );
+    expect([reviewerA, reviewerB].filter((path) => skillPaths.includes(path))).toHaveLength(1);
+    expect(skillPaths).toContain(
+      join(workspace, "rolebox", "reviewer-a", "skills", "reviewer-a-kit"),
+    );
+    expect(skillPaths).toContain(
+      join(workspace, "rolebox", "reviewer-b", "skills", "reviewer-b-kit"),
+    );
+    expect(skillPaths).toContain(
+      join(workspace, "rolebox", "engineer", "skills", "code-review"),
+    );
+    expect(skillPaths).toContain(
+      join(workspace, "rolebox", "engineer", "skills", "security-check"),
+    );
+    expect(skillPaths).toContain(
+      join(workspace, "pi-agent", "skills", "shared-tools"),
+    );
+    expect(skillPaths).toContain(
+      join(workspace, "pi-agent", "skills", "assistant-kit"),
+    );
     expect(new Set(skillPaths).size).toBe(skillPaths.length);
   });
 

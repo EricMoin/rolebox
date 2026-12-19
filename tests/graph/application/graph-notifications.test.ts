@@ -589,6 +589,34 @@ describe("notification capture work", () => {
     expect(delivered).toHaveLength(1);
     expect(delivered[0]).toMatchObject({ kind: "attention", graphId: "flow", nodeId: "work" });
   });
+
+  it("runs notification writes in immediate transactions", async () => {
+    const delivered: GraphNotification[] = [];
+    const f = fixture(async (notification) => {
+      delivered.push(notification);
+      return true;
+    });
+    await f.declare();
+    f.app.host.confirmExecution(f.requests[0]!.effect, { executionId: "worker" });
+    await f.app.notifications!.flush();
+    const store = GraphStore.openFile(f.storeRoot); closers.push(store);
+    store.run(
+      `INSERT INTO ${GRAPH_STORE_TABLES.executionObservations} VALUES ('worker', 'completed', 'Finished', ?)`,
+      f.clock(),
+    );
+    const transaction = vi.spyOn(GraphStore.prototype, "transaction");
+    let modes: Array<unknown> = [];
+    try {
+      await f.app.notifications!.flush();
+      modes = transaction.mock.calls.map((call) => call[1]);
+    } finally {
+      transaction.mockRestore();
+    }
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ graphId: "flow", kind: "attention", nodeId: "work" });
+    expect(modes.length).toBeGreaterThan(0);
+    expect(modes.every((mode) => mode === "immediate")).toBe(true);
+  });
 });
 
 describe("graph-notifications lifecycle", () => {

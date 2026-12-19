@@ -6,6 +6,9 @@ import { RoleMode } from "../../src/constants.ts";
 import type { ResolvedRole, ResolvedSubAgent } from "../../src/types.ts";
 import { useDispatchTestHarness } from "../helpers/dispatch.ts";
 import { createMockClient } from "./helpers.ts";
+import { configureLogging } from "../../src/log/index.ts";
+import { createMemorySink } from "../../src/log/sinks/memory.ts";
+import { beginLogTest, endLogTest } from "../helpers/log.ts";
 
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -191,6 +194,30 @@ describe("createDispatchManager primary-role selection", () => {
       maxCostPerRequest: 0.5,
       budgetSampleIntervalMs: 1000,
     });
+  });
+
+  it("logs the multiple-primary selection notice at debug without a warning", async () => {
+    const logState = beginLogTest();
+    try {
+      const memory = createMemorySink({ capacity: 64 });
+      configureLogging({ sinks: [memory], level: "debug" });
+      const manager = await createManager([
+        makeNoConfigPrimary("ai-designer"),
+        makeConfigBearingPrimary("emperor"),
+      ]);
+      expect(manager.getConfig().materializeTimeoutMs).toBe(2147483647);
+      const records = memory.records().filter((record) => record.channel === "dispatch-factory");
+      expect(records.some((record) => record.level === "warn")).toBe(false);
+      expect(
+        records.some(
+          (record) =>
+            record.level === "debug" &&
+            record.message.includes("multiple roles declare mode: primary"),
+        ),
+      ).toBe(true);
+    } finally {
+      endLogTest(logState);
+    }
   });
 
 });

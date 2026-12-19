@@ -53,7 +53,7 @@ export async function findCommand(name: string): Promise<string | null> {
     commandCache.set(name, trimmed);
     return trimmed;
   } catch (err) {
-    logger.warn(`command not found: "${name}"`, { err });
+    logger.debug(`command not found: "${name}"`, { err });
     commandCache.set(name, null);
     return null;
   }
@@ -65,6 +65,26 @@ export async function commandExists(name: string): Promise<boolean> {
 
 export async function preWarmCommandCache(names: string[]): Promise<void> {
   await Promise.allSettled(names.map((n) => findCommand(n)));
+}
+
+/**
+ * Commands worth probing for the given platform. Probing only the commands
+ * the current platform can actually invoke avoids logging missing commands
+ * from other operating systems at every notification startup.
+ */
+export function prewarmCommandsForPlatform(
+  platform: PlatformInfo["os"] = detectPlatform().os,
+): string[] {
+  switch (platform) {
+    case "darwin":
+      return ["terminal-notifier", "osascript", "afplay"];
+    case "linux":
+      return ["notify-send", "paplay", "aplay"];
+    case "win32":
+      return ["powershell"];
+    case "unknown":
+      return [];
+  }
 }
 
 // ── Platform Defaults ────────────────────────────────────────────────

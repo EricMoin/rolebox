@@ -264,12 +264,12 @@ function acquireInternal(statePath: string): LockResult {
     if (alive === true) {
       // Never steal a lock from a live process — heartbeats keep active
       // long-running hosts fresh, and age alone is not proof of abandonment.
-      log.warn(`Lock contention: "${statePath}" held by live pid ${existing.pid}`);
+      log.info(`Lock contention: "${statePath}" held by live pid ${existing.pid}`);
       return denied(existing.pid);
     }
 
     if (alive === false) {
-      log.warn(`Reclaiming lock held by dead pid ${existing.pid}: "${statePath}"`);
+      log.info(`Reclaiming lock held by dead pid ${existing.pid}: "${statePath}"`);
       const outcome = reclaimLock(lp, (current) =>
         current === null || (sameLock(current, existing!) && pidAlive(current.pid) === false));
       if (outcome === "busy") return denied(existing.pid);
@@ -278,7 +278,7 @@ function acquireInternal(statePath: string): LockResult {
 
     const lastSeen = existing.lastHeartbeat;
     if (Date.now() - lastSeen > StaleLockTimeoutMs) {
-      log.warn(`Stale unverifiable lock reclaimed: "${statePath}" held by pid ${existing.pid} for >${StaleLockTimeoutMs}ms`);
+      log.info(`Stale unverifiable lock reclaimed: "${statePath}" held by pid ${existing.pid} for >${StaleLockTimeoutMs}ms`);
       const outcome = reclaimLock(lp, (current) =>
         current === null || (sameLock(current, existing!) &&
           pidAlive(current.pid) === null &&
@@ -287,12 +287,12 @@ function acquireInternal(statePath: string): LockResult {
       continue;
     }
 
-    log.warn(`Lock contention: "${statePath}" held by pid ${existing.pid} since ${new Date(existing.startedAt).toISOString()}`);
+    log.info(`Lock contention: "${statePath}" held by pid ${existing.pid} since ${new Date(existing.startedAt).toISOString()}`);
     return denied(existing.pid);
   }
 
   const remaining = readLockData(lp);
-  log.warn(`Lock contention after reclaim attempt: "${statePath}"${remaining ? ` held by pid ${remaining.pid}` : ""}`);
+  log.info(`Lock contention after reclaim attempt: "${statePath}"${remaining ? ` held by pid ${remaining.pid}` : ""}`);
   return denied(remaining?.pid);
 }
 

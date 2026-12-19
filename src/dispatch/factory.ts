@@ -209,7 +209,7 @@ export async function createDispatchManager(
       effectivePrimaryRole = primaries[0];
     }
     if (primaries.length > 1) {
-      log.warn(
+      log.debug(
         `multiple roles declare mode: primary (${primaries.map((r) => r.id).join(", ")}); ` +
           `using "${effectivePrimaryRole?.id ?? "none"}" as the dispatch primary`,
       );

@@ -467,6 +467,8 @@ separately in the DSH entry.
 
 Pi runtime notes: the Pi system prompt no longer advertises withheld `loop_*` tools or
 `/stop-loop` (orchestration is graph-only; `/stop-loop` remains registered but unadvertised).
+Pi custom hook `module` paths resolve relative to each declaring role's own
+directory rather than the workspace working directory.
 Pi chat activation subscribes to both `message_start` and host `session_start`:
 for `startup`, `reload`, `resume` and `fork` it replays the session's last user
 message to restore function activation, while `reason: "new"` and ordinary live
@@ -964,6 +966,10 @@ at the next same-time boundary.
 Custom-command and webhook logs keep only the executable/URL without arguments,
 userinfo, query or fragment; toast failure logs contain the sender error code.
 `ROLEBOX_NOTIFICATIONS_ENABLED=false` or `0` disables the global configuration.
+Notification startup probes only commands supported by the current platform
+(`terminal-notifier`, `osascript`, `afplay` on macOS; `notify-send`, `paplay`,
+`aplay` on Linux; `powershell` on Windows), and a normally absent command is
+logged at debug level rather than as a warning.
 
 A role file declares the same schema under a `notifications:` wrapper in
 `role.yaml`; the loader validates and normalizes it with the same defaults and
