@@ -75,6 +75,23 @@ export interface ComputerToolSpec<Args extends z.ZodRawShape> {
 const CONTROL_SCHEMA = z.object({ dry_run: DRY_RUN_ARG, timeout_ms: TIMEOUT_ARG });
 const TARGET_SCHEMA = z.object({ session_id: SESSION_ARG, screenshot_id: SCREENSHOT_ARG });
 
+/**
+ * Results whose input action already completed successfully before an
+ * automatic observation timed out. A delayed observation failure must not let
+ * the outer timeout wrapper rewrite that completed action as a failed/timed-out
+ * action. Identity-based so results remain plain lossless JSON.
+ */
+const completedActionResults = new WeakSet<object>();
+
+export function markCompletedAction(result: ToolResult): ToolResult {
+  if (typeof result === "object" && result !== null) completedActionResults.add(result);
+  return result;
+}
+
+function isCompletedAction(result: ToolResult): boolean {
+  return typeof result === "object" && result !== null && completedActionResults.has(result);
+}
+
 export function defineComputerTool<Args extends z.ZodRawShape>(
   action: ActionName,
   spec: ComputerToolSpec<Args>,
@@ -118,7 +135,7 @@ export function defineComputerTool<Args extends z.ZodRawShape>(
         const result = shouldQueue
           ? await target.queue.run(operation, controller.signal)
           : await operation();
-        if (timedOut) {
+        if (timedOut && !isCompletedAction(result)) {
           const detail = typeof result === "string" ? result : result.output;
           return {
             title: `${action} failed`,

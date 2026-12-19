@@ -51,7 +51,7 @@ describe("computer_record with inert native commands", () => {
     vi.spyOn(darwinComputerUse, "inputPlan").mockReturnValue(command(""));
     const start = structured(await h.tools.computer_record!.execute({ action: "start", window_id: 42 }, h.context));
     expect(start.metadata).toMatchObject({ state: "recording", action: "record", platform: "darwin" });
-    await h.tools.computer_type!.execute({ text: "private-input", window_id: 42 }, h.context);
+    await h.tools.computer_type!.execute({ text: "private-input", window_id: 42, observe: false }, h.context);
     const stopped = structured(await h.tools.computer_record!.execute({ action: "stop" }, h.context));
     expect(stopped.metadata).toMatchObject({ state: "stopped", step_count: 1, frame_count: 2 });
     expect(capture.mock.calls.every(([request]) => request.windowId === 42)).toBe(true);

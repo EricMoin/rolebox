@@ -384,7 +384,7 @@ describe("delivery config fail-closed behavior and unified state machine", () =>
     });
 
     const result = structured(await createComputerTools().computer_click!.execute(
-      { x: 50, y: 60, window_id: 42, delivery: "auto" },
+      { x: 50, y: 60, window_id: 42, delivery: "auto", observe: false },
       makeContext(makeWorktree()),
     ));
     expect(calls).toEqual(["background", "foreground"]);
@@ -410,7 +410,7 @@ describe("delivery config fail-closed behavior and unified state machine", () =>
     setPlatformForTest("darwin");
     process.env.ROLEBOX_COMPUTER_DELIVERY = "backgorund";
     const result = structured(await createComputerTools().computer_click!.execute(
-      { x: 10, y: 20 },
+      { x: 10, y: 20, observe: false },
       makeContext(makeWorktree()),
     ));
     expect(result.output).toContain("Error:");

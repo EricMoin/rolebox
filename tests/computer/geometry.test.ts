@@ -122,6 +122,39 @@ describe("screenshot coordinate mapping", () => {
     }
   });
 
+  it("looks up a remembered capture target and geometry with the same validation without mutating the registry", () => {
+    let time = 0;
+    const registry = new ComputerScreenshotRegistry(() => time, 2, 100);
+    const id = registry.remember(screenshot);
+    const looked = registry.lookup(id, owner);
+    expect(looked).toMatchObject({ target: { windowId: 42 }, geometry, width: 800, height: 400 });
+    expect(looked.virtualSessionId).toBeUndefined();
+    (looked.target as { windowId?: number }).windowId = 99;
+    (looked.geometry.bounds as { x: number }).x = 999;
+    expect(registry.lookup(id, owner)).toMatchObject({ target: { windowId: 42 }, geometry });
+
+    for (const other of [{ ...owner, sessionID: "other" }, { ...owner, worktree: "/other" }, { ...owner, platform: "win32" }]) {
+      expect(() => registry.lookup(id, other)).toThrow("another session");
+    }
+    const virtualId = registry.remember({ ...screenshot, virtualSessionId: "v1" });
+    expect(() => registry.lookup(virtualId, owner)).toThrow("belongs to a virtual display session");
+    expect(() => registry.lookup(id, { ...owner, virtualSessionId: "v1" })).toThrow("session_id must match");
+    expect(registry.lookup(virtualId, { ...owner, virtualSessionId: "v1" })).toMatchObject({
+      virtualSessionId: "v1",
+      target: { windowId: 42 },
+    });
+
+    const small = new ComputerScreenshotRegistry(() => time, 2, 100);
+    const first = small.remember(screenshot);
+    const second = small.remember(screenshot);
+    expect(small.lookup(first, owner).width).toBe(800);
+    expect(small.lookup(second, owner).width).toBe(800);
+    expect(() => small.map(first, { action: "move", x: 1, y: 1 }, owner)).not.toThrow();
+    time = 100;
+    expect(() => small.lookup(first, owner)).toThrow("expired");
+    expect(() => small.lookup(second, owner)).toThrow("expired");
+  });
+
   it("keeps stored geometry independent of a previously returned guard", () => {
     const registry = new ComputerScreenshotRegistry();
     const id = registry.remember(screenshot);
@@ -172,21 +205,21 @@ describe("screenshot geometry transport", () => {
       ["computer_scroll", { direction: "down", x: 600, y: 40 }],
       ["computer_drag", { from_x: 100, from_y: 40, to_x: 600, to_y: 40 }],
     ] as const) {
-      const result = await tools[name].execute({ ...args, screenshot_id }, ctx) as any;
+      const result = await tools[name].execute({ ...args, screenshot_id, observe: false }, ctx) as any;
       expect(result.output, result.output).not.toMatch(/^Error:/);
       expect(result.metadata).toMatchObject({ window_id: 42, screenshot_id });
       expect(received.at(-1)).toMatchObject({ captureGuard: { geometry, target: { windowId: 42 } } });
     }
     expect(received[0]).toMatchObject({ x: 100, y: 70 });
     const count = received.length;
-    const wrong = await tools.computer_click.execute({ screenshot_id, window_id: 43, x: 1, y: 1 }, ctx) as any;
+    const wrong = await tools.computer_click.execute({ screenshot_id, window_id: 43, x: 1, y: 1, observe: false }, ctx) as any;
     expect(wrong.output).toContain("must match");
     expect(received).toHaveLength(count);
     currentGeometry = { ...geometry, bounds: { ...geometry.bounds, x: 300 } };
-    const stale = await tools.computer_click.execute({ screenshot_id, x: 1, y: 1 }, ctx) as any;
+    const stale = await tools.computer_click.execute({ screenshot_id, x: 1, y: 1, observe: false }, ctx) as any;
     expect(stale.output).toContain("take a fresh screenshot");
     const fresh = await tools.computer_screenshot.execute({ window_id: 42 }, ctx) as any;
-    const moved = await tools.computer_click.execute({ screenshot_id: fresh.metadata.screenshot_id, x: 100, y: 100 }, ctx) as any;
+    const moved = await tools.computer_click.execute({ screenshot_id: fresh.metadata.screenshot_id, x: 100, y: 100, observe: false }, ctx) as any;
     expect(moved.metadata).toMatchObject({ x: 350, y: 100 });
   });
 
@@ -220,7 +253,7 @@ describe("screenshot geometry transport", () => {
     darwinComputerUse.inputPlan = request => { received.push(request); return command(""); };
     const tools = createComputerTools();
     const result = await tools.computer_screenshot.execute({ region: { x: 10.4, y: 20.6, w: 400.1, h: 199.8 } }, ctx) as any;
-    const clicked = await tools.computer_click.execute({ screenshot_id: result.metadata.screenshot_id, x: 100, y: 50 }, ctx) as any;
+    const clicked = await tools.computer_click.execute({ screenshot_id: result.metadata.screenshot_id, x: 100, y: 50, observe: false }, ctx) as any;
     expect(clicked.output).not.toMatch(/^Error:/);
     expect(received[0]).toMatchObject({ x: 110, y: 71, captureGuard: { target: { region: rounded.bounds }, geometry: rounded } });
   });

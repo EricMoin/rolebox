@@ -42,7 +42,7 @@ describe("permission recovery", () => {
     it(`returns an actionable permission denial for ${denial}`, async () => {
       setPlatformForTest("darwin");
       darwinComputerUse.inputPlan = () => ({ ...command(`console.error(${JSON.stringify(denial)}); process.exit(1)`), permissionHint: "OS grant instructions." });
-      const result = await createComputerTools().computer_click.execute({ x: 1, y: 2 }, context()) as any;
+      const result = await createComputerTools().computer_click.execute({ x: 1, y: 2, observe: false }, context()) as any;
       expect(result.metadata.error_code).toBe("permission_denied");
       expect(result.metadata.next_action).toEqual({ tool: "computer_permissions", args: { request: true } });
       expect(result.output).toContain("computer_permissions({request:true})");

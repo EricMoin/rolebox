@@ -81,13 +81,19 @@ roles additionally apply their rolebox tool restrictions per call.
    restart it when required, and probe again. Screen Recording is separate;
    inspect the separate screen-capture verdict, then inspect the image from `computer_screenshot`.
 3. Discover the target with `computer_windows` and `computer_displays`. Focus a
-   selected window with `computer_focus`, then take a fresh screenshot. Pass
-   its `window_id` on each input call when working with multiple windows.
+   selected window with `computer_focus` (which returns a fresh post-action
+   observation by default) or take a screenshot with `computer_screenshot`.
+   Pass its `window_id` on each input call when working with multiple windows.
 4. Pass its `screenshot_id` to a pointer tool and choose coordinates in image
    pixels. The tool maps them to the desktop and verifies the captured geometry.
    Use `dry_run: true` to inspect a command without executing it when useful.
-5. Perform one action and inspect a fresh screenshot to verify the result.
-   Scrolling, focus changes and dragging can invalidate earlier coordinates.
+5. Perform one action; by default it returns a fresh post-action screenshot of
+   the same target with the action result, so inspect that new image before
+   continuing. Scrolling, focus changes and dragging can invalidate earlier
+   coordinates. Pass `observe: false` for intermediate actions in a sequence
+   and `observe_wait_ms` when an asynchronous UI needs a short wait before the
+   observation; use `computer_screenshot` when you need to observe without
+   acting or re-read the UI.
 
 Host desktop operations are serialized within one host process. Each virtual
 display session has its own queue, so it does not serialize against the host
@@ -113,13 +119,13 @@ terminating the host cannot guarantee release.
 | `computer_screenshot` | `window_id?`, `region?`, `display?`, `path?`, `delivery?`, `session_id?` | Capture a PNG and return an image attachment (supports unoccluded background window capture and virtual sessions); `path?` is a PNG path inside the workspace (relative or absolute within the worktree; symlink components refused) |
 | `computer_record` | `action`, `window_id?`, `region?`, `display?`, `delivery?`, `session_id?`, `fps?`, `max_duration_ms?` | Start, inspect or stop an MP4 recording with a step timeline and local HTML replay (supports background window capture and virtual sessions) |
 | `computer_virtual` | `action`, `kind?`, `session_id?`, `width?`, `height?`, `host?`, `port?`, `password_env?`, `command?`, `args?` | Start, inspect, launch apps into (Xvfb), or stop isolated off-screen virtual display sessions (`xvfb` on Linux, `vnc` cross-platform) |
-| `computer_focus` | `window_id`, `session_id?` | Bring the selected window forward and verify focus, or report refusal |
-| `computer_click` | `x`, `y`, `button?`, `clicks?`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?` | Click at screen coordinates, image pixels with `screenshot_id`, background window, or virtual display |
-| `computer_move` | `x`, `y`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?` | Move the pointer without clicking |
-| `computer_type` | `text`, `window_id?`, `delivery?`, `session_id?` | Type text into the focused window, background window, or virtual display |
-| `computer_key` | `keys`, `window_id?`, `delivery?`, `session_id?` | Press modifiers followed by one final key |
-| `computer_scroll` | `direction`, `amount?`, `x?`, `y?`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?` | Scroll up/down/left/right by 1–100 wheel ticks, default 3; position requires both coordinates and is required with `screenshot_id` |
-| `computer_drag` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms?`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?` | Left-button drag between screen coordinates, image pixels with `screenshot_id`, background window (Windows), or virtual display over 100–5000 ms, default 500 ms |
+| `computer_focus` | `window_id`, `session_id?`, `observe?`, `observe_wait_ms?` | Bring the selected window forward and verify focus, or report refusal |
+| `computer_click` | `x`, `y`, `button?`, `clicks?`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?`, `observe?`, `observe_wait_ms?` | Click at screen coordinates, image pixels with `screenshot_id`, background window, or virtual display |
+| `computer_move` | `x`, `y`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?`, `observe?`, `observe_wait_ms?` | Move the pointer without clicking |
+| `computer_type` | `text`, `window_id?`, `delivery?`, `session_id?`, `observe?`, `observe_wait_ms?` | Type text into the focused window, background window, or virtual display |
+| `computer_key` | `keys`, `window_id?`, `delivery?`, `session_id?`, `observe?`, `observe_wait_ms?` | Press modifiers followed by one final key |
+| `computer_scroll` | `direction`, `amount?`, `x?`, `y?`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?`, `observe?`, `observe_wait_ms?` | Scroll up/down/left/right by 1–100 wheel ticks, default 3; position requires both coordinates and is required with `screenshot_id` |
+| `computer_drag` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms?`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?`, `observe?`, `observe_wait_ms?` | Left-button drag between screen coordinates, image pixels with `screenshot_id`, background window (Windows), or virtual display over 100–5000 ms, default 500 ms |
 
 ### Recording operations
 
@@ -160,11 +166,53 @@ restart the host after updating rolebox to load its schema.
 `["Return"]`. Exactly one non-modifier key comes last.
 The receiving application decides how far one scroll tick moves content.
 
+### Post-action observation
+
+All seven input tools — `computer_click`, `computer_move`, `computer_type`,
+`computer_key`, `computer_scroll`, `computer_drag` and `computer_focus` — accept
+two shared optional observation arguments:
+
+- `observe` (default `true`): after a successful non-dry-run action, capture a
+  fresh screenshot of the same target inside the same queue slot and append the
+  normal screenshot output (image line, saved path, coordinate notes and
+  `Screenshot ID: <new id>`) after the action text. The result keeps the action
+  title and action metadata, adds the PNG attachment, sets `metadata.observed`
+  to `true`, and places the full screenshot metadata — including the new
+  `screenshot_id`, path, origin, screen bounds, displays and pixel scales — at
+  `metadata.observation`. An input `screenshot_id` already present in action
+  metadata is preserved; the fresh ID lives at `metadata.observation.screenshot_id`.
+  Pass `observe: false` for intermediate actions in a sequence: it skips the
+  observation entirely and preserves the exact pre-observation action output,
+  metadata and attachments. `dry_run` never observes and never writes a file,
+  and a failed or refused action never attempts observation.
+- `observe_wait_ms` (integer **0 to 5000**, default **0**): an abortable wait
+  after the action finishes and before the observation is captured, for
+  asynchronous UIs that update after the input completes.
+
+Observation target derivation: an explicit `window_id` wins; otherwise a
+supplied `screenshot_id` reuses its stored capture target — window, region
+bounds or display — and virtual session; otherwise the host captures its default
+screen and a virtual session captures its full display. Virtual sessions use
+the same backend and session. For host window targets, `background` or `auto`
+delivery is preserved on the observation where supported; non-window
+observations never receive background delivery.
+
+If the action succeeded but automatic observation fails or times out, the
+action result stays successful (no `metadata.error` or `metadata.timed_out` on
+the action). The text explains that the action completed, gives the
+observation failure cause, and states that the action must not be repeated;
+`metadata.observed` is `false` and `metadata.observation` carries the failed
+observation metadata. Inspect the current UI with `computer_screenshot` or
+another observation capability instead of replaying the action. Use
+`computer_screenshot` whenever you need to observe without acting or re-read the
+UI after an observation was disabled or failed.
+
 ### Multiple windows
 
-All six input tools accept `window_id` on macOS, Windows and Linux X11. Use
-an ID returned by `computer_windows`; each call brings that window forward and
-verifies focus before sending input. Focus and input share one helper command
+All seven input tools (including `computer_focus`) accept `window_id` on macOS,
+Windows and Linux X11. Use an ID returned by `computer_windows`; each call
+brings that window forward and verifies focus before sending input. Focus and
+input share one helper command
 and one desktop queue slot. A missing, ambiguous or refused target stops the
 operation. No window selection is remembered: omitting `window_id` preserves
 the current-focus behavior, so repeat the ID on each targeted call.
@@ -184,14 +232,16 @@ virtual off-screen display** (`computer_virtual` + `session_id`):
 
 ### Background delivery (no host mouse/focus hijacking)
 
-All six input tools and `computer_screenshot` accept `delivery`:
+All six delivery-capable input tools (`computer_click`, `computer_move`,
+`computer_type`, `computer_key`, `computer_scroll`, `computer_drag`) and
+`computer_screenshot` accept `delivery`:
 
 - `"foreground"` (default unless configured otherwise): focuses `window_id` and
   sends standard desktop events.
 - `"background"`: strict no-hijack mode targeting `window_id` (or a window
   `screenshot_id`) without moving the host mouse or raising the window. Applies
   equally to `computer_screenshot` (which refuses without `window_id`) and all
-  six input tools. Refuses cleanly (`metadata.background_unsupported: true`)
+  six delivery input tools. Refuses cleanly (`metadata.background_unsupported: true`)
   when the OS or target control cannot handle the operation in the background —
   never silently hijacks the host mouse.
 - `"auto"`: attempts `"background"` first and explicitly falls back to
@@ -199,7 +249,9 @@ All six input tools and `computer_screenshot` accept `delivery`:
   target control (`kind: "background_unsupported"`). Never falls back on invalid
   arguments, OS permission denials, or stale screenshot geometry guards. Reports
   `effective_delivery`, `fell_back`, and `fallback_reason` in both output and
-  metadata.
+  metadata. Automatic post-action observation preserves `background` or `auto`
+  delivery for host window targets; non-window observations use foreground
+  capture and never send background delivery.
 
 Set a default delivery mode via `computerDelivery` in
 `~/.config/rolebox/config.yaml` or `<workspace>/.rolebox/config.json`, or via
@@ -265,7 +317,13 @@ OS grants or the current target.
 
 Normal `computer_type` results report the character count without repeating the
 text. Its **dry-run command contains the text in plaintext**, so do not dry-run
-secrets.
+secrets. Input-tool dry runs perform no observation capture and no
+`observe_wait_ms` wait.
+
+Successful input-tool results may now contain an action plus its post-action
+observation: the output combines both parts and the single PNG attachment is the
+observation. Failed automatic observation leaves the action result successful
+with `metadata.observed: false`; see [Post-action observation](#post-action-observation).
 
 ## Screenshots and coordinates
 

@@ -239,7 +239,7 @@ const MEMORY_WORKER_INSTRUCTIONS = "Workers receive native schemas for their aut
 
 const COMPUTER_WORKER_INSTRUCTIONS = "When a task needs desktop observation or interaction, use the specific available computer_* tools: " +
   "computer_screenshot for observation, computer_windows and computer_focus for targeting, " +
-  "and the required input tools such as computer_click or computer_type. Use computer_status and computer_permissions " +
+  "and the required input tools such as computer_click or computer_type. Successful input tools capture a fresh post-action observation screenshot by default; pass observe:false to skip it for intermediate actions, use observe_wait_ms for asynchronous UIs, and do not repeat an action whose automatic observation failed. Use computer_status and computer_permissions " +
   "when available to diagnose failures and request missing OS permissions. Inheritance cannot enable unregistered tools, " +
   "override a denied capability, or grant OS permission.";
 

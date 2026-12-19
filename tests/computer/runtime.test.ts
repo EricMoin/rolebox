@@ -173,7 +173,7 @@ describe("desktop tool contract", () => {
     const ctx = context();
     for (const [name, args] of Object.entries(inputs)) {
       for (const window_id of [42, 43, undefined]) {
-        const result = await tools[name].execute({ ...args, window_id }, ctx) as any;
+        const result = await tools[name].execute({ ...args, window_id, observe: false }, ctx) as any;
         expect(result.metadata.window_id).toBe(window_id);
         expect(received.at(-1)).toMatchObject({ action: name.slice("computer_".length), windowId: window_id });
       }
@@ -194,7 +194,7 @@ describe("desktop tool contract", () => {
       `);
     };
     const tool = createComputerTools().computer_type;
-    const results = await Promise.all([42, 43].map(window_id => tool.execute({ window_id, text: "example" }, ctx)));
+    const results = await Promise.all([42, 43].map(window_id => tool.execute({ window_id, text: "example", observe: false }, ctx)));
     expect(results.every(result => typeof result !== "string" && !result.output.startsWith("Error:"))).toBe(true);
     expect(readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual([
       ["focus", 42], ["input", 42], ["focus", 43], ["input", 43],
@@ -204,7 +204,7 @@ describe("desktop tool contract", () => {
   it("reports the requested window when targeted input fails", async () => {
     setPlatformForTest("darwin");
     darwinComputerUse.inputPlan = () => command("process.stderr.write('window does not exist'); process.exit(3)");
-    const result = await createComputerTools().computer_type.execute({ window_id: 42, text: "example" }, context()) as any;
+    const result = await createComputerTools().computer_type.execute({ window_id: 42, text: "example", observe: false }, context()) as any;
     expect(result.output).toContain("Error:");
     expect(result.output).toContain("window does not exist");
     expect(result.metadata.window_id).toBe(42);
@@ -214,7 +214,7 @@ describe("desktop tool contract", () => {
   it("retains release failure diagnostics when the tool deadline expires", async () => {
     setPlatformForTest("darwin");
     darwinComputerUse.inputPlan = () => ({ ...command("setTimeout(() => {}, 10000)"), cleanupPlan: command("process.exit(7)") });
-    const result = await createComputerTools().computer_drag.execute({ from_x: 0, from_y: 0, to_x: 2, to_y: 2, timeout_ms: 100 }, context()) as any;
+    const result = await createComputerTools().computer_drag.execute({ from_x: 0, from_y: 0, to_x: 2, to_y: 2, timeout_ms: 100, observe: false }, context()) as any;
     expect(result.metadata.timed_out).toBe(true);
     expect(result.output).toContain("Mouse release could not be confirmed");
   });

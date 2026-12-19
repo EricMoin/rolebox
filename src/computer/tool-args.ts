@@ -30,3 +30,21 @@ export const REQUEST_ARG = z
   .describe(
     "Request currently missing macOS Accessibility and Screen Recording permissions, then probe again. Requests require user approval and may require restarting the host; false/omitted only probes. Other systems expose diagnostics without an OS prompt.",
   );
+
+export const OBSERVE_ARG = z
+  .boolean()
+  .optional()
+  .describe("Capture a fresh screenshot of the same target after this input succeeds and fold it into the result (default true). Pass false for intermediate actions in a sequence to skip the automatic observation.");
+
+export const OBSERVE_WAIT_MS_ARG = z
+  .number()
+  .int()
+  .min(0)
+  .max(5_000)
+  .optional()
+  .describe("Abortable wait in milliseconds (0-5000, default 0) after the action finishes and before the automatic observation screenshot is captured; useful for asynchronous UIs.");
+
+export const OBSERVATION_ARGS = {
+  observe: OBSERVE_ARG,
+  observe_wait_ms: OBSERVE_WAIT_MS_ARG,
+} as const;

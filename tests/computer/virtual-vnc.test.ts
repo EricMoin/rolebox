@@ -292,22 +292,22 @@ describe("computer_virtual VNC/RFB off-screen sessions", () => {
     const screenshotId = shot.metadata!.screenshot_id as string;
 
     // screenshot_id auto-resolves virtual session_id
-    const clicked = structured(await tools.computer_click!.execute({ screenshot_id: screenshotId, x: 25, y: 15, button: "left", clicks: 1 }, ctx));
+    const clicked = structured(await tools.computer_click!.execute({ screenshot_id: screenshotId, x: 25, y: 15, button: "left", clicks: 1, observe: false }, ctx));
     expect(clicked.metadata).toMatchObject({ driver: "vnc", session_id: sessionId, effective_delivery: "virtual" });
     expect(server.pointers).toContainEqual({ mask: 1, x: 25, y: 15 });
 
-    await tools.computer_move!.execute({ session_id: sessionId, x: 40, y: 30 }, ctx);
-    await tools.computer_scroll!.execute({ session_id: sessionId, direction: "down", amount: 2 }, ctx);
+    await tools.computer_move!.execute({ session_id: sessionId, x: 40, y: 30, observe: false }, ctx);
+    await tools.computer_scroll!.execute({ session_id: sessionId, direction: "down", amount: 2, observe: false }, ctx);
     expect(server.pointers).toContainEqual({ mask: 1 << 4, x: 40, y: 30 });
 
-    await tools.computer_drag!.execute({ session_id: sessionId, from_x: 5, from_y: 5, to_x: 35, to_y: 25, duration_ms: 100 }, ctx);
+    await tools.computer_drag!.execute({ session_id: sessionId, from_x: 5, from_y: 5, to_x: 35, to_y: 25, duration_ms: 100, observe: false }, ctx);
     expect(server.pointers).toContainEqual({ mask: 1, x: 35, y: 25 });
 
-    await tools.computer_type!.execute({ session_id: sessionId, text: "Ab\n" }, ctx);
+    await tools.computer_type!.execute({ session_id: sessionId, text: "Ab\n", observe: false }, ctx);
     expect(server.keys).toContainEqual({ down: true, keysym: 0x41 });
     expect(server.keys).toContainEqual({ down: true, keysym: 0xff0d });
 
-    await tools.computer_key!.execute({ session_id: sessionId, keys: ["ctrl", "c"] }, ctx);
+    await tools.computer_key!.execute({ session_id: sessionId, keys: ["ctrl", "c"], observe: false }, ctx);
     expect(server.keys).toContainEqual({ down: true, keysym: 0xffe3 });
     expect(server.keys).toContainEqual({ down: true, keysym: 0x63 });
 
@@ -319,7 +319,7 @@ describe("computer_virtual VNC/RFB off-screen sessions", () => {
     expect(readFirstPngPixel(resizedPng)).toEqual([0x22, 0x88, 0xcc, 0xff]);
 
     // Old screenshot_id must now be rejected as stale!
-    const staleClick = structured(await tools.computer_click!.execute({ screenshot_id: screenshotId, x: 10, y: 10 }, ctx));
+    const staleClick = structured(await tools.computer_click!.execute({ screenshot_id: screenshotId, x: 10, y: 10, observe: false }, ctx));
     expect(staleClick.output).toContain("screenshot geometry changed");
 
     // Eager validation in computer_record rejects window_id on VNC session at start time!
@@ -329,6 +329,72 @@ describe("computer_virtual VNC/RFB off-screen sessions", () => {
 
     const stopped = structured(await tools.computer_virtual!.execute({ action: "stop", session_id: sessionId }, ctx));
     expect(stopped.metadata).toMatchObject({ session_id: sessionId, open: false });
+  });
+
+  it("automatically observes VNC actions with a fresh screenshot and rejects host window_id before observation", async () => {
+    const server = createMockRfbServer({ width: 80, height: 60 });
+    servers.push(server);
+    const manager = new ComputerVirtualSessionManager({ vncTransport: server.transport });
+    managers.push(manager);
+    const worktree = makeWorktree();
+    const ctx = makeContext(worktree);
+    const tools = createComputerTools({ virtualSessions: manager });
+
+    const started = structured(await tools.computer_virtual!.execute(
+      { action: "start", kind: "vnc", host: "127.0.0.1", port: 5901, name: "observed-vnc" },
+      ctx,
+    ));
+    const sessionId = started.metadata!.session_id as string;
+
+    const clicked = structured(await tools.computer_click!.execute(
+      { session_id: sessionId, x: 20, y: 10, button: "left", clicks: 1 },
+      ctx,
+    ));
+    expect(clicked.title).toBe("click");
+    expect(clicked.output).toContain("(vnc:");
+    expect(clicked.output).toContain("[image: image/png,");
+    expect(clicked.metadata).toMatchObject({
+      driver: "vnc",
+      action: "click",
+      session_id: sessionId,
+      effective_delivery: "virtual",
+      observed: true,
+    });
+    const observation = clicked.metadata!.observation as Record<string, any>;
+    expect(observation).toMatchObject({
+      driver: "vnc",
+      action: "screenshot",
+      session_id: sessionId,
+      effective_delivery: "virtual",
+      width: 80,
+      height: 60,
+      target: { default: true },
+      screenshot_id: expect.any(String),
+    });
+    expect(clicked.attachments).toHaveLength(1);
+    expect(server.pointers).toContainEqual({ mask: 1, x: 20, y: 10 });
+
+    const rejected = structured(await tools.computer_click!.execute(
+      { session_id: sessionId, window_id: 12, x: 5, y: 5 },
+      ctx,
+    ));
+    expect(rejected.output).toContain("do not accept host window_id");
+    expect(rejected.metadata).not.toHaveProperty("observed");
+    expect(rejected.attachments).toBeUndefined();
+
+    const chained = structured(await tools.computer_click!.execute(
+      { screenshot_id: observation.screenshot_id, x: 10, y: 5, button: "left", clicks: 1 },
+      ctx,
+    ));
+    expect(chained.output).not.toMatch(/^Error:/);
+    expect(chained.metadata).toMatchObject({
+      session_id: sessionId,
+      screenshot_id: observation.screenshot_id,
+      observed: true,
+    });
+    expect(server.pointers).toContainEqual({ mask: 1, x: 10, y: 5 });
+
+    await tools.computer_virtual!.execute({ action: "stop", session_id: sessionId }, ctx);
   });
 
   it("authenticates via password_env only (never accepts plaintext password) and validates arguments strictly", async () => {

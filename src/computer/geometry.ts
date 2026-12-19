@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { ComputerCaptureGeometry, ComputerCaptureGuard, ComputerInputRequest } from "../platform/system/types.ts";
+import type { ComputerCaptureGeometry, ComputerCaptureGuard, ComputerCaptureRequest, ComputerInputRequest } from "../platform/system/types.ts";
 
 export const COMPUTER_DISPLAY_SCHEMA = z.object({
   id: z.number().int().nonnegative(),
@@ -33,6 +33,14 @@ interface Screenshot extends ScreenshotOwner, ComputerCaptureGuard {
   readonly height: number;
 }
 
+export interface RememberedScreenshot {
+  readonly target: Omit<ComputerCaptureRequest, "path">;
+  readonly geometry: ComputerCaptureGeometry;
+  readonly width: number;
+  readonly height: number;
+  readonly virtualSessionId?: string;
+}
+
 type PointerRequest = Extract<ComputerInputRequest, { action: "click" | "move" | "scroll" | "drag" }>;
 
 export class ComputerScreenshotRegistry {
@@ -58,10 +66,31 @@ export class ComputerScreenshotRegistry {
     return screenshot.virtualSessionId;
   }
 
-  map(id: string, request: PointerRequest, owner: ScreenshotOwner): PointerRequest {
-    this.prune();
-    const screenshot = this.screenshots.get(id)?.screenshot;
-    if (screenshot === undefined || screenshot.sessionID !== owner.sessionID || screenshot.worktree !== owner.worktree || screenshot.platform !== owner.platform) {
+  /**
+   * Validated read-only lookup of a remembered screenshot's capture target and
+   * geometry. It applies the same owner, expiry and virtual-session scope rules
+   * as `map()` without modifying the stored entry or re-registering it.
+   */
+  lookup(id: string, owner: ScreenshotOwner): RememberedScreenshot {
+    const screenshot = this.validated(id, owner, false);
+    return structuredClone({
+      target: screenshot.target,
+      geometry: screenshot.geometry,
+      width: screenshot.width,
+      height: screenshot.height,
+      ...(screenshot.virtualSessionId === undefined ? {} : { virtualSessionId: screenshot.virtualSessionId }),
+    });
+  }
+
+  private validated(id: string, owner: ScreenshotOwner, prune = true): Screenshot {
+    if (prune) this.prune();
+    const entry = this.screenshots.get(id);
+    const screenshot = entry?.screenshot;
+    if (
+      entry === undefined || screenshot === undefined
+      || this.now() - entry.created >= this.maxAgeMs
+      || screenshot.sessionID !== owner.sessionID || screenshot.worktree !== owner.worktree || screenshot.platform !== owner.platform
+    ) {
       throw new Error("screenshot_id is unknown, expired or belongs to another session; take a fresh screenshot");
     }
     if (owner.virtualSessionId !== undefined && owner.virtualSessionId !== screenshot.virtualSessionId) {
@@ -70,6 +99,11 @@ export class ComputerScreenshotRegistry {
     if (owner.virtualSessionId === undefined && screenshot.virtualSessionId !== undefined) {
       throw new Error("screenshot_id belongs to a virtual display session; pass its session_id or take a host screenshot");
     }
+    return screenshot;
+  }
+
+  map(id: string, request: PointerRequest, owner: ScreenshotOwner): PointerRequest {
+    const screenshot = this.validated(id, owner);
     const windowId = screenshot.target.windowId;
     if (request.windowId !== undefined && request.windowId !== windowId) {
       throw new Error("window_id must match the window captured by screenshot_id; take a screenshot of that window first");

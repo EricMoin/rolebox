@@ -142,7 +142,7 @@ describe("computer tool JSON results", () => {
       requires: [process.execPath],
       driver: "fixture",
     });
-    const result = structuredResult(await createComputerTools().computer_scroll!.execute(args, makeContext(makeWorktree())));
+    const result = structuredResult(await createComputerTools().computer_scroll!.execute({ ...args, observe: false }, makeContext(makeWorktree())));
     expect(result.output).toBe(`Scrolled ${args.direction} by ${metadata.amount} wheel ticks (fixture).`);
     expect(result.metadata).toEqual({ platform: "darwin", driver: "fixture", action: "scroll", ...metadata });
     expect(result).toStrictEqual(JSON.parse(JSON.stringify(result)));

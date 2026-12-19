@@ -23,9 +23,11 @@ requests OS permissions. Enabling the family does not confer OS permission.
 
 For multiple windows, discover current IDs with `computer_windows`, use
 `computer_focus` to bring a window forward for observation, then capture a
-fresh image with `computer_screenshot`. All six input tools (`computer_click`,
-`computer_move`, `computer_type`, `computer_key`, `computer_scroll` and
-`computer_drag`) accept optional `window_id` on macOS, Windows and Linux X11.
+fresh image with `computer_screenshot` when observing without acting. All seven
+input tools (`computer_click`, `computer_move`, `computer_type`, `computer_key`,
+`computer_scroll`, `computer_drag` and `computer_focus`) accept optional
+`window_id` on macOS, Windows and Linux X11 and shared optional `observe`
+(default `true`) and `observe_wait_ms` (integer 0–5000, default 0) arguments.
 Each targeted call focuses and verifies the selected window before sending
 input within the same helper command and process-local queue slot. A missing,
 ambiguous or refused target stops the operation. Repeat `window_id` on each
@@ -48,6 +50,9 @@ display** (`computer_virtual` + `session_id`):
   X11 uses `import -window <id>` and `xdotool --window <id>` (`type`, `key`,
   unpositioned `scroll`). Unsupported host background actions refuse cleanly
   with `background_unsupported: true` instead of moving the host mouse.
+  Automatic post-action observation preserves `background` or `auto` delivery
+  for host window targets; non-window observations use foreground capture and
+  never send background delivery.
 - Pass `delivery: "auto"` to attempt background delivery first and explicitly
   fall back to foreground only when background is unavailable (never on invalid
   arguments, OS permission denials, or stale screenshot geometry guards).
@@ -82,6 +87,35 @@ including covering windows; X11 excludes decorations. Focus first (in foreground
 mode) and verify the UI after each action. Restart the host after updating
 rolebox to load the updated schemas.
 
+Every successful non-dry-run input action automatically captures a fresh
+post-action screenshot of the same target and folds it into the action result
+(same queue slot; no nested tool call). The result keeps the action title and
+metadata, appends the normal screenshot output including `[image: ...]`, the
+saved path, coordinate notes and `Screenshot ID: <new id>`, includes the PNG
+attachment, sets `metadata.observed: true`, and stores the full screenshot
+metadata (new `screenshot_id`, path, origin, screen bounds, displays and
+per-axis pixel scales) at `metadata.observation`. An input `screenshot_id`
+already in action metadata is preserved; the fresh one is
+`metadata.observation.screenshot_id` and can be chained into the next pointer
+action. Target derivation: explicit `window_id` wins; otherwise a supplied
+`screenshot_id` reuses its stored capture target (window, region bounds or
+display) and virtual session; otherwise the host captures its default screen
+and a virtual session captures its full display. Virtual sessions capture
+through the same session backend (Xvfb allows `window_id`; VNC rejects host
+`window_id` before the action). Pass `observe: false` for intermediate actions
+in a sequence: no wait or capture occurs and the exact existing action output,
+metadata and attachments are returned. `dry_run` performs no observation, and
+a failed or refused action never attempts observation. `observe_wait_ms`
+inserts an abortable wait after the action and before capture for asynchronous
+UIs. If the action succeeded but automatic observation fails or times out, the
+action result stays successful (no `metadata.error` or `metadata.timed_out` on
+the action): the text states that the action completed, gives the failure cause
+and says the action must not be repeated; `metadata.observed` is `false` and
+`metadata.observation` holds the failed observation metadata. Do not retry the
+action; inspect the current UI with `computer_screenshot` or another observation
+capability. Use `computer_screenshot` whenever observing without acting or
+re-reading the UI after observation was skipped or failed.
+
 For multiple monitors, call `computer_displays` for current IDs, bounds, names,
 UI scales and primary flags. IDs are 1-based on macOS and 0-based on Windows
 and X11; refresh them after changing the display layout. X11 lists RandR
@@ -90,7 +124,9 @@ default capture uses the primary monitor, or the first if none is primary.
 
 Every successful `computer_screenshot` returns `screenshot_id`,
 `screen_bounds: {x,y,w,h}`, `origin`, `pixel_scale_x`, `pixel_scale_y`, and
-`displays`. A uniform ratio is also exposed as `pixel_scale`. Ratios come from
+`displays` (the same fields appear nested at `metadata.observation` for an
+input action's automatic observation). A uniform ratio is also exposed as
+`pixel_scale`. Ratios come from
 the actual PNG size and captured geometry, including fractional scales and
 negative origins. Display UI scale is separate: Windows and X11 input uses
 desktop/root pixels (X11 reports scale 1), while macOS uses global screen points.
@@ -115,7 +151,10 @@ after a cross-monitor move uses the new origin and scale; stale UI positions
 are never silently rebased. IDs are session/workspace/platform scoped, expire
 after ten minutes, and the host retains at most 64; restart clears them. This
 does not freeze the desktop or detect scrolling/content changes within an
-unchanged frame. Observe the UI again after each action.
+unchanged frame. Observe the UI again after each action: input tools do this
+automatically by default, while `computer_screenshot` covers observing without
+acting, re-reading after `observe: false`, or inspecting after an observation
+failure without repeating the action.
 
 Capture paths are workspace-confined: a custom `path` may be relative or
 absolute but must resolve inside the session worktree; `..` escapes, any

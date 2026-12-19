@@ -26,13 +26,14 @@ import type {
   SupportedComputerUse,
 } from "../platform/system/types.ts";
 import { captureFilePath } from "./capture.ts";
-import { isMissingCaptureFileError, prepareCaptureDestination, resolveCapturePath, restrictCaptureFile } from "./capture-path.ts";
+import { captureComputerScreenshot } from "./capture-tool.ts";
 import { resolveComputerDelivery } from "./delivery.ts";
-import { describeComputerAction, finalizeComputerScreenshot } from "./describe.ts";
+import { describeComputerAction } from "./describe.ts";
 import { isComputerPlan, planRefusalOf } from "./drivers/shared.ts";
 import { DEFAULT_COMPUTER_TIMEOUT_MS, helperAvailable, runComputerPlan, spawnVectorFor } from "./exec.ts";
-import { COMPUTER_DISPLAY_SCHEMA, computerScreenshots, parseCaptureGeometry } from "./geometry.ts";
-import { permissionRecovery, permissionVerdict, PERMISSION_REQUEST_GUIDANCE, PERMISSION_USER_GUIDANCE } from "./permissions.ts";
+import { COMPUTER_DISPLAY_SCHEMA, computerScreenshots } from "./geometry.ts";
+import { permissionVerdict } from "./permissions.ts";
+import { isSuccessfulInputResult, observeInputAction } from "./observation.ts";
 import { computerOperationQueue, type ComputerOperationQueue } from "./queue.ts";
 import {
   ComputerVirtualSessionManager,
@@ -48,6 +49,7 @@ import {
   DELIVERY_ARG,
   DRY_RUN_ARG,
   INPUT_WINDOW_ARG,
+  OBSERVATION_ARGS,
   SCREENSHOT_ARG,
   SESSION_ARG,
   TIMEOUT_ARG,
@@ -57,6 +59,7 @@ import {
   defineComputerTool,
   dryRunResult,
   executeWithDelivery,
+  markCompletedAction,
   metadataFor,
   performPlan,
   prepare,
@@ -132,114 +135,21 @@ export function createComputerScreenshotTool(options: { remember?: boolean; virt
       timeout_ms: TIMEOUT_ARG,
     },
     async execute(args, context, target) {
-      if ([args.window_id, args.region, args.display].filter(value => value !== undefined).length > 1) {
-        return {
-          title: "screenshot refused",
-          output: "Error: select one screenshot target: window_id, region or display, not both or multiple targets.",
-          metadata: metadataFor("screenshot", "none"),
-        };
-      }
-      const timeoutMs = args.timeout_ms ?? DEFAULT_COMPUTER_TIMEOUT_MS;
-      if (target.kind === "virtual") {
-        return await target.session.backend.capture(
-          target.session.id,
-          { window_id: args.window_id, region: args.region, display: args.display, path: args.path, dry_run: args.dry_run, timeout_ms: timeoutMs, remember },
-          context,
-        );
-      }
-      const platform = getSystem().id;
-      let targetPath: string;
-      try {
-        targetPath = resolveCapturePath(
-          context.worktree,
-          args.path === undefined ? captureFilePath(context.worktree) : args.path,
-        );
-      } catch (error) {
-        return {
-          title: "screenshot refused",
-          output: `Error: ${error instanceof Error ? error.message : String(error)}`,
-          metadata: { ...metadataFor("screenshot", "none"), error: true },
-        };
-      }
-      return await executeWithDelivery({
-        action: "screenshot",
+      return await captureComputerScreenshot({
+        target,
+        context,
+        selection: { windowId: args.window_id, region: args.region, display: args.display },
+        path: args.path,
         delivery: args.delivery,
         dryRun: args.dry_run,
-        context,
-        build: (facts, delivery) => facts.capturePlan(
-          { path: targetPath, windowId: args.window_id, region: args.region, display: args.display, ...(delivery === undefined ? {} : { delivery }) },
-          process.env,
-        ),
-        async beforeRun(plan) {
-          const facts = getSystem().computerUse;
-          if (facts.supported && facts.capturePermissionProbe !== undefined) {
-            const permission = await capturePermission(facts, context);
-            if (permission.granted !== true) {
-              return {
-                title: "Screenshot refused",
-                output: permission.checked
-                  ? `Error: Screen Recording permission is not granted. ${PERMISSION_REQUEST_GUIDANCE}`
-                  : `Error: Screen Recording permission could not be verified. Call computer_permissions({}) to diagnose the probe before retrying.${permission.error ? ` ${permission.error}` : ""}`,
-                metadata: {
-                  ...metadataFor("screenshot", plan.driver),
-                  screen_capture: permission,
-                  ...(permission.checked
-                    ? { ...permissionRecovery(), permission: "screen_capture" }
-                    : { error: true, error_code: "permission_unverified", next_action: { tool: "computer_permissions", args: {} } }),
-                },
-              };
-            }
-          }
-          try {
-            prepareCaptureDestination(context.worktree, targetPath, args.path === undefined);
-          } catch (error) {
-            return {
-              title: "Screenshot refused",
-              output: `Error: ${error instanceof Error ? error.message : String(error)}`,
-              metadata: { ...metadataFor("screenshot", plan.driver), error: true },
-            };
-          }
-          return undefined;
-        },
-        async run(plan) {
-          const performed = await performPlan("screenshot", plan, context, timeoutMs);
-          if (performed.ok) {
-            try {
-              restrictCaptureFile(context.worktree, targetPath);
-            } catch (error) {
-              // A missing output is reported by the screenshot finalizer with its existing message.
-              if (!isMissingCaptureFileError(error)) throw error;
-            }
-          } else {
-            try { restrictCaptureFile(context.worktree, targetPath); } catch { /* Keep the capture failure result. */ }
-          }
-          return performed;
-        },
-        formatSuccess(plan, performed, deliveryMeta) {
-          const geometry = parseCaptureGeometry(performed.stdout);
-          const captureTarget = {
-            windowId: args.window_id,
-            region: args.region === undefined ? undefined : geometry.bounds,
-            display: args.display,
-          };
-          return finalizeComputerScreenshot({
-            path: targetPath,
-            platform,
-            driver: plan.driver,
-            target: captureTarget,
-            geometry,
-            context,
-            remember,
-            deliveryMeta,
-          });
-        },
+        timeoutMs: args.timeout_ms ?? DEFAULT_COMPUTER_TIMEOUT_MS,
+        remember,
       });
     },
   }, options.virtualSessions);
 }
 
-/** Run one host or virtual input operation through the unified delivery/target pipeline. */
-async function runInput(options: {
+interface InputRunOptions {
   readonly action: Exclude<ComputerInputRequest["action"], "windows" | "displays">;
   readonly request: ComputerInputRequest;
   readonly target: ExecutionTarget;
@@ -248,7 +158,37 @@ async function runInput(options: {
   readonly timeoutMs: number;
   readonly extraMetadata: Record<string, unknown>;
   readonly delivery?: ComputerDeliveryMode;
-}): Promise<ToolResult> {
+  readonly windowId?: number;
+  readonly screenshotId?: string;
+  readonly observe?: boolean;
+  readonly observeWaitMs?: number;
+}
+
+/**
+ * Run one input action and, unless disabled or dry-run, capture a fresh
+ * observation of the same target inside the same queue slot. A failed action
+ * never attempts observation.
+ */
+async function runInput(options: InputRunOptions): Promise<ToolResult> {
+  const actionResult = await runInputAction(options);
+  if (options.dryRun === true || options.observe === false) return actionResult;
+  if (!isSuccessfulInputResult(actionResult)) return actionResult;
+  const observationWaitMs = options.observeWaitMs ?? 0;
+  const observed = await observeInputAction({
+    actionResult,
+    target: options.target,
+    context: options.context,
+    ...(options.windowId === undefined ? {} : { explicitWindowId: options.windowId }),
+    ...(options.screenshotId === undefined ? {} : { screenshotId: options.screenshotId }),
+    ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
+    waitMs: observationWaitMs,
+    timeoutMs: options.timeoutMs,
+  });
+  return markCompletedAction(observed);
+}
+
+/** Run one host or virtual input operation through the unified delivery/target pipeline. */
+async function runInputAction(options: InputRunOptions): Promise<ToolResult> {
   if (options.target.kind === "virtual") {
     return await options.target.session.backend.input(
       options.target.session.id,
@@ -354,7 +294,8 @@ export function createComputerClickTool(options: ToolOptions = {}) {
       "Click a mouse button at screen coordinates, or image pixels with screenshot_id. " +
       'Supports delivery="background" (no host mouse movement or focus stealing: macOS AXUIElement, Windows PostMessage), ' +
       'delivery="auto" (background first with explicit foreground fallback), delivery="foreground" (default), or session_id for an isolated virtual display. ' +
-      "dry_run returns the exact plan without executing it.",
+      "dry_run returns the exact plan without executing it." +
+      " Captures a fresh screenshot of the same target after success by default; observe:false skips it and observe_wait_ms delays it for async UIs.",
     args: {
       x: z.number().describe("Screen x coordinate, or image pixel x when screenshot_id is supplied"),
       y: z.number().describe("Screen y coordinate, or image pixel y when screenshot_id is supplied"),
@@ -366,6 +307,7 @@ export function createComputerClickTool(options: ToolOptions = {}) {
       session_id: SESSION_ARG,
       dry_run: DRY_RUN_ARG,
       timeout_ms: TIMEOUT_ARG,
+      ...OBSERVATION_ARGS,
     },
     async execute(args, context, target) {
       const button = args.button ?? "left";
@@ -383,6 +325,10 @@ export function createComputerClickTool(options: ToolOptions = {}) {
         timeoutMs: args.timeout_ms ?? DEFAULT_COMPUTER_TIMEOUT_MS,
         extraMetadata,
         delivery: args.delivery,
+        windowId: args.window_id,
+        screenshotId: args.screenshot_id,
+        observe: args.observe,
+        observeWaitMs: args.observe_wait_ms,
       });
     },
   }, options.virtualSessions);
@@ -395,7 +341,8 @@ export function createComputerMoveTool(options: ToolOptions = {}) {
     description:
       "Move the mouse pointer to screen coordinates without clicking. " +
       'Supports delivery="background" (Windows PostMessage), delivery="auto", delivery="foreground", or session_id for an isolated virtual display. ' +
-      "dry_run returns the exact plan without executing it.",
+      "dry_run returns the exact plan without executing it." +
+      " Captures a fresh screenshot of the same target after success by default; observe:false skips it and observe_wait_ms delays it for async UIs.",
     args: {
       x: z.number().describe("Screen x coordinate, or image pixel x when screenshot_id is supplied"),
       y: z.number().describe("Screen y coordinate, or image pixel y when screenshot_id is supplied"),
@@ -405,6 +352,7 @@ export function createComputerMoveTool(options: ToolOptions = {}) {
       session_id: SESSION_ARG,
       dry_run: DRY_RUN_ARG,
       timeout_ms: TIMEOUT_ARG,
+      ...OBSERVATION_ARGS,
     },
     async execute(args, context, target) {
       const request = pointerRequest({ action: "move", x: args.x, y: args.y, windowId: args.window_id }, args.screenshot_id, target, context);
@@ -418,6 +366,10 @@ export function createComputerMoveTool(options: ToolOptions = {}) {
         timeoutMs: args.timeout_ms ?? DEFAULT_COMPUTER_TIMEOUT_MS,
         extraMetadata,
         delivery: args.delivery,
+        windowId: args.window_id,
+        screenshotId: args.screenshot_id,
+        observe: args.observe,
+        observeWaitMs: args.observe_wait_ms,
       });
     },
   }, options.virtualSessions);
@@ -431,7 +383,8 @@ export function createComputerTypeTool(options: ToolOptions = {}) {
       "Type text into a window or virtual display. " +
       'With delivery="background" and window_id, types without stealing focus or moving the host mouse (macOS CGEventPostToPid, Windows PostMessage WM_CHAR, Linux xdotool --window). ' +
       'Pass delivery="auto" for background-first with explicit foreground fallback, or session_id for an isolated virtual display. ' +
-      "Execution results omit the text; dry_run includes the exact command and therefore the text. Do not dry-run secrets.",
+      "Execution results omit the text; dry_run includes the exact command and therefore the text. Do not dry-run secrets." +
+      " Captures a fresh screenshot of the same target after success by default; observe:false skips it and observe_wait_ms delays it for async UIs.",
     args: {
       text: z.string().min(1).describe("Text to type; a newline presses Return"),
       window_id: INPUT_WINDOW_ARG,
@@ -439,6 +392,7 @@ export function createComputerTypeTool(options: ToolOptions = {}) {
       session_id: SESSION_ARG,
       dry_run: DRY_RUN_ARG,
       timeout_ms: TIMEOUT_ARG,
+      ...OBSERVATION_ARGS,
     },
     async execute(args, context, target) {
       const request: Extract<ComputerInputRequest, { action: "type" }> = { action: "type", text: args.text, windowId: args.window_id };
@@ -452,6 +406,9 @@ export function createComputerTypeTool(options: ToolOptions = {}) {
         timeoutMs: args.timeout_ms ?? DEFAULT_COMPUTER_TIMEOUT_MS,
         extraMetadata,
         delivery: args.delivery,
+        windowId: args.window_id,
+        observe: args.observe,
+        observeWaitMs: args.observe_wait_ms,
       });
     },
   }, options.virtualSessions);
@@ -465,7 +422,8 @@ export function createComputerKeyTool(options: ToolOptions = {}) {
       "Press one key, or one key held with modifiers: keys is modifiers first and the key last, " +
       'for example ["cmd", "shift", "t"] or ["Return"]. ' +
       'Supports delivery="background" with window_id (macOS CGEventPostToPid, Windows PostMessage, Linux xdotool --window), delivery="auto", or session_id for an isolated virtual display. ' +
-      "dry_run returns the exact plan without executing it.",
+      "dry_run returns the exact plan without executing it." +
+      " Captures a fresh screenshot of the same target after success by default; observe:false skips it and observe_wait_ms delays it for async UIs.",
     args: {
       keys: z.array(z.string().min(1)).min(1).describe('Modifiers then the key, e.g. ["ctrl", "shift", "t"]'),
       window_id: INPUT_WINDOW_ARG,
@@ -473,6 +431,7 @@ export function createComputerKeyTool(options: ToolOptions = {}) {
       session_id: SESSION_ARG,
       dry_run: DRY_RUN_ARG,
       timeout_ms: TIMEOUT_ARG,
+      ...OBSERVATION_ARGS,
     },
     async execute(args, context, target) {
       const request: Extract<ComputerInputRequest, { action: "key" }> = { action: "key", keys: args.keys, windowId: args.window_id };
@@ -486,6 +445,9 @@ export function createComputerKeyTool(options: ToolOptions = {}) {
         timeoutMs: args.timeout_ms ?? DEFAULT_COMPUTER_TIMEOUT_MS,
         extraMetadata,
         delivery: args.delivery,
+        windowId: args.window_id,
+        observe: args.observe,
+        observeWaitMs: args.observe_wait_ms,
       });
     },
   }, options.virtualSessions);
@@ -524,9 +486,11 @@ export function createComputerFocusTool(options: ToolOptions = {}) {
   return defineComputerTool("focus", {
     resolveSessionTarget: true,
     description: "Bring one window from computer_windows to the foreground and verify focus. " +
-      "Fails when the OS refuses focus or cannot uniquely identify the target. Pass session_id to focus a window inside a Linux Xvfb virtual display.",
+      "Fails when the OS refuses focus or cannot uniquely identify the target. Pass session_id to focus a window inside a Linux Xvfb virtual display." +
+      " Captures a fresh screenshot of the same target after success by default; observe:false skips it and observe_wait_ms delays it for async UIs.",
     args: {
       window_id: z.number().int().positive(), session_id: SESSION_ARG, dry_run: DRY_RUN_ARG, timeout_ms: TIMEOUT_ARG,
+      ...OBSERVATION_ARGS,
     },
     async execute(args, context, target) {
       return await runInput({
@@ -537,6 +501,9 @@ export function createComputerFocusTool(options: ToolOptions = {}) {
         dryRun: args.dry_run,
         timeoutMs: args.timeout_ms ?? DEFAULT_COMPUTER_TIMEOUT_MS,
         extraMetadata: { window_id: args.window_id },
+        windowId: args.window_id,
+        observe: args.observe,
+        observeWaitMs: args.observe_wait_ms,
       });
     },
   }, options.virtualSessions);
@@ -547,7 +514,8 @@ export function createComputerScrollTool(options: ToolOptions = {}) {
     resolveSessionTarget: true,
     description: "Scroll up, down, left or right by 1–100 wheel ticks (default 3). " +
       'Supports delivery="background" (no host pointer warp: macOS CGEventPostToPid, Windows PostMessage WM_MOUSEWHEEL, Linux xdotool --window), ' +
-      'delivery="auto", delivery="foreground", or session_id for an isolated virtual display.',
+      'delivery="auto", delivery="foreground", or session_id for an isolated virtual display.' +
+      " Captures a fresh screenshot of the same target after success by default; observe:false skips it and observe_wait_ms delays it for async UIs.",
     args: {
       direction: z.enum(["up", "down", "left", "right"]),
       amount: z.number().int().min(1).max(100).optional().default(3),
@@ -557,6 +525,7 @@ export function createComputerScrollTool(options: ToolOptions = {}) {
       delivery: DELIVERY_ARG,
       session_id: SESSION_ARG,
       dry_run: DRY_RUN_ARG, timeout_ms: TIMEOUT_ARG,
+      ...OBSERVATION_ARGS,
     },
     async execute(args, context, target) {
       const request = pointerRequest(
@@ -579,6 +548,10 @@ export function createComputerScrollTool(options: ToolOptions = {}) {
         timeoutMs: args.timeout_ms ?? DEFAULT_COMPUTER_TIMEOUT_MS,
         extraMetadata,
         delivery: args.delivery,
+        windowId: args.window_id,
+        screenshotId: args.screenshot_id,
+        observe: args.observe,
+        observeWaitMs: args.observe_wait_ms,
       });
     },
   }, options.virtualSessions);
@@ -588,7 +561,8 @@ export function createComputerDragTool(options: ToolOptions = {}) {
   return defineComputerTool("drag", {
     resolveSessionTarget: true,
     description: "Drag with the left mouse button between two positions over 100–5000ms (default 500ms). " +
-      'Supports delivery="background" (Windows PostMessage), delivery="auto", delivery="foreground", or session_id for full off-screen drag inside a virtual display.',
+      'Supports delivery="background" (Windows PostMessage), delivery="auto", delivery="foreground", or session_id for full off-screen drag inside a virtual display.' +
+      " Captures a fresh screenshot of the same target after success by default; observe:false skips it and observe_wait_ms delays it for async UIs.",
     args: {
       from_x: z.number(), from_y: z.number(), to_x: z.number(), to_y: z.number(),
       duration_ms: z.number().int().min(100).max(5000).optional().default(500),
@@ -597,6 +571,7 @@ export function createComputerDragTool(options: ToolOptions = {}) {
       delivery: DELIVERY_ARG,
       session_id: SESSION_ARG,
       dry_run: DRY_RUN_ARG, timeout_ms: TIMEOUT_ARG,
+      ...OBSERVATION_ARGS,
     },
     async execute(args, context, target) {
       const request = pointerRequest({
@@ -616,6 +591,10 @@ export function createComputerDragTool(options: ToolOptions = {}) {
         timeoutMs: args.timeout_ms ?? DEFAULT_COMPUTER_TIMEOUT_MS,
         extraMetadata,
         delivery: args.delivery,
+        windowId: args.window_id,
+        screenshotId: args.screenshot_id,
+        observe: args.observe,
+        observeWaitMs: args.observe_wait_ms,
       });
     },
   }, options.virtualSessions);

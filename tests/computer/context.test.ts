@@ -25,6 +25,14 @@ describe("computer workflow context", () => {
     expect(context).toContain("no target is remembered between calls");
     expect(context).toContain("Pointer coordinates remain absolute screen coordinates");
     expect(context).toContain("does not prove the requested application change occurred");
+    expect(context).toContain("automatically capture a fresh screenshot of the same target");
+    expect(context).toContain("metadata.observed is true");
+    expect(context).toContain("metadata.observation holds the screenshot metadata");
+    expect(context).toContain("observe:false for intermediate actions");
+    expect(context).toContain("observe_wait_ms (0-5000)");
+    expect(context).toContain("observe without acting or re-read the UI, use computer_screenshot");
+    expect(context).toContain("metadata.observed=false");
+    expect(context).toContain("the action must not be repeated");
     expect(context).toContain("Do not change configuration, tool grants, or OS privacy settings to authorize yourself");
   });
 
@@ -48,6 +56,10 @@ describe("computer workflow context", () => {
     expect(context).not.toContain("request=true");
     expect(context).toContain("another permitted observation capability");
     expect(context).toContain("Do not guess positions");
+    expect(context).toContain("automatically capture a fresh screenshot");
+    expect(context).toContain("observe:false for intermediate actions");
+    expect(context).toContain("observe_wait_ms");
+    expect(context).not.toContain("use computer_screenshot");
   });
 
   it("keeps observation-only grants free of input instructions", () => {
