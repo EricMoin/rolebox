@@ -223,6 +223,22 @@ export class PiAgentRegistrar implements IAgentRegistrar {
   }
 
   /**
+   * Retrieve the skill directory paths registered for one agent (role or
+   * subagent), in registration order.
+   *
+   * Used by the extension entry point's `resources_discover` handler to scope
+   * skill resources to the session's active role/agent. Returns an empty array
+   * when the agent has no registered skill paths (or is unknown).
+   *
+   * @param agentId - The agent ID whose skill paths should be returned.
+   * @returns An array of filesystem paths registered for that agent.
+   */
+  getSkillPathsForAgent(agentId: string): string[] {
+    const paths = this.skillPaths.get(agentId);
+    return paths === undefined ? [] : [...paths];
+  }
+
+  /**
    * Remove every previously registered skill path for a specific agent.
    *
    * @param agentId - The agent ID whose skill paths should be removed.

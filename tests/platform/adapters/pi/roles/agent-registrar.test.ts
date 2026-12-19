@@ -65,3 +65,28 @@ describe("PiAgentRegistrar.sync definition equality and duplicates", () => {
     expect(diff).toEqual({ added: ["role-a"], removed: [], unchanged: [] });
   });
 });
+
+describe("PiAgentRegistrar skill paths", () => {
+  it("returns per-agent skill paths while keeping the deduplicated union", () => {
+    const registrar = new PiAgentRegistrar();
+    registrar.registerSkillPath("role-a", "/skills/a");
+    registrar.registerSkillPath("role-a", "/skills/shared");
+    registrar.registerSkillPath("role-b", "/skills/b");
+    registrar.registerSkillPath("role-a--child", "/skills/child");
+
+    expect(registrar.getSkillPathsForAgent("role-a")).toEqual(["/skills/a", "/skills/shared"]);
+    expect(registrar.getSkillPathsForAgent("role-b")).toEqual(["/skills/b"]);
+    expect(registrar.getSkillPathsForAgent("role-a--child")).toEqual(["/skills/child"]);
+    expect(registrar.getSkillPathsForAgent("unknown")).toEqual([]);
+    expect(registrar.getSkillPaths()).toEqual([
+      "/skills/a",
+      "/skills/shared",
+      "/skills/b",
+      "/skills/child",
+    ]);
+
+    registrar.unregisterSkillPath("role-a");
+    expect(registrar.getSkillPathsForAgent("role-a")).toEqual([]);
+    expect(registrar.getSkillPaths()).toEqual(["/skills/b", "/skills/child"]);
+  });
+});

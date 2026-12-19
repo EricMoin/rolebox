@@ -48,6 +48,8 @@ import {
 import { createSubLogger } from "../logger.ts";
 import { syncCodexTarget } from "./adapters/codex/installation/sync.ts";
 import { syncAntigravityTarget } from "./adapters/antigravity/installation/sync.ts";
+import { detectPiIntegration } from "./adapters/pi/installation/settings.ts";
+import { syncPiTarget } from "./adapters/pi/installation/sync.ts";
 import { parseJsonc } from "../utils/jsonc.ts";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -283,9 +285,29 @@ const piDescriptor: PlatformDescriptor = {
   label: "pi",
   paths: piPlatformPaths,
   capabilities: piCapabilities,
-  // pi registers extensions under {configDir}/extensions but has no single
-  // manifest rolebox owns; no honest detection mechanism yet.
-  detectIntegration: () => null,
+  // `rolebox sync pi` registers the extension entry in `<configDir>/settings.json`;
+  // detection also recognizes a `packages` entry naming rolebox (npm, git or a
+  // local package/repo path). Missing/malformed settings report unregistered
+  // without throwing.
+  postSync: syncPiTarget,
+  detectIntegration() {
+    const configDir = piPlatformPaths().configDir;
+    const status = detectPiIntegration(configDir);
+    return {
+      mechanism: "Extension",
+      registered: status.registered,
+      detail: status.registered
+        ? "registered"
+        : status.invalid
+          ? "invalid pi settings"
+          : "not found in pi settings",
+      hint: status.registered
+        ? undefined
+        : status.invalid
+          ? `Fix the JSON in ${tildify(status.settingsPath)} and run \`rolebox sync pi\` to register the rolebox extension`
+          : `Run \`rolebox sync pi\` to register the rolebox extension in ${tildify(status.settingsPath)}`,
+    };
+  },
 };
 
 const dshDescriptor: PlatformDescriptor = {

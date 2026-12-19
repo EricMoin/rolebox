@@ -123,6 +123,32 @@ This creates symlinks from the target's rolebox directory to the installed role:
 
 Each symlink points to `~/.local/share/rolebox/roles/{registry}/{roleId}@{version}/`
 
+For `pi`, `sync` also registers the rolebox extension entry in
+`<pi-config>/settings.json` (creating it when absent), preserving every other
+key, array entry and file permissions, treating a zero-byte file as empty
+settings (whitespace-only content is malformed JSON), and refusing malformed
+JSON without touching the file. If top-level `extensions` filter entries would
+still disable the appended entry — a plain include glob that does not match it,
+a matching `!` exclusion, or a matching `-` force-exclude — `sync` refuses
+without modifying the file and prints an actionable error naming the concrete
+conflicting patterns instead of appending a duplicate.
+`rolebox status` reports Pi registration only when Pi would load rolebox's
+extension: plain package manifests (an explicit `pi.extensions: []`, a manifest
+declaring only other resources, or manifest `!`/`-` overrides that exclude the
+entry count as unregistered), package object filters (`extensions`, `autoload`,
+evaluated with Pi 1.9's `collectManifestFiles`/`collectDefaultResources` rules,
+including the `<root>/extensions` convention fallback for filtered packages
+with `pi.extensions: []` or skills-only manifests and default collection for
+manifests without an `extensions` field), top-level `extensions` patterns
+(files are collected only from plain entries; plain include globs, `!`
+exclusions and `+`/`-` overrides modify that candidate set, so a standalone
+`+entry` loads nothing), and directory entries are evaluated against Pi's
+resource rules, inspecting directory entries for rolebox's discovered entry.
+When filtered package objects disable rolebox and appending the extension entry
+enables it, `sync` appends the extension entry. Only the user-level
+`<pi-config>/settings.json` is inspected, not project `.pi/settings.json` or
+auto-discovered `<pi-config>/extensions`.
+
 A harness target can hold only one directory per role ID. If the lock contains the
 same role ID from more than one source, `sync` refuses before changing the target,
 listing each `registry:role` spec and suggesting `rolebox uninstall <registry>:<role>`;

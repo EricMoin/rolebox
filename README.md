@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/70ad7ea8-df8a-4465-ac8f-cf004e820c36
 
 A general coding agent is one agent with one prompt. rolebox turns it into *your* configured team: specialists defined in YAML, each with its own prompt, model, skills and permissions, working the same task together. What they learn survives the session — decisions, conventions and lessons persist in memory and come back at the next session start.
 
-On DSH, roles can collaborate through [persistent peer teams](docs/team-work.md): invite complementary specialists, exchange events, claim tasks, and continue work across turns. Team execution on other hosts is deferred. Structured workflows use **declared** graphs: `graph_declare` names each node's agent, brief, and permitted outcomes; the host dispatches entry nodes and workers settle them with `graph_submit_outcome`. Graph nodes advance only through accepted outcomes, with bounded loops and inspectable state.
+On DSH and Pi, roles can collaborate through [persistent peer teams](docs/team-work.md): invite complementary specialists, exchange events, claim tasks, and continue work across turns. Team execution on OpenCode, Codex and Antigravity is deferred. Structured workflows use **declared** graphs: `graph_declare` names each node's agent, brief, and permitted outcomes; the host dispatches entry nodes and workers settle them with `graph_submit_outcome`. Graph nodes advance only through accepted outcomes, with bounded loops and inspectable state.
 
 **At a glance**
 
@@ -209,9 +209,12 @@ opencode 1.x loads the package root (`{ id, server }`); opencode v2 resolves the
 
 ```bash
 pi install npm:rolebox     # project-local instead: pi install -l npm:rolebox
+rolebox sync pi            # deploy installed roles and register the extension entry in ~/.pi/agent/settings.json
 mkdir -p ~/.pi/agent/rolebox && cd ~/.pi/agent/rolebox && rolebox init my-agent -y
 # from a checkout instead: add "extensions": ["/path/to/rolebox/dist/entries/pi.js"] to ~/.pi/agent/settings.json
 ```
+
+`rolebox sync pi` preserves existing `settings.json` keys and file permissions, treats a zero-byte file as empty settings (whitespace-only content is malformed JSON), refuses malformed JSON without modifying the file, and refuses to append an entry that top-level `extensions` filter entries would still disable — restrictive plain include globs that do not match the appended entry, matching `!` exclusions, or matching `-` force-excludes — naming the concrete conflicting patterns in the error instead of duplicating entries. `rolebox status` reports Pi registration only when Pi would load rolebox's extension: plain package manifests (an explicit `pi.extensions: []`, a manifest declaring only other resources, or manifest override patterns that exclude rolebox's entry count as unregistered), package object filters (evaluated with Pi 1.9's `collectManifestFiles`/`collectDefaultResources` rules, including the `<root>/extensions` convention fallback for filtered packages with `pi.extensions: []` or skills-only manifests and default collection for manifests without an `extensions` field), and top-level `extensions` patterns (which collect files only from plain entries, so a standalone `+entry` loads nothing) are evaluated against the user-level `~/.pi/agent/settings.json`, including directory entries; project `.pi/settings.json` and auto-discovered `<pi-config>/extensions` are not inspected. After `/role` switches the active role, run `/rolebox-reload` (or Pi's `/reload`) to refresh the role-scoped skill paths Pi discovers.
 
 ### dsh
 
@@ -317,7 +320,7 @@ A role is a directory: `role.yaml` (name, model, mode, permissions, subagents, s
 
 ## How the team runs
 
-For complementary specialties, [role teams on DSH](docs/team-work.md) provide persistent membership, an ordered event stream, exclusive task claims, and automatic peer wakeups. Members use independent agent sessions with their own role configuration; private child roles stay within their owning role. Team execution on OpenCode, Pi, and Codex is deferred.
+For complementary specialties, [role teams on DSH and Pi](docs/team-work.md) provide persistent membership, an ordered event stream, exclusive task claims, and automatic peer wakeups. Members use independent agent sessions with their own role configuration; private child roles stay within their owning role. Team execution on OpenCode, Codex and Antigravity is deferred.
 
 For structured workflows, `graph_declare` writes a version-3 declaration — each node's agent, brief and the outcomes it may report, plus the edges that route an accepted outcome — and reports persistence separately from the host's initial start decision. The host dispatches the entry nodes; a worker settles its node with `graph_submit_outcome`, which commits the node's state and arms the next node.
 
