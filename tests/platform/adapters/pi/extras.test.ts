@@ -8,8 +8,9 @@
  *      pi.registerTool with their canonical names (function_graph,
  *      skill_compose, load_role_skill, context_assemble).
  *   2. Each extra tool executes with a mock CanonicalToolContext.
- *   3. dispatch_* and loop_* stay disabled (bare-dispatch prevention holds
- *      when extraTools is present).
+ *   3. dispatch_* stays disabled and loop_* stays absent when no loopTools
+ *      override is supplied (the Pi entry supplies the real shared loopTools;
+ *      bare-dispatch prevention holds when extraTools is present).
  *   4. An extra memory_update replaces the shared definition without a
  *      duplicate registration.
  *
@@ -87,12 +88,13 @@ const DISPATCH_TOOLS_WITHHELD = [
   "dispatch_status",
 ];
 
-const LOOP_TOOLS_WITHHELD = [
+const LOOP_TOOLS_OMITTED_WITHOUT_OVERRIDE = [
   "loop_start",
   "loop_status",
   "loop_output",
   "loop_history",
   "loop_cancel",
+  "loop_list",
 ];
 
 const BASE_TOOL_COUNT = REQUIRED_TOOLS.length + OPTIONAL_TOOLS.length;
@@ -207,7 +209,7 @@ describe("PiLightweightServiceStack extraTools channel", () => {
     }
   });
 
-  it("registers the 4 extra tools via pi.registerTool and keeps dispatch_*/loop_* disabled", async () => {
+  it("registers the 4 extra tools via pi.registerTool and keeps dispatch_* disabled and loop_* absent without a loopTools override", async () => {
     const registeredNames: string[] = [];
     const mockPi = {
       registerTool: (toolDef: any) => {
@@ -219,7 +221,8 @@ describe("PiLightweightServiceStack extraTools channel", () => {
     const stack = new PiLightweightServiceStack({
       pi: mockPi,
       resolvedRoles: [makeRole()],
-      // dispatchTools/loopTools/taskTools intentionally omitted (graph-only).
+      // dispatchTools/loopTools/taskTools intentionally omitted in this
+      // fixture; the Pi entry wires the real shared loopTools separately.
       extraTools: buildExtraTools(),
     });
 
@@ -236,8 +239,9 @@ describe("PiLightweightServiceStack extraTools channel", () => {
       expect(registeredNames).toContain(name);
     }
 
-    // dispatch_*/loop_* stay withheld even with extraTools present.
-    for (const name of [...DISPATCH_TOOLS_WITHHELD, ...LOOP_TOOLS_WITHHELD]) {
+    // dispatch_* and the omitted loopTools override stay absent even with
+    // extraTools present.
+    for (const name of [...DISPATCH_TOOLS_WITHHELD, ...LOOP_TOOLS_OMITTED_WITHOUT_OVERRIDE]) {
       expect(registeredNames).not.toContain(name);
     }
 

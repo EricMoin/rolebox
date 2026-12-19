@@ -8,11 +8,19 @@
  * shared tool is registered on Pi, and Pi registers nothing outside the
  * documented surface.
  *
- * Documented exceptions — intentionally withheld on BOTH platforms:
+ * Documented exceptions — intentionally withheld on Pi:
  *   - dispatch_*  — bare dispatch calls bypass graph budget accounting,
  *     approval gates, and loop caps (orchestration is graph-only)
- *   - loop_*      — orchestration is graph-only; bare loop tools are withheld
  *   - task_retry  — re-dispatches outside the graph engine (bare-dispatch risk)
+ *
+ * Pi additionally registers the shared six-tool `loop_*` surface through the
+ * live LoopCoordinator (`createLoopTools`), matching DSH; OpenCode's ToolService
+ * still withholds `loop_*`. The Pi loop surface is asserted as an explicit
+ * Pi-side addition rather than part of the shared OpenCode surface.
+ *
+ * Pi also registers the shared `team_*` surface when a live team runtime is
+ * supplied by the entry (the same `createTeamTools` records DSH uses). These
+ * names are likewise asserted as an explicit Pi-side addition.
  *
  * Documented opencode-only tool (NOT part of the shared surface):
  *   - asset_hot_reload — HotReloadService is a PluginCore service; Pi runs
@@ -44,15 +52,18 @@ import {
   LspClientManager,
   LspDocumentManager,
 } from "../../../../src/lsp/index.ts";
+import { createLoopTools } from "../../../../src/loop/loop-tools.ts";
+import { createTeamTools } from "../../../../src/team/tools.ts";
+import { PI_TEAM_TOOL_NAMES } from "../../../../src/platform/adapters/pi/team-wiring.ts";
 import type { ResolvedRole } from "../../../../src/types.ts";
 import type { DispatchManager } from "../../../../src/dispatch/core/manager.ts";
 import type { ISessionClient } from "../../../../src/platform/ports/session-client.ts";
 import type { CanonicalToolDef } from "../../../../src/platform/types.ts";
+import type { LoopCoordinator } from "../../../../src/loop/coordinator.ts";
 
 /**
  * Every tool the opencode platform registers, minus opencode-only extras
- * (asset_hot_reload) and the withheld dispatch_* / loop_* / task_retry
- * namespaces.
+ * (asset_hot_reload) and the withheld dispatch_* / task_retry namespaces.
  *
  * Groups and their registration sites on opencode:
  *   1. Core intersection set   — src/platform/tool-assembly.ts
@@ -111,23 +122,30 @@ const OPENCODE_SURFACE: readonly string[] = [
   "context_assemble",
 ];
 
-/** Withheld on BOTH platforms — documented exceptions to the parity surface. */
-const WITHHELD_ON_BOTH: readonly string[] = [
+/** Withheld on Pi — documented exceptions to the Pi tool surface. */
+const WITHHELD_ON_PI: readonly string[] = [
   // dispatch_* — graph-superseded; bare dispatch bypasses graph budget/approval
   "dispatch",
   "dispatch_output",
   "dispatch_cancel",
   "dispatch_metrics",
   "dispatch_status",
-  // loop_* — orchestration is graph-only; bare loop tools are withheld
-  "loop_start",
-  "loop_status",
-  "loop_output",
-  "loop_history",
-  "loop_cancel",
   // task_retry — re-dispatches outside the graph engine (bare-dispatch risk)
   "task_retry",
 ];
+
+/** Pi-side loop surface (shared with DSH) assembled from the live coordinator. */
+const PI_LOOP_TOOLS: readonly string[] = [
+  "loop_start",
+  "loop_status",
+  "loop_cancel",
+  "loop_output",
+  "loop_history",
+  "loop_list",
+];
+
+/** Pi-side durable team surface (shared with DSH) from createTeamTools. */
+const PI_TEAM_TOOLS: readonly string[] = [...PI_TEAM_TOOL_NAMES];
 
 /** Opencode-only tool — deliberately NOT part of the shared surface. */
 const OPENCODE_ONLY: readonly string[] = ["asset_hot_reload"];
@@ -186,6 +204,11 @@ let clientManager: LspClientManager;
 let docManager: LspDocumentManager;
 let lspNames: string[];
 
+/** teamTools exactly as pi-extension.ts builds them when the team runtime is wired. */
+function buildTeamTools(): Record<string, CanonicalToolDef> {
+  return createTeamTools({} as never);
+}
+
 /** taskTools exactly as pi-extension.ts:912 builds them (task_retry omitted). */
 function buildTaskTools(): Record<string, CanonicalToolDef> {
   const { task_retry: _omittedTaskRetry, ...taskTools } = createTaskTools(
@@ -194,6 +217,19 @@ function buildTaskTools(): Record<string, CanonicalToolDef> {
   );
   void _omittedTaskRetry;
   return taskTools;
+}
+
+/**
+ * loopTools exactly as pi-extension.ts builds them: the six shared loop tools
+ * bound to the live LoopCoordinator. Construction does not touch the
+ * coordinator; execution is covered by the Pi loop-wiring tests.
+ */
+function buildLoopTools(): Record<string, CanonicalToolDef> {
+  return createLoopTools(
+    {} as LoopCoordinator,
+    makeSessionClient(),
+    { resolveAgent: () => "test-role" },
+  );
 }
 
 /** extraTools exactly as pi-extension.ts:928-942 forwards them. */
@@ -250,7 +286,10 @@ async function initPiStack(): Promise<{ registeredNames: string[]; count: number
   const stack = new PiLightweightServiceStack({
     pi: mockPi,
     resolvedRoles: [makeRole()],
-    // dispatchTools/loopTools withheld (graph-only orchestration).
+    // dispatchTools withheld (graph-only orchestration); loopTools is the
+    // shared six-tool loop surface registered by the Pi entry.
+    loopTools: buildLoopTools(),
+    teamTools: buildTeamTools(),
     taskTools: buildTaskTools(), // task_retry withheld
     extraTools: buildPiExtraTools(), // shared extras + Pi-only load_role_skill + lsp_*
     dispatchManager: makeDispatchManager(), // gates the graph_* tools
@@ -305,9 +344,9 @@ describe("Pi ↔ opencode tool-surface parity (S11)", () => {
     expect(surface).toEqual(assembledKeys);
   });
 
-  it("registers the full shared opencode tool surface on Pi (surface ∪ PI_ONLY ⊆ Pi)", async () => {
+  it("registers the full shared opencode tool surface on Pi (surface ∪ PI_ONLY ∪ PI_LOOP ⊆ Pi)", async () => {
     const { registeredNames, count } = await initPiStack();
-    const expected = [...sharedSurface(), ...PI_ONLY];
+    const expected = [...sharedSurface(), ...PI_ONLY, ...PI_LOOP_TOOLS, ...PI_TEAM_TOOLS];
 
     // The documented surface ∪ PI_ONLY has no duplicate names (so the
     // exact-count assertion below cannot pass vacuously).
@@ -320,21 +359,26 @@ describe("Pi ↔ opencode tool-surface parity (S11)", () => {
     expect(count).toBe(expected.length);
   });
 
-  it("registers nothing outside surface ∪ PI_ONLY (exact parity, no undocumented extras)", async () => {
+  it("registers nothing outside surface ∪ PI_ONLY ∪ PI_LOOP (exact parity, no undocumented extras)", async () => {
     const { registeredNames } = await initPiStack();
     const surfaceSet = new Set(sharedSurface());
     const piOnlySet = new Set(PI_ONLY);
+    const loopSet = new Set(PI_LOOP_TOOLS);
+    const teamSet = new Set(PI_TEAM_TOOLS);
 
     for (const name of registeredNames) {
-      expect(surfaceSet.has(name) || piOnlySet.has(name)).toBe(true);
+      expect(surfaceSet.has(name) || piOnlySet.has(name) || loopSet.has(name) || teamSet.has(name)).toBe(true);
     }
-    expect(registeredNames.length).toBe(surfaceSet.size + piOnlySet.size);
+    expect(registeredNames.length).toBe(surfaceSet.size + piOnlySet.size + loopSet.size + teamSet.size);
   });
 
-  it("withholds the documented exceptions on Pi (dispatch_*, loop_*, task_retry, asset_hot_reload)", async () => {
+  it("registers all six shared loop_* tools on Pi and withholds the documented exceptions (dispatch_*, task_retry, asset_hot_reload)", async () => {
     const { registeredNames } = await initPiStack();
 
-    for (const name of [...WITHHELD_ON_BOTH, ...OPENCODE_ONLY]) {
+    for (const name of PI_LOOP_TOOLS) {
+      expect(registeredNames).toContain(name);
+    }
+    for (const name of [...WITHHELD_ON_PI, ...OPENCODE_ONLY]) {
       expect(registeredNames).not.toContain(name);
     }
   });

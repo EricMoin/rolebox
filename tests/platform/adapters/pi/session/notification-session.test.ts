@@ -287,3 +287,234 @@ describe("PiNotificationSessionClient — session.error canonical fields (P2-13)
     );
   });
 });
+
+
+describe("PiNotificationSessionClient — interactive session targeting and options", () => {
+  function makeInteractive(overrides: {
+    sessionId?: string | undefined;
+    role?: string | null | undefined;
+  } = {}) {
+    const state = {
+      sessionId: "live-session" as string | undefined,
+      role: "developer" as string | null | undefined,
+      ...overrides,
+    };
+    return {
+      state,
+      seam: {
+        currentSessionId: () => state.sessionId,
+        filePath: () => undefined,
+        isBusy: () => false,
+        activeAgent: () => state.role,
+        messages: async () => [],
+        prompt: async () => ({ id: state.sessionId ?? "none" }),
+      },
+    };
+  }
+
+  function emittedErrors() {
+    const emitted: CanonicalEvent[] = [];
+    const eventBridge = {
+      emit: vi.fn(async (event: CanonicalEvent) => { emitted.push(event); }),
+    };
+    return { emitted, eventBridge };
+  }
+
+  it("delivers to the current interactive session when the target and agent match", async () => {
+    const inner = createMockInner();
+    const pi = createMockPi().pi;
+    const log = createMockLogger();
+    const interactive = makeInteractive();
+    const client = new PiNotificationSessionClient(
+      inner as any,
+      pi as any,
+      log,
+      undefined,
+      interactive.seam as any,
+    );
+
+    const result = await client.prompt("live-session", {
+      parts: [{ type: "text", text: "hello live" }],
+      agent: "developer",
+      noReply: false,
+    });
+
+    expect(result).toEqual({ id: "live-session" });
+    expect(pi.sendMessage).toHaveBeenCalledWith(
+      { customType: "rolebox-inject", content: "hello live", display: true, details: { source: "rolebox-dispatch" } },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("refuses a prompt targeting a different session than the current interactive session", async () => {
+    const inner = createMockInner();
+    const pi = createMockPi().pi;
+    const log = createMockLogger();
+    const interactive = makeInteractive();
+    const { emitted, eventBridge } = emittedErrors();
+    const client = new PiNotificationSessionClient(
+      inner as any,
+      pi as any,
+      log,
+      eventBridge as any,
+      interactive.seam as any,
+    );
+
+    const result = await client.prompt("other-session", {
+      parts: [{ type: "text", text: "wrong target" }],
+    });
+
+    expect(result).toBeNull();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(log.warn).toHaveBeenCalledWith("External prompt refused", expect.objectContaining({
+      sessionId: "other-session",
+      reason: expect.stringContaining("not the current interactive Pi session"),
+    }));
+    await Promise.resolve();
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.type).toBe("session.error");
+    expect(emitted[0]!.properties).toMatchObject({
+      sessionID: "other-session",
+      error: expect.stringContaining("not the current interactive Pi session"),
+    });
+  });
+
+  it("refuses strictly when the tracker is present but the current session is unknown", async () => {
+    const inner = createMockInner();
+    const pi = createMockPi().pi;
+    const log = createMockLogger();
+    const interactive = makeInteractive({ sessionId: undefined });
+    const { emitted, eventBridge } = emittedErrors();
+    const client = new PiNotificationSessionClient(
+      inner as any,
+      pi as any,
+      log,
+      eventBridge as any,
+      interactive.seam as any,
+    );
+
+    const result = await client.prompt("external-1", {
+      parts: [{ type: "text", text: "hello" }],
+    });
+
+    expect(result).toBeNull();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(emitted[0]!.properties).toMatchObject({
+      sessionID: "external-1",
+      error: expect.stringContaining("current interactive Pi session is unknown"),
+    });
+  });
+
+  it("keeps the legacy sendUserMessage fallback when no interactive tracker is supplied", async () => {
+    const inner = createMockInner();
+    const legacyPi = { sendUserMessage: vi.fn(() => {}) } as any;
+    const client = new PiNotificationSessionClient(inner as any, legacyPi, createMockLogger());
+
+    const result = await client.prompt("unknown-external-session", {
+      parts: [{ type: "text", text: "legacy" }],
+    });
+
+    expect(result).toEqual({ id: "unknown-external-session" });
+    expect(legacyPi.sendUserMessage).toHaveBeenCalledWith("legacy");
+  });
+
+  it("refuses external per-message model overrides instead of silently ignoring them", async () => {
+    const inner = createMockInner();
+    const pi = createMockPi().pi;
+    const log = createMockLogger();
+    const interactive = makeInteractive();
+    const { emitted, eventBridge } = emittedErrors();
+    const client = new PiNotificationSessionClient(
+      inner as any,
+      pi as any,
+      log,
+      eventBridge as any,
+      interactive.seam as any,
+    );
+
+    const result = await client.prompt("live-session", {
+      parts: [{ type: "text", text: "run with another model" }],
+      model: { providerID: "provider", modelID: "model" },
+    });
+
+    expect(result).toBeNull();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(emitted[0]!.properties).toMatchObject({
+      sessionID: "live-session",
+      error: "External per-message model overrides are unsupported on Pi",
+    });
+  });
+
+  it("refuses an agent that does not match the active interactive role", async () => {
+    const inner = createMockInner();
+    const pi = createMockPi().pi;
+    const log = createMockLogger();
+    const interactive = makeInteractive({ role: "developer" });
+    const { emitted, eventBridge } = emittedErrors();
+    const client = new PiNotificationSessionClient(
+      inner as any,
+      pi as any,
+      log,
+      eventBridge as any,
+      interactive.seam as any,
+    );
+
+    const result = await client.prompt("live-session", {
+      parts: [{ type: "text", text: "notify as wrong role" }],
+      agent: "designer",
+    });
+
+    expect(result).toBeNull();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(emitted[0]!.properties).toMatchObject({
+      sessionID: "live-session",
+      error: expect.stringContaining('External prompt agent "designer" is not compatible'),
+    });
+  });
+
+  it("refuses a role-targeted prompt when the session has no active role", async () => {
+    const inner = createMockInner();
+    const pi = createMockPi().pi;
+    const interactive = makeInteractive({ role: null });
+    const client = new PiNotificationSessionClient(
+      inner as any,
+      pi as any,
+      createMockLogger(),
+      undefined,
+      interactive.seam as any,
+    );
+
+    const result = await client.prompt("live-session", {
+      parts: [{ type: "text", text: "notify" }],
+      agent: "developer",
+    });
+
+    expect(result).toBeNull();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("still delegates managed sessions without applying interactive target checks", async () => {
+    const managedInner = createMockInner(["managed-1"]);
+    const pi = createMockPi().pi;
+    const interactive = makeInteractive();
+    const client = new PiNotificationSessionClient(
+      managedInner as any,
+      pi as any,
+      createMockLogger(),
+      undefined,
+      interactive.seam as any,
+    );
+
+    const options = { agent: "designer", parts: [{ type: "text", text: "managed" }] };
+    const result = await client.prompt("managed-1", options);
+
+    expect(result).toEqual({ id: "managed-1" });
+    expect(managedInner.prompt).toHaveBeenCalledWith("managed-1", options);
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+  });
+});

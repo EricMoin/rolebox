@@ -19,6 +19,7 @@ import type { ISessionClient } from "../../../ports/session-client.ts";
 import type { IEventBridge } from "../../../ports/event-bridge.ts";
 import type { PiProcessSessionAdapter } from "./process-session.ts";
 import type { PiExtensionNotificationHost } from "../extension-api.ts";
+import type { PiInteractiveSessionSeam } from "./interactive-session.ts";
 import type {
   SessionInfo,
   Message,
@@ -41,17 +42,20 @@ export class PiNotificationSessionClient implements ISessionClient {
   private readonly pi: PiExtensionNotificationHost;
   private readonly log: Logger<ILogObj>;
   private readonly eventBridge?: IEventBridge;
+  private readonly interactive?: PiInteractiveSessionSeam;
 
   constructor(
     inner: PiProcessSessionAdapter,
     pi: PiExtensionNotificationHost,
     log: Logger<ILogObj>,
     eventBridge?: IEventBridge,
+    interactive?: PiInteractiveSessionSeam,
   ) {
     this.inner = inner;
     this.pi = pi;
     this.log = log;
     this.eventBridge = eventBridge;
+    this.interactive = interactive;
   }
 
   // ── Delegated methods ────────────────────────────────────────────────────
@@ -152,6 +156,16 @@ export class PiNotificationSessionClient implements ISessionClient {
       return this.inner.prompt(id, options);
     }
 
+    const refusal = this._interactivePromptRefusal(id, options);
+    if (refusal !== undefined) {
+      this.log.warn("External prompt refused", {
+        sessionId: id,
+        reason: refusal,
+      });
+      void this._emitNotificationError(id, refusal).catch(() => {});
+      return null;
+    }
+
     if (
       typeof this.pi.sendMessage !== "function" &&
       typeof this.pi.sendUserMessage !== "function"
@@ -215,6 +229,47 @@ export class PiNotificationSessionClient implements ISessionClient {
    */
   private _hasProcess(id: string): boolean {
     return this.inner.hasSession(id);
+  }
+
+  /**
+   * Validate an external interactive prompt when the entry tracks the current
+   * interactive session. Without a tracker the legacy delivery path is kept;
+   * with one the target must be the current interactive session, per-message
+   * model overrides are refused (unsupported on Pi), and an explicit agent must
+   * match the session's active role.
+   */
+  private _interactivePromptRefusal(
+    id: string,
+    options: {
+      agent?: string;
+      model?: { providerID: string; modelID: string };
+    },
+  ): string | undefined {
+    const interactive = this.interactive;
+    if (interactive === undefined) return undefined;
+    const current = interactive.currentSessionId();
+    if (current === undefined) {
+      return "External prompt refused: the current interactive Pi session is unknown";
+    }
+    if (current !== id) {
+      return `External prompt target session "${id}" is not the current interactive Pi session ("${current}")`;
+    }
+    if (options.model !== undefined) {
+      return "External per-message model overrides are unsupported on Pi";
+    }
+    if (options.agent !== undefined) {
+      const active = interactive.activeAgent();
+      if (active === undefined || active === null || active !== options.agent) {
+        const label =
+          active === undefined
+            ? "unknown"
+            : active === null
+              ? "base agent"
+              : `"${active}"`;
+        return `External prompt agent "${options.agent}" is not compatible with the active Pi session role (${label})`;
+      }
+    }
+    return undefined;
   }
 
   /**

@@ -278,39 +278,49 @@ reject the plan instead of being silently accepted.
 Task-tool authorization depends on the host. The
 graph node's `tools` list is legacy metadata. Parent graph control and team
 orchestration remain unavailable to workers. Leaf workers (and workers on hosts
-without nested delegation) cannot dispatch further work.
+without nested delegation) cannot dispatch further work; workers on hosts with
+nested delegation may only dispatch downward to their own direct private
+subagents as described below.
 
-On DSH, a dispatched graph worker whose resolved role defines direct private
-`subagents` (and does not set `tools.graph_declare: false`) receives scoped
-sub-graph delegation tools (`graph_declare`, `graph_wait`, `graph_status`,
+On DSH and Pi, a dispatched graph worker whose resolved role defines direct
+private `subagents` (and does not set `tools.graph_declare: false`) receives
+scoped sub-graph delegation tools (`graph_declare`, `graph_wait`, `graph_status`,
 `graph_control`) alongside `graph_submit_outcome`, plus an
 `## Available sub-agents` list naming only its own direct private children.
-If another host tool collides with a `graph_*` tool name, Rolebox authorizes
-and prompts the registered `rb_graph_*` alias instead of the colliding host
-tool (and withholds delegation if `graph_declare` or `graph_wait` cannot be
-registered). Once any role — including a top-level role — runs as a dispatched
-graph node, it may only target its own direct private subagents in
-`graph_declare` (never top-level roles or foreign subagents), guaranteeing an
-acyclic finite delegation tree. `graph_status`, `graph_control` (including
-`approve`/`reject`) and `graph_wait` are scoped strictly to graphs declared by
-that worker's own session; parent and sibling graphs remain inaccessible, and
-`graph_audit` stays forbidden. After calling `graph_declare`, a delegating DSH
-worker must call `graph_wait` in the same turn so it stays active until the
-sub-graph reaches `complete`, `stopped` or `attention` (ending the turn would
-dispose the worker run). Cancelling, timing out, failing or retrying a parent
-attempt cascades cancellation to still-active child graphs declared by that
-worker session (preserving already-completed child graphs), replays unconfirmed
-cancellations across retries and restarts, and revokes further child-graph
-delegation for that attempt. Each cascaded child, recursively, runs the same
-abandoned-effect finalize after its cancel intents are delivered: a confirmed
-cancel or terminal execution observation closes its dispatch/cancel effects and
-releases its reservation, while a child without terminal evidence stays
-unsettled and visible.
+On DSH, if another host tool collides with a `graph_*` tool name, Rolebox
+authorizes and prompts the registered `rb_graph_*` alias instead of the
+colliding host tool (and withholds delegation if `graph_declare` or
+`graph_wait` cannot be registered). On Pi, the spawned worker config carries
+the role's delegation list through `ROLEBOX_GRAPH_WORKER_TOOLS` and the
+loopback worker channel serves each delegation name only when the host's
+worker grant authorizes it for the calling session; the host grant and the
+shared OutcomeHost boundary remain the single policy. Once any role —
+including a top-level role — runs as a dispatched graph node, it may only
+target its own direct private subagents in `graph_declare` (never top-level
+roles or foreign subagents), guaranteeing an acyclic finite delegation tree.
+`graph_status`, `graph_control` (including `approve`/`reject`) and `graph_wait`
+are scoped strictly to graphs declared by that worker's own session; parent
+and sibling graphs remain inaccessible, and `graph_audit` stays forbidden.
+After calling `graph_declare`, a delegating DSH or Pi worker must call
+`graph_wait` in the same turn so it stays active until the sub-graph reaches
+`complete`, `stopped` or `attention` (ending the turn would dispose the worker
+run). Cancelling, timing out, failing or retrying a parent attempt cascades
+cancellation to still-active child graphs declared by that worker session
+(preserving already-completed child graphs), replays unconfirmed cancellations
+across retries and restarts, and revokes further child-graph delegation for
+that attempt. Each cascaded child, recursively, runs the same abandoned-effect
+finalize after its cancel intents are delivered: a confirmed cancel or terminal
+execution observation closes its dispatch/cancel effects and releases its
+reservation, while a child without terminal evidence stays unsettled and
+visible.
 
 On DSH the worker inherits the parent's agent preset, including its persona.
-Its attempt handoff identifies the assigned node, permitted outcomes and
-credential. Use that credential only with `graph_submit_outcome` for the
-assigned attempt. Stop once the host accepts the submission. If it rejects
+On Pi the worker runs as a child process with its resolved role prompt and
+grant block (including direct child sub-agents when it may delegate) and
+reaches graph tools through its loopback worker channel. Its attempt handoff
+identifies the assigned node, permitted outcomes and credential. Use that
+credential only with `graph_submit_outcome` for the assigned attempt. Stop once
+the host accepts the submission. If it rejects
 the outcome or evidence, use the reported reason to correct the submission.
 A rejection is not permanently final while no accepted event exists: after
 repairing an external condition (`artifact-reference`, `command-exit`, or
@@ -402,8 +412,17 @@ execution under the tool's own name.
 For other DSH presets and hosts that support presentation settings,
 optional `toolPresentation` selects `native` (default), `discover`, or `code`,
 with up to 32 exact tool names under `preload`. This changes schema visibility,
-not authorization. DSH supports discovery and code invocation. Pi and OpenCode 2
-support native discovery but reject code invocation; OpenCode 1 rejects explicit
+not authorization. DSH and Pi support native, discovery and code invocation.
+On Pi, discovery activates a described tool and brokers
+`graph_worker_tools(action: "call")` through the per-call Pi `ctx.executeTool`
+pipeline; code exposes `graph_worker_tools` and `graph_worker_code` and keeps
+granted native/proxy tools active and callable through `ctx.executeTool` while
+`prepareLoadout` hides their model declarations. Broker calls go through Pi's
+validation, `tool_call`/`tool_result` hooks, permissions and nested-call
+semantics. Code presentation and the broker require a Pi host exposing
+`ExtensionToolContext.executeTool` and `exposure`/`prepareLoadout` (verified
+against Pi 1.9); older hosts report broker unavailability. OpenCode 2 supports
+native and discovery but rejects code invocation; OpenCode 1 rejects explicit
 presentation configuration. Codex supports native presentation only and refuses
 `discover` and `code`.
 Worker instructions should use available native tools and the dedicated outcome
@@ -548,8 +567,8 @@ intermediate node completion keeps waiting.
 retries; supply it to wait for a specific archived run. `timeout_ms` accepts integers
 from `1` to `540000`, default `540000`. On `status: "timeout"`, call `graph_wait`
 again with the returned graph/run IDs. `include_output` defaults to `true`; set it
-to `false` to omit accepted data. Node prompts are omitted. Only the session that declared the graph may wait; leaf workers and workers on hosts without nested delegation are refused.
-This wait tool is registered on DSH, Codex and Antigravity; other hosts retain their notification workflow.
+to `false` to omit accepted data. Node prompts are omitted. Only the session that declared the graph may wait (including a delegating DSH or Pi worker waiting on its own child graph); leaf workers and workers on hosts without nested delegation are refused.
+This wait tool is registered on DSH, Pi, Codex and Antigravity; OpenCode retains its notification workflow.
 
 Cancellation stops waiting and returns `status: "cancelled"`; it does not cancel
 workers. Use `graph_control` for explicit lifecycle changes and `graph_status` for
@@ -635,12 +654,35 @@ graph state to bypass a storage error or reset a budget. A store backup must
 include its matching `graph-store.identity`, and restoration requires stopping
 every holder first.
 
-## Role teams (DSH)
+## Role teams (DSH and Pi)
 
 Teams use exact top-level role IDs, not another role's children. The host needs
-resumable agents, durable sessions, execution guards and prompt contributions;
-team tools register only when these capabilities are present. No `open_roles`
-allowlist is required.
+resumable agents, durable sessions, execution guards and prompt contributions on
+DSH; Pi runs the shared runtime in its top-level process with managed peers as
+Pi child processes. Team tools register only when these capabilities/runtime are
+present. No `open_roles` allowlist is required.
+
+On Pi, the complete `team_*` surface (including `team_create`, `team_add`,
+`team_remove`, `team_delete` and `team_resume`) is available only in the
+creator's top-level Pi process. Team member child processes expose only
+`team_list_roles`, `team_send_event` and `team_status` against the shared
+workspace team store and never start their own reconciliation/delivery loop.
+Graph workers and ordinary spawned Pi children receive no team tools. Events
+addressed to the interactive creator wake that top-level session through the Pi
+host message API with the exact team delivery marker; its busy/idle state gates
+duplicate wakes, keeping auto-retry/post-run-compaction `agent_end` busy until
+`agent_settled`/shutdown or the host reports idle. The creator's tracked active
+role is re-checked before each wake, so a role change refuses the prompt and
+pauses the team with the cursor retained. Host session entries or the native Pi
+session file are read to acknowledge a final assistant turn after the marker.
+Pi's messaging APIs return void and swallow async failures, so acceptance is
+confirmed from matching host lifecycle/message events or session entries within
+a bounded window; an unconfirmed or failed host injection pauses the team with
+the cursor retained without marking the session busy. The tracked interactive
+session must match the current top-level session id; child, team-member and
+graph-worker processes are not tracked. External prompts targeting the
+interactive session must match that session id and the active role, and
+per-message model overrides are refused on Pi.
 
 Use `team_list_roles`, `team_create`, `team_add`, `team_send_event`, `team_status`,
 `team_remove`, `team_delete` and `team_resume` according to their schemas. Adding
@@ -668,7 +710,7 @@ started its turn. Restart DSH with the updated build to use the new responses.
 `team_create` accepts `max_turns` (1–100, default 40); a team has at most eight
 members and two in-flight deliveries. Failure pauses the team; resume preserves
 the consumed turn budget. The turn cap does not measure tokens or money. Team
-execution on OpenCode, Pi, Codex and Antigravity is not implemented by this integration.
+execution on OpenCode, Codex and Antigravity is not implemented by this integration.
 
 Team turns have no elapsed-time execution limit: a role may work for longer
 than 15 minutes. The scheduler checks live host activity and session ownership;
@@ -690,8 +732,10 @@ budget. Exhausting the budget prevents new deliveries while already authorized
 turns can finish and publish results. Explicit role changes, unavailable models
 and another live host's ownership still prevent taking over a member. Session setup, event delivery and
 cancellation acknowledgements retain their bounded waits; these are not limits
-on how long a role may execute. Restart DSH with the updated build to load this
-behavior; no timeout setting or heartbeat configuration is required.
+on how long a role may execute. On Pi, lifecycle operations such as
+`team_resume` must be called from the creator's top-level process; member child
+processes do not expose them. No timeout setting or heartbeat configuration is
+required.
 Adding/removing members and deleting a team remain creator-only operations.
 Task claim leases remain 30 minutes and can be renewed; an in-flight delivery
 protects its member's claims from expiry. This is separate from session liveness.
@@ -708,6 +752,38 @@ lease. Peers created or resumed by rolebox are disposed. When DSH has restored a
 peer itself, the host keeps that session and pending user input; rolebox clears
 queued team deliveries before releasing the team identity. Cleanup waits while
 another running host holds the peer lease, and failed cleanup is retried.
+
+On Pi, removing or deleting releases the descriptor and lease under
+`.rolebox/pi-team-sessions` and stops/drops the owned child-process handle while
+retaining its transcript files under `.rolebox/pi-sessions`, so the same role
+can join again as a fresh peer. Each Pi workspace has one runtime per realpath
+workspace, restores existing team state at boot after tool and prompt
+registration, ingests canonical Pi session events and disposes runtimes and
+subscriptions on shutdown. Team member child processes are seeded with
+`ROLEBOX_ACTIVE_AGENT`, `ROLEBOX_TEAM_MEMBER=1` and `ROLEBOX_TEAM_WORKSPACE`
+and keep the same session id as their native Pi session file and team member
+record. Activity/resume are derived from the live child process and durable
+native/sidecar transcript; an unfinished turn is interrupted and pauses the team
+until explicit resume, and resume requires the descriptor, matching assigned
+role and native Pi session history. Peer events addressed to the interactive
+creator wake the tracked top-level session through the Pi host message API
+(`sendMessage` honoring `noReply`, or `sendUserMessage` only when a turn may be
+triggered) with the exact `[rolebox-team <delivery>]` marker; events accumulate
+while the creator is busy, with busy retained through auto-retry and post-run
+compaction `agent_end` until `agent_settled`/shutdown or the host reports idle.
+The tracked active role is re-checked before each wake, so a role change refuses
+the prompt and pauses the team with the cursor retained. Because Pi's messaging
+APIs return void and swallow async failures, acceptance is confirmed from
+matching host lifecycle/message events or session entries within a bounded
+window; the runtime only reports success once accepted, and an unconfirmed or
+failed host injection pauses the team with the cursor retained without marking
+the session busy. The runtime acknowledges only a final assistant turn after the
+marker in host session entries or the native session file. The tracked
+interactive session must match the current top-level session id, and child,
+team-member and graph-worker processes are not tracked as interactive creators.
+Pi has no agent-preset registry, so no `agentPreset` is saved or mounted; peer
+models resolve from each role's `model` or the host's active model when a peer
+starts.
 
 On DSH a peer session is created through the host agent factory, so rolebox
 attaches it to the Workspace that owns its directory; this is best effort, and a

@@ -5,6 +5,7 @@ import {
   extensionEventSessionId,
   extensionField,
   extensionNonEmptyString,
+  extensionSessionFile,
   extensionSessionId,
   extensionString,
   subscribeExtensionEvent,
@@ -44,6 +45,24 @@ describe("Pi extension-api safe field helpers", () => {
     ).toBe("sid-1");
     expect(extensionSessionId({ sessionManager: [] })).toBeUndefined();
   });
+
+  it("reads the session file path and degrades safely on throwing hosts", () => {
+    expect(extensionSessionFile({ sessionManager: { getSessionFile: () => "/tmp/live.jsonl" } })).toBe(
+      "/tmp/live.jsonl",
+    );
+    expect(
+      extensionSessionFile({
+        sessionManager: {
+          getSessionFile: () => {
+            throw new Error("boom");
+          },
+        },
+      }),
+    ).toBeUndefined();
+    expect(extensionSessionFile({ sessionManager: { getSessionFile: () => 42 } })).toBeUndefined();
+    expect(extensionSessionFile({ sessionManager: {} })).toBeUndefined();
+    expect(extensionSessionFile(undefined)).toBeUndefined();
+  });
 });
 
 describe("Pi extension-api event identity and subscription helpers", () => {
@@ -79,6 +98,28 @@ describe("Pi extension-api event identity and subscription helpers", () => {
       ),
     ).toBeUndefined();
     expect(errors).toHaveLength(1);
+  });
+
+  it("passes the resolved session id to a session-aware active-agent lookup", () => {
+    const seen: Array<string | undefined> = [];
+    const lookup = {
+      get: (sessionId?: string) => {
+        seen.push(sessionId);
+        return sessionId === "sess-a" ? "role-a" : sessionId === "sess-b" ? "role-b" : null;
+      },
+    };
+    expect(extensionEventAgent({ sessionID: "sess-a" }, lookup)).toBe("role-a");
+    expect(
+      extensionEventAgent(
+        {},
+        lookup,
+        { sessionManager: { getSessionId: () => "sess-b" } },
+      ),
+    ).toBe("role-b");
+    // Explicit event/ctx agent overrides still win without consulting the lookup.
+    expect(extensionEventAgent({ agent: "explicit" }, lookup)).toBe("explicit");
+    expect(extensionEventAgent({}, lookup, { agent: "ctx-explicit" })).toBe("ctx-explicit");
+    expect(seen).toEqual(["sess-a", "sess-b"]);
   });
 
   it("normalizes guarded host event subscriptions", () => {

@@ -240,6 +240,25 @@ marking, artifact capture or todo sync) for `tool_after`, `message` and
 workspace directory and whether the current turn started with a genuine user
 message (`userMessagedThisTurn`).
 
+Pi maps its host `tool_result` event into the shared tool-after pipeline, so
+`on: tool_after` observe and Tier-2 `onToolAfter` handlers run from the shared
+text projection of the tool content (`[tool error]` prefix on errors). On DSH,
+custom `tool.execute.after` hooks and `on: tool_after` observe/evidence run
+from the host `tools/post-execute` waterfall with the same projection, but
+Tier-2 `onToolAfter` handler modules are not loaded. Neither host lets the
+observer mutate the tool result.
+
+Memory awareness is not a static prompt asset on DSH or Pi: both prompt
+transforms render the role's memory workflow and, per turn, read the shared
+memory store to inject bounded `## Relevant memory` (current prompt search)
+and `## Session focus` (agent-curated focus entry) blocks. Pi's blocks honor
+the role `memory` block and tool authorization, include the current prompt from
+`message_start`/`before_agent_start` state, and keep Pi compaction summaries out
+of memory (timestamps only). Pi's optional query scout uses
+`ctx.modelRegistry.streamSimple`/`stream`/`complete` with `ctx.model` when the
+host exposes it and otherwise leaves deterministic recall; child/worker
+sessions skip the scout and unauthorized memory tool surfaces get no blocks.
+
 Conditions are strings or nested `{ all: [...] }`, `{ any: [...] }`, `{ not: ... }`
 objects. Built-ins include `artifact_exists(name)`, `plan_todos_complete`,
 `evidence_met`, `tool_observed(name)`, `signal_observed(type)`, `turn_count(n)`,
@@ -276,6 +295,9 @@ is flushed synchronously on shutdown and malformed loop files are ignored
 instead of being loaded. Duplicate detection fingerprints the base prompt,
 objective, agent and mode together. The `loop_*` status, history, output and
 cancel tools only resolve loops owned by the calling origin session.
+`|loop|` prefix dispatch works on OpenCode and Pi; DSH starts loops with the
+`loop_start` tool. Pi and DSH register the six shared `loop_*` tools, while
+OpenCode's shared tool service withholds them.
 
 ### Functions on DSH
 

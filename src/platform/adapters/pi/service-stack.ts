@@ -77,6 +77,8 @@ export interface PiLightweightServiceStackOptions {
   taskTools?: Record<string, CanonicalToolDef>;
   /** Platform-extra tool overrides merged when non-empty. */
   extraTools?: Record<string, CanonicalToolDef>;
+  /** Durable team tool surface supplied only by a live team runtime. */
+  teamTools?: Record<string, CanonicalToolDef>;
   /** Live dispatch manager threaded into buildCanonicalTools. */
   dispatchManager?: DispatchManager;
   /** Hook wiring for the Pi tool-execution interceptor. */
@@ -88,6 +90,8 @@ export interface PiLightweightServiceStackOptions {
   outcomeGraphTools?: Record<string, CanonicalToolDef>;
   /** Per-session memory role lookup (memory tools + effective agent). */
   memoryRoleFor?: (sessionID: string) => string | null | undefined;
+  /** Whether a session is a dispatched graph worker (worker-scoped role visibility). */
+  isWorkerSession?: (sessionID?: string) => boolean;
   /** Explicit shared role→functions map for tool assembly. */
   roleFunctionsMap?: ReadonlyMap<string, ResolvedFunction[]>;
 }
@@ -110,6 +114,7 @@ export class PiLightweightServiceStack implements IHookProvider {
   private _loopTools?: Record<string, CanonicalToolDef>;
   private _taskTools?: Record<string, CanonicalToolDef>;
   private _extraTools?: Record<string, CanonicalToolDef>;
+  private _teamTools?: Record<string, CanonicalToolDef>;
   private _dispatchManager?: DispatchManager;
   /**
    * The OUTCOME run path's tool face, built by the Pi entry from its own host
@@ -120,6 +125,7 @@ export class PiLightweightServiceStack implements IHookProvider {
    */
   private _outcomeGraphTools?: Record<string, CanonicalToolDef>;
   private _roleFor?: (sessionID: string) => string | null | undefined;
+  private _isWorkerSession?: (sessionID?: string) => boolean;
   private _roleFunctionsMap?: ReadonlyMap<string, ResolvedFunction[]>;
   /** Pi-compiled tools stored after init() for getHandlers(). */
   private _compiledTools: Record<string, unknown> = {};
@@ -138,9 +144,11 @@ export class PiLightweightServiceStack implements IHookProvider {
     this._loopTools = options.loopTools;
     this._taskTools = options.taskTools;
     this._extraTools = options.extraTools;
+    this._teamTools = options.teamTools;
     this._dispatchManager = options.dispatchManager;
     this._outcomeGraphTools = options.outcomeGraphTools;
     this._roleFor = options.memoryRoleFor;
+    this._isWorkerSession = options.isWorkerSession;
     this._roleFunctionsMap = options.roleFunctionsMap;
   }
 
@@ -184,6 +192,7 @@ export class PiLightweightServiceStack implements IHookProvider {
       resolvedRoles: this._resolvedRoles,
       ...(this._roleFunctionsMap === undefined ? {} : { roleFunctionsMap: this._roleFunctionsMap }),
       getEffectiveAgent: sessionID => this._roleFor?.(sessionID ?? "") ?? undefined,
+      ...(this._isWorkerSession === undefined ? {} : { isWorkerSession: this._isWorkerSession }),
       sessionClient: this._sessionAdapter,
       directory: process.cwd(),
       capabilities: piCapabilities(),
@@ -211,6 +220,9 @@ export class PiLightweightServiceStack implements IHookProvider {
       // record registers nothing rather than overriding the shared surface.
       extraTools: this._extraTools && Object.keys(this._extraTools).length > 0
         ? this._extraTools
+        : undefined,
+      teamTools: this._teamTools && Object.keys(this._teamTools).length > 0
+        ? this._teamTools
         : undefined,
     });
 

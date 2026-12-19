@@ -695,7 +695,15 @@ describe("Pi hook pipeline — memory store lifecycle", () => {
         name: "Test Role",
         description: "memory role",
         prompt: "You are a test role.",
-        memory: { inject, max_inject: 5, min_relevance: "medium", scope: "both" },
+        // Focus/recall are independent of summary injection; disable them in
+        // the `inject: false` case so this test isolates summary-store reuse.
+        memory: {
+          inject,
+          max_inject: 5,
+          min_relevance: "medium",
+          scope: "both",
+          ...(inject ? {} : { session_focus: false, recall: false }),
+        },
       },
     });
   }

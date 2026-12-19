@@ -18,6 +18,8 @@ import { PiEventBridge } from "../../../src/platform/adapters/pi/hooks/event-bri
 import { PiProcessSessionAdapter } from "../../../src/platform/adapters/pi/session/process-session.ts";
 import { encodePiWorkspaceDirName } from "../../../src/platform/adapters/pi/session/native-session.ts";
 import type { PiWorkerToolConfig } from "../../../src/platform/adapters/pi/tools/worker-tools.ts";
+import { OutcomeHost } from "../../../src/graph/host/outcome-host.ts";
+import { WORKER_DELEGATION_GRAPH_TOOLS } from "../../../src/graph/domain/worker-tools.ts";
 
 const repoRoot = join(import.meta.dirname, "../../..");
 
@@ -26,7 +28,16 @@ function writeRole(workspace: string): void {
   mkdirSync(roleDir, { recursive: true });
   writeFileSync(
     join(roleDir, "role.yaml"),
-    "name: Engineer\ndescription: Test role\nprompt: You are a test engineer.\n",
+    [
+      "name: Engineer",
+      "description: Test role",
+      "prompt: You are a test engineer.",
+      "subagents:",
+      "  - name: Worker",
+      "    description: Test child worker",
+      "    prompt: You are a test worker.",
+      "",
+    ].join("\n"),
     "utf-8",
   );
 }
@@ -67,6 +78,8 @@ describe("Pi entry session-adapter wiring", () => {
     const recoverSpy = vi.spyOn(PiProcessSessionAdapter.prototype, "recoverOrphanedSessions");
     const setConfigSpy = vi.spyOn(PiProcessSessionAdapter.prototype, "setGraphWorkerToolConfig");
     const setChannelSpy = vi.spyOn(PiProcessSessionAdapter.prototype, "setGraphWorkerChannel");
+    const registerConfigSpy = vi.spyOn(PiProcessSessionAdapter.prototype, "registerAgentConfig");
+    const outcomeOpenSpy = vi.spyOn(OutcomeHost, "open");
 
     try {
       process.env.PI_CODING_AGENT_DIR = piDir;
@@ -89,8 +102,8 @@ describe("Pi entry session-adapter wiring", () => {
       expect(recoverSpy.mock.instances[0]).toBeInstanceOf(PiProcessSessionAdapter);
 
       // The injected worker-tool-config resolver is the real piWorkerToolConfig
-      // wrapper: it preserves the baseline and rejects unsupported "code"
-      // presentation the same way piWorkerToolConfig does.
+      // wrapper: it preserves the baseline, accepts code presentation, and
+      // carries role-resolved delegation tools (none for this leaf role).
       expect(setConfigSpy).toHaveBeenCalledTimes(1);
       const resolver = setConfigSpy.mock.calls[0]?.[0] as (
         request: unknown,
@@ -100,12 +113,42 @@ describe("Pi entry session-adapter wiring", () => {
       const resolved = resolver(undefined, ["read", "bash"]);
       expect(resolved.baseline).toEqual(["read", "bash"]);
       expect(Array.isArray(resolved.proxies)).toBe(true);
-      expect(() =>
-        resolver(
-          { declaredTools: [], toolPresentation: { mode: "code", preload: [] } },
-          ["read"],
-        ),
-      ).toThrow(/code presentation is unsupported/i);
+      const childId = registerConfigSpy.mock.calls
+        .map((call) => call[0])
+        .find((id) => id.startsWith("engineer--"));
+      expect(childId).toBeDefined();
+      const code = resolver(
+        { agent: "engineer", declaredTools: [], toolPresentation: { mode: "code", preload: [] } },
+        ["read"],
+      );
+      expect(code.presentation).toEqual({ mode: "code", preload: [] });
+      expect(code.baseline).toEqual(["bash", "graph_submit_outcome"]);
+      expect(code.delegationTools).toEqual(WORKER_DELEGATION_GRAPH_TOOLS);
+      const leafCode = resolver(
+        { agent: childId, declaredTools: [], toolPresentation: { mode: "discover", preload: [] } },
+        ["read"],
+      );
+      expect(leafCode.delegationTools).toEqual([]);
+
+      // The worker role prompt advertises delegation only for the delegating role.
+      const configOf = (id: string) =>
+        registerConfigSpy.mock.calls.find((call) => call[0] === id)?.[1];
+      const coordinatorPrompt = configOf("engineer")?.graphWorkerSystemPrompt ?? "";
+      expect(coordinatorPrompt).toContain("## Available sub-agents");
+      expect(coordinatorPrompt).toContain(childId);
+      expect(coordinatorPrompt).toContain("call graph_wait(graph_id=...) in the SAME turn");
+      const leafPrompt = configOf(childId!)?.graphWorkerSystemPrompt ?? "";
+      expect(leafPrompt).not.toContain("## Available sub-agents");
+      expect(leafPrompt).not.toContain("call graph_wait(graph_id=...)");
+
+      // The Pi OutcomeHost receives the role delegation policy.
+      const openOptions = outcomeOpenSpy.mock.calls[0]?.[0] as {
+        workerDelegationToolsOf?: (invocation: { sessionId?: string; agent?: string }, workerAgent: string) => readonly string[];
+      };
+      expect(typeof openOptions.workerDelegationToolsOf).toBe("function");
+      expect(openOptions.workerDelegationToolsOf?.({ sessionId: "parent" }, "engineer"))
+        .toEqual(WORKER_DELEGATION_GRAPH_TOOLS);
+      expect(openOptions.workerDelegationToolsOf?.({ sessionId: "parent" }, childId!)).toEqual([]);
 
       // The graph-worker channel issuer is injected too.
       expect(setChannelSpy).toHaveBeenCalledTimes(1);
@@ -121,6 +164,8 @@ describe("Pi entry session-adapter wiring", () => {
       recoverSpy.mockRestore();
       setConfigSpy.mockRestore();
       setChannelSpy.mockRestore();
+      registerConfigSpy.mockRestore();
+      outcomeOpenSpy.mockRestore();
       process.chdir(originalCwd);
       if (originalPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = originalPiDir;

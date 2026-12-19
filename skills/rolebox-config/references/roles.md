@@ -64,7 +64,7 @@ conversations without a rolebox role do not receive this instruction.
 | `references` | Map of reference names to paths or `{ path, description }` |
 | `permission`, `tools` | Role tool policy, subject to host enforcement |
 | `tool_preload` | Tools to show on the first DSH Standard or Workbench request |
-| `memory` | Summary injection and DSH recall settings |
+| `memory` | Summary injection plus DSH/Pi recall and session-focus settings |
 | `subagents` | Inline child definitions; directories also work |
 | `dispatch` | Dispatch timeouts, request/session token-cost limits and budget sampling interval |
 | `hooks`, `copilot` | Lifecycle hooks and composer draft suggestions (`copilot.draft`; the removed turn-end `enabled`/`rules`/`llm` keys are ignored with a warning) |
@@ -159,6 +159,59 @@ In a DSH session with an active top-level role, an explicit denial in `tools`
 blocks that role's own calls, even if the host still lists the tool. A graph
 node uses the role selected by its `agent`. Host registration, scope, approvals
 and sandbox limits still apply. See [Worker tool presentation](orchestration.md#worker-tool-presentation).
+
+In a Pi session with an active top-level role, an explicit denial in `tools`
+blocks that role's tool calls at execution, even if the host still lists the
+tool. This covers Pi's built-in tools (`bash`, `read`, `write`, `edit`,
+`grep`, `find`, `ls`, ...) through the host `tool_call` hook and
+rolebox-registered tools through the tool interceptor; both share the same
+evaluator. Pi recognizes registered names and common host aliases (`Bash`, `Read`,
+`Write`, `Edit`, `Glob`, `Grep`, `ApplyPatch`, `ReadImage`, `WebFetch`,
+`WebSearch`) with exact-over-longest-trailing-wildcard precedence, and fails
+closed if the role policy cannot be resolved. A denied call returns a clear
+reason and is injected as a correction for the next prompt. The base agent
+without an active role is unrestricted; child subagent roles are skipped
+(their spawned tool allowlist/worker grant governs them), and
+computer-use/browse-use family seams keep their own per-role decisions.
+Rolebox-registered tools invoked by a graph worker through the host worker
+channel are checked against the known worker agent's `tools:` map in addition
+to the worker grant; `graph_submit_outcome`, granted delegation graph tools and
+the worker process's native Pi tools follow the worker grant/allowlist instead,
+not the role `tools:` map (matching DSH's worker exemption). Pi graph workers
+support native, discover and code presentation; code hides granted native/proxy
+declarations via `prepareLoadout` while keeping them callable through the
+per-call `ctx.executeTool` broker (requiring a Pi host with that extension API,
+verified against Pi 1.9). A worker whose resolved role defines direct private
+`subagents` and does not disable `graph_declare` receives downward delegation
+tools (`graph_declare`, `graph_wait`, `graph_status`, `graph_control`) and a
+direct-child prompt; the shared host boundary enforces direct-child targets,
+own-graph scope, attempt credentials and `graph_audit` refusal, and leaf
+workers cannot delegate. Pi role selection is per session (`/role`);
+project `defaultRole` applies only to `new`/`startup` sessions with no saved
+selection or seeded child role, and child/graph-worker processes keep their
+assigned role. Clearing restores the session's pre-role base model, and model
+switch failures warn without silently leaving the old model unexplained.
+
+Durable Pi team tools follow the same role rules: `team_list_roles` works
+without an active role, while `team_create`, `team_send_event` and the other
+team tools require an active top-level role (or the seeded role of a team
+member child process) and honor its `tools:` map through the shared evaluator.
+A role invited with `team_add` must resolve a usable Pi model from its `model`
+field or the host's active model. Managed peer sessions run as Pi child
+processes with the role prompt, the Pi subagent tool allowlist plus member-safe team tools
+(`team_list_roles`, `team_send_event`, `team_status`), and their assigned role
+bound to the session; switching a member session's active role makes it
+unauthorized and pauses the team until restored. Only the creator's top-level
+Pi session exposes lifecycle tools (`team_create`, `team_add`, `team_remove`,
+`team_delete`, `team_resume`). Events addressed to the interactive creator wake
+it through the Pi host message API with the team delivery marker; the tracked
+session must match the current top-level session, its active role is re-checked
+before each wake (a changed role refuses the prompt and pauses the team with the
+cursor retained), and acceptance is confirmed through host events/session
+entries within a bounded window so an unconfirmed or failed injection pauses the
+team with the cursor retained. External prompts require the same session id and
+a matching active role (per-message model overrides are unsupported on Pi). See
+[Role teams](orchestration.md#role-teams-dsh-and-pi).
 
 Use DSH's registered names when writing new rules. For common tools DSH also
 recognizes role configuration names such as `Bash`, `Read`, `Write` and `Edit`.
@@ -341,20 +394,47 @@ memory:
 | `max_inject` | `10`; integer 0–100 |
 | `min_relevance` | `medium`; `low`, `medium`, `high` |
 | `scope` | `both` includes all visible scopes. Select `role`, `workspace_role`, or `workspace` to filter summaries. |
-| `session_focus` | `true`; DSH session focus across compaction |
-| `recall` | `true`; DSH relevant-memory search for each human prompt |
-| `recall_mode` | `auto`; `auto`, `always`, `deterministic` |
+| `session_focus` | `true`; agent-curated session focus across DSH/Pi compaction |
+| `recall` | `true`; per-turn relevant-memory search for each human prompt (DSH and Pi) |
+| `recall_mode` | `auto`; query-scout tier on DSH and Pi: `auto`, `always`, `deterministic` |
 
 `auto` adds a one-shot query scout only when the role can see at least 20
 entries and deterministic search finds fewer than two. `always` scouts each new
-human prompt; `deterministic` never scouts. Other hosts do not implement these
-DSH-specific prompt blocks.
+human prompt; `deterministic` never scouts. DSH and Pi implement session focus
+and turn recall; OpenCode, Codex and Antigravity do not render these prompt
+blocks.
+
+On DSH, the blocks come from the system-prompt registry providers and the scout
+uses `agent/pre-step` with `llm.stream` on the step's route. On Pi, the
+`before_agent_start` prompt transform appends the bounded blocks: the current
+prompt is captured from `message_start`/`before_agent_start` session state
+(never a stale transcript fallback), renders are cached per session/prompt/role,
+focus-owned entries are de-duplicated, and existing block headings are not
+repeated. Pi session focus reads the one agent-curated focus entry and detects a
+newer compaction from Pi `compaction` session entries or a `session_compact`
+marker using timestamps only — compaction summary text is never copied, stored
+or rendered. Pi recall also honors `max_inject` (0 hides the block) and
+`min_relevance` for its recalled entries, the role `tools` map and registered
+tool availability. Both blocks are fail-soft and never break the turn.
+
+Pi's optional query scout uses the Pi extension context model seam
+(`ctx.modelRegistry.streamSimple`, falling back to `stream` or `complete`, with
+the active `ctx.model`) when the host exposes it, with the same `auto`/`always`/
+`deterministic` gates, 3-second hard deadline, 600-token cap, sanitized query cap
+and content-free miss logs. A host/mock without that seam, and Pi child/worker
+sessions, skip the scout and keep deterministic recall. Pi child/subagent
+processes receive only the memory-aware prompt transform on top of
+`--append-system-prompt` and use the child's own or inherited `memory` options;
+worker or child sessions without authorized memory tools receive no blocks.
 
 `inject: false` or `max_inject: 0` disables automatic summaries, not the memory
-tools. When summaries are enabled one store connection is reused for the host
+tools; on Pi, `max_inject: 0` also hides turn recall, while `inject: false` only
+disables the summary table (session focus and recall still read the store).
+When summaries are enabled one store connection is reused for the host
 hook pipeline (OpenCode HookService or the Pi hook pipeline) instead of reopening
 SQLite on every system-prompt transform; disabling summaries also skips that
-open. `memory_write`, `memory_recall`, `memory_list`,
+open. Pi session-focus/recall reads reuse the same lazy pipeline connection when
+available. `memory_write`, `memory_recall`, `memory_list`,
 `memory_read` and `memory_update` operate within the caller's allowed
 workspace/role scope.
 If a writable memory database opens with a missing synchronization trigger,
@@ -372,8 +452,8 @@ directory for this database. Restart the host after changing the environment.
 Project memories live in `<workspace>/.rolebox/memory.db`. Use
 `scope: workspace_role` for private project notes (the write default for a role)
 and `scope: workspace` for shared project knowledge. With no active role, choose
-`workspace` explicitly. DSH session-focus entries use `workspace_role` when a
-role is active.
+`workspace` explicitly. DSH and Pi session-focus entries use `workspace_role`
+when a role is active.
 
 Opening an existing memory database whose schema is current performs no WAL
 switch or schema write, so read-only workspaces can still use reads such as

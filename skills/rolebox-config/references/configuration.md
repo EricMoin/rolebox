@@ -26,12 +26,24 @@ trimmed before use. Pi session reads resolve `<harness-home>/sessions`
 
 Pi also enforces these host-side limits:
 
-- `resources_discover` receives the deduplicated union of registered
-  role/subagent skill directories. Each skill `name` is assigned to its first
-  occurrence in role/subagent traversal order, so another directory exposing
-  the same skill name does not emit a second path (Pi treats duplicate names as
-  collisions and skips them). A role with two distinct skill names exposes
-  both directories; each unique skill directory is returned once.
+- `resources_discover` is scoped to the session's active role/agent: it returns
+  only the skill directories registered for that role id (or the seeded
+  role/subagent id in a `ROLEBOX_ACTIVE_AGENT` child process). When no active
+  role resolves (no session selection or an explicit base-agent clear), it
+  falls back to the deduplicated union of every registered role/subagent skill
+  directory. Each skill `name` is assigned to its first occurrence in
+  role/subagent traversal order, so another directory exposing the same skill
+  name does not emit a second path (Pi treats duplicate names as collisions and
+  skips them); a later role whose skill name collides with an earlier role's
+  skill may not receive that directory while active. A role with two distinct
+  skill names exposes both directories; each unique skill directory is returned
+  once. Pi emits `resources_discover` only on startup and reload, so `/role` or
+  `Ctrl+Shift+R` switching needs `/rolebox-reload` (top-level Pi only; uses the
+  host command-context `reload()` and reports an error through `ui.notify` when
+  unavailable or failed) or Pi's `/reload` to refresh role-scoped skills.
+  Reload emits `session_shutdown`/`session_start`/`resources_discover`; rolebox
+  disposes its old runtime, reinitializes and restores the session's persisted
+  role (including a persisted `defaultRole` activation) before rediscovery.
 - `session_*` tools validate the model-controlled `session_id`: non-empty,
   at most 200 characters, characters `[A-Za-z0-9._-]` only, not `.`/`..`, no
   `..` substring, no trailing `.`, no Windows reserved device name
@@ -44,15 +56,79 @@ Pi also enforces these host-side limits:
   `0700` directories and `0600` files, and rejects symlinked or non-regular
   sidecar files. Native session listing/reads also skip symlinked workspace
   session directories.
-- The Pi prompt no longer advertises withheld `loop_*` tools or `/stop-loop`;
-  orchestration is graph-only. `/stop-loop` stays registered but unadvertised.
+- Pi registers the shared six `loop_*` tools backed by its live LoopCoordinator;
+  `|loop|` starts a loop through the shared chat-message logic and `/stop-loop`
+  cancels the active loop. `graph_wait` is registered from the Pi outcome
+  capability layer and observes the same outcome store as the other graph
+  tools. `dispatch_*` and `task_retry` stay withheld. Pi graph workers support
+  native, discover and code tool presentation: discovery activates described
+  tools and brokers `graph_worker_tools(action: "call")`; code exposes
+  `graph_worker_tools` and `graph_worker_code` and keeps granted native/proxy
+  tools active but hidden from model declarations via `prepareLoadout`. Broker
+  calls use the per-call Pi `ctx.executeTool` pipeline (validation,
+  `tool_call`/`tool_result` hooks, permissions, nested-call semantics), so
+  code presentation and broker calls require a Pi host exposing
+  `ExtensionToolContext.executeTool` and `exposure`/`prepareLoadout` (verified
+  against Pi 1.9); older hosts report broker unavailability. A worker role
+  with direct private subagents and `graph_declare` enabled receives downward
+  delegation tools (`graph_declare`, `graph_wait`, `graph_status`,
+  `graph_control`) through its spawned worker config and loopback channel; the
+  shared host grant and boundary enforce direct-child targets, own-graph scope,
+  attempt credentials and refusal of `graph_audit`. Leaf workers cannot
+  delegate. The Pi host `tool_call`
+  hook and tool interceptor enforce the acting top-level role's `tools:` map
+  for Pi's built-in tools and rolebox-registered tools (host names and aliases,
+  exact-over-longest-wildcard, fail-closed policy lookup; base agent
+  unrestricted, child subagent roles skipped, family seams keep their own
+  decisions), and the host `tool_result` handler maps into the shared
+  tool-after pipeline so custom `tool.execute.after` hooks and function
+  `tool_after` observe/`onToolAfter` handlers run without mutating the Pi
+  result.
   Chat activation restores by replaying the session's last user message on host
   `session_start` with reasons `startup`, `reload`, `resume` and `fork`, while
   `new` sessions and ordinary live assistant `message_start` events do not read
   the transcript. Legacy role-less/explicit resume events remain supported and
   live/fallback paths share a timestamp + content-hash dedup fingerprint.
-  Known limitation: the public-agent collaboration paragraph can still mention
-  `team_*` tools conditionally ("when available"), which Pi does not register.
+  Pi's `before_agent_start` prompt transform also renders memory awareness from
+  the shared memory store: bounded `## Session focus` (one agent-curated focus
+  entry; newer Pi compaction detected from `compaction` session entries or
+  `session_compact` markers by timestamp only, never summary text) and
+  `## Relevant memory` (current prompt captured from `message_start`/
+  `before_agent_start` state, deterministic query search, per-session/prompt/role
+  cache, focus-entry/header de-duplication, role `memory`/`tools` gating). The
+  optional query scout uses `ctx.modelRegistry.streamSimple`/`stream`/`complete`
+  with `ctx.model` when exposed (same gates, 3-second hard deadline, 600-token
+  cap, sanitized queries, closed content-free miss logs) and is skipped without
+  that seam or on child/worker sessions, leaving recall deterministic. Pi child
+  processes run only the memory-aware transform and honor the child subagent's
+  own/inherited `memory` options; worker/child sessions without authorized
+  memory tools get no blocks. All memory prompt paths fail-soft.
+  Pi also supports durable role teams when the Pi team runtime is available:
+  top-level sessions register the full `team_*` surface (prompt guidance is
+  shown only when it is wired), every team tool except `team_list_roles`
+  requires an active top-level role, and the active role's `tools:` map is
+  enforced. Managed peers run as Pi child processes with durable native
+  session identity, their role prompt and the Pi subagent tool allowlist plus
+  `team_list_roles`, `team_send_event` and `team_status`; member children use
+  the shared workspace store without a delivery loop, and lifecycle tools stay
+  in the creator's top-level process. Pi has no agent presets, wakes the
+  tracked interactive creator from peer events through the Pi host message API
+  with the exact team delivery marker
+  (busy/idle gated, with busy kept through Pi auto-retry/post-run-compaction
+  `agent_end` until `agent_settled`/shutdown or the host reports idle; the
+  creator's tracked active role is re-checked before each wake, so a role
+  change refuses the prompt and pauses the team with the cursor retained; host
+  session entries or the native session file acknowledge a final assistant turn
+  after the marker; Pi's void messaging APIs mean acceptance is confirmed from
+  matching host lifecycle/message events or session entries within a bounded
+  window, and an unconfirmed or failed injection pauses the team with the
+  cursor retained; child/team-member/graph-worker processes are not tracked),
+  and binds member spawning to the Pi process workspace. External interactive
+  prompts targeting a different session id (or an unknown current session) or a
+  mismatched active role are refused, and per-message model overrides are
+  unsupported on Pi. See
+  [Role teams](orchestration.md#role-teams-dsh-and-pi).
+- Pi active-role state is session-scoped (`sessionManager.getSessionId()`): `/role`, `Ctrl+Shift+R`, persisted `rolebox-active-role` restore, base-model snapshots, fork inheritance from `previousSessionFile`/previous entries and project `defaultRole` for `new`/`startup` sessions with no selection all operate per session. Explicit clears persist as the base agent and are never replaced by `defaultRole`. A `defaultRole` activation or fork-inherited selection is persisted as that session's own `rolebox-active-role` entry without announcing the switch, so reload/resume and later forks keep the role; restoring a session's own persisted entry does not re-persist. Fork inheritance requires the host-exposed parent file (with a persisted entry, or a header naming a live parent session with an in-memory selection) or explicit previous entries; an in-memory parent with no file or entries cannot be inherited. Child/graph-worker Pi processes (`ROLEBOX_ACTIVE_AGENT`) do not register the role switcher or `/rolebox-reload` and keep their seeded role fixed; their `resources_discover` resolves that seeded role/subagent id. Top-level Pi sessions register `/rolebox-reload` to run Pi's reload flow (dispose/reinitialize rolebox, restore the persisted role before `resources_discover`, refresh role-scoped skill paths); it notifies an error when the host lacks command-context `reload()` or the reload fails. Model-switch and base-model restore failures warn through `ui.notify` when UI exists and `log.warn` always, keep the current model, and remain non-throwing in non-UI/print/JSON modes. An explicit event/context `agent` field still overrides the session-scoped role in agent extraction, tool policies, memory/context identity and worker-channel calls.
 
 The workspace's `rolebox/`, when present, replaces `<harness-home>/rolebox/` as
 the role discovery root. It does not relocate global skills, functions or
@@ -263,7 +339,7 @@ Codex where `rolebox sync codex` also writes and registers a local marketplace.
 | Harness | Integration |
 | --- | --- |
 | OpenCode | Register `rolebox` in the host's `plugin` array; the 2.x server entry is `rolebox/server` |
-| Pi | Load the package's Pi extension, `rolebox/pi`, through the host package/extension mechanism |
+| Pi | Load the package's Pi extension, `rolebox/pi`, through `pi install npm:rolebox` or `rolebox sync pi`; `rolebox sync pi` writes the extension entry into `<pi-home>/settings.json` |
 | DSH | Install the `rolebox` bundle with the host plugin manager; the package ships `dsh/cordis.patch.yml` |
 | Codex | Run `rolebox sync codex`, then `codex plugin add rolebox@rolebox` to install or refresh the local cache; restart Codex |
 | Antigravity | Run `rolebox sync antigravity` to write `<antigravity-config>/plugins/rolebox`; Antigravity discovers and enables it automatically without editing `config.json` |
@@ -276,6 +352,45 @@ existing regular file or directory at the destination, and skill resolution
 accepts only that managed direct link as the containment exception (see
 [Assets and functions](assets.md)). The built-in skill's synchronization itself
 does not register a plugin, enable an MCP server, or install a model provider.
+
+For Pi, `rolebox sync pi` deploys roles and the built-in skill and registers the
+extension entry in `<pi-home>/settings.json` idempotently: it preserves other
+settings keys, existing `extensions` entries and the file mode, creates the
+file when absent, treats a zero-byte file as empty settings (`{}`), and refuses
+whitespace-only or malformed JSON without modifying it. If top-level
+`extensions` filter entries would still disable the appended entry — plain
+include globs that do not match it, matching `!` exclusions, or matching `-`
+force-excludes — `sync pi` refuses without modifying the file and reports the
+concrete conflicting patterns instead of appending duplicate entries.
+`rolebox status` reports Pi registration only when Pi would load rolebox's
+extension: a rolebox `packages` entry (`npm:rolebox`, a git repo named
+rolebox, or a local package/repo path whose `package.json` names rolebox) whose
+plain manifest loads at least one enabled rolebox extension (an explicit
+`pi.extensions: []`, a manifest declaring only other resources, or manifest
+`!`/`-` overrides that exclude the entry count as unregistered; a configured
+but not-yet-built entry still counts lexically) or whose object-form filter
+(`extensions`, `autoload`) keeps an extension enabled under Pi 1.9's
+`collectManifestFiles`/`collectDefaultResources` rules (an empty `extensions`
+array, `autoload: false` without a positive extension include, or matching
+`!`/`+`/`-` filters count as unregistered; convention `<root>/extensions`
+entries such as `extensions/pi.js` are eligible when the manifest has
+`pi.extensions: []` or is skills-only and the filter supplies extension
+patterns such as `+extensions/pi.js`, or when the manifest lacks an
+`extensions` field and the filter uses default collection, while default
+collection with an explicit `pi.extensions: []` still loads none), or an
+`extensions` entry pointing at rolebox's Pi entry or a directory where Pi
+discovers it (`package.json` `pi.extensions`, `index.ts`/`index.js`, or
+`.ts`/`.js` files including symlinks). Top-level `extensions` entries collect
+files only from plain (non-pattern) entries, then relative, basename and
+absolute include globs, `!` glob exclusions and `+`/`-` overrides apply to that
+candidate set; a standalone `+entry` without a plain entry loads nothing.
+Relative paths resolve against the Pi config home and `~` is expanded; missing
+or malformed settings report unregistered. Only the user-level
+`<pi-home>/settings.json` is inspected or edited, not project
+`.pi/settings.json` or auto-discovered `<pi-home>/extensions`. If a filtered
+package object disables the rolebox extension and appending the extension entry
+enables it, `rolebox sync pi` appends the rolebox extension entry instead of
+treating it as registered.
 
 DSH graph and loop workers support the published `0.2.2-rc.5` host line and source
 hosts with flattened activation task options; the declared minimum remains
@@ -729,7 +844,10 @@ corrections reach a later prompt. `system.transform`, `hooks.builtin` and
 `hooks.recovery` remain unsupported (see [Runtime features](runtime.md#hooks-and-recovery)).
 Role prompts/context reach DSH sessions through the host `systemPrompt`
 registry, tool policy through the DSH role-tool guard/discovery adapters, and
-memory recall/workflow through the DSH entry's own providers.
+memory workflow/session focus/turn recall through the DSH entry's own providers.
+On Pi, memory workflow/session focus/turn recall reach sessions through the
+`before_agent_start` prompt transform, with the optional query scout using the
+Pi model registry seam when the host exposes it.
 
 ### Rolebox Workbench in DSH Web
 
@@ -810,7 +928,7 @@ top-level role in the composer to create a team with `team_create`, then invite
 peers with `team_add`. Members publish results to their existing team with
 `team_send_event`. Team tools require a host with durable sessions. Check
 `enabledNamespaces` and the role's tool policy if an expected tool is missing.
-See [Role teams](orchestration.md#role-teams-dsh).
+See [Role teams](orchestration.md#role-teams-dsh-and-pi).
 
 New teams use the creator's active preset for their peers. For example, select
 Workbench in the creating conversation and call `team_create`. Each peer starts
@@ -867,7 +985,7 @@ Setting a role's mode to `primary` and activating it for a new session are
 different operations. First identify the harness; there is no universal
 project-scoped automatic-activation setting across the supported hosts.
 
-For project-level role promotion on OpenCode, the Codex MCP server and
+For project-level role promotion on OpenCode, Pi, the Codex MCP server and
 Antigravity, write `<workspace>/.rolebox/config.json`:
 
 ```json
@@ -893,7 +1011,7 @@ settings.
 The project `copilot.draft` block is the middle precedence layer for DSH
 composer draft suggestions: the acting role's `copilot.draft` wins per field,
 then this project block, then the global `config.yaml` block. Only DSH reads it;
-the same JSON file's `defaultRole` is read by OpenCode, the Codex MCP server and
+the same JSON file's `defaultRole` is read by OpenCode, Pi, the Codex MCP server and
 Antigravity. The copilot files are read once at plugin boot (no watching), and an
 invalid value is treated as absent so a lower source can supply it. See [Runtime](runtime.md#copilot-suggestions-and-automatic-continuation).
 
@@ -901,7 +1019,7 @@ invalid value is treated as absent so a lower source can supply it. See [Runtime
 | --- | --- |
 | OpenCode 1.x / 2 | Reads project `defaultRole`, promotes that role to `primary`, and demotes other primaries to `all`. This does not set the host's default-agent selection or force a switch in an existing conversation. |
 | DSH | Does not read project `defaultRole` for role selection. The rolebox plugin's `defaultRole` promotes role mode; its `activeRole` activates a valid primary role for a new root session without a saved selection. |
-| Pi | Does not read project `defaultRole`. Select with `/role <role-id>`; the role switcher restores the saved choice when that session resumes. Clearing with `/role none`, `/role off`, `/role clear` or the selector's clear entry restores the host model active before the first role switch; the base-model reference is persisted with the role entry, so clearing after `/resume` still restores the pre-role model. A fresh session without a saved choice is not automatically activated by this JSON file. |
+| Pi | Reads project `defaultRole` at boot, promotes that role to `primary` and demotes other primaries to `all` before agent registration; invalid or missing values warn and are ignored. On `session_start`, a `new`/`startup` session with no persisted/in-memory selection and no `ROLEBOX_ACTIVE_AGENT` child seed activates that default (model, prompt and status) and persists its `rolebox-active-role` selection without announcing the switch, so reload/resume and forks of that session keep the role. Select per session with `/role <role-id>`; each session persists and restores its own `rolebox-active-role` entry, and an explicit clear persists as the base agent and never falls back to `defaultRole`. A fork with no own entry inherits the parent selection from `session_start.previousSessionFile` when the host exposes it (including a `defaultRole`-activated or previously inherited parent selection) and persists the inherited selection into the fork. Child and graph-worker processes do not register `/role` or its shortcut and keep their seeded role. Clearing restores that session's pre-role base model; unresolved role models or failed `setModel()` surface a warning notification/warn log and keep the current model. |
 | Codex | The MCP server reads project `defaultRole` at boot, promotes that role to `primary` and demotes other primaries to `all` before generating native agents and building the runtime. It does not switch an existing native agent, model or conversation prompt; public roles remain generated native agents selected through Codex, and private children launch through the owning role's graph. |
 | Antigravity | Reads project `defaultRole` at `SessionStart` for new interactive conversations and injects that role's prompt (graph workers launched via `graph_declare` retain their assigned worker role). Use `role_switch` to change or clear the active role in-session. |
 

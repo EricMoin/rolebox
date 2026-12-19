@@ -9,6 +9,7 @@
 
 import { describe, it, expect, vi } from "vitest";
 import { PiLightweightServiceStack } from "../../../../src/platform/adapters/pi/service-stack.ts";
+import { createTeamTools } from "../../../../src/team/tools.ts";
 import type { ResolvedRole } from "../../../../src/types.ts";
 
 // ── Minimal mock role data ─────────────────────────────────────────────────
@@ -117,6 +118,27 @@ describe("PiLightweightServiceStack", () => {
     ]);
     for (const name of registeredNames) {
       expect(allKnown.has(name)).toBe(true);
+    }
+  });
+
+  it("registers supplied team tools without changing the base surface otherwise", async () => {
+    const registeredNames: string[] = [];
+    const mockPi = {
+      registerTool: (toolDef: { name: string }) => registeredNames.push(toolDef.name),
+      on: () => {},
+    };
+    const stack = new PiLightweightServiceStack({
+      pi: mockPi,
+      resolvedRoles: [emptyRole],
+      teamTools: createTeamTools({} as never),
+    });
+    const count = await stack.init();
+    expect(count).toBe(REQUIRED_TOOLS.length + OPTIONAL_TOOLS.length + 8);
+    for (const name of [
+      "team_list_roles", "team_create", "team_add", "team_send_event",
+      "team_status", "team_remove", "team_delete", "team_resume",
+    ]) {
+      expect(registeredNames).toContain(name);
     }
   });
 

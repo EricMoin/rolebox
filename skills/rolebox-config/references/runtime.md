@@ -460,15 +460,101 @@ DSH also runs rolebox functions natively; see
 [assets.md](assets.md#functions-on-dsh). Teams on DSH require a mounted
 session-persistence service (the benchmark host mounts the packaged JSONL
 module); `team_create` otherwise reports that durable team sessions are
-disabled. Loop dispatch resolves the acting role rather than the live session
+disabled. On Pi, durable teams are wired in the top-level Pi entry: the parent
+owns one shared-team runtime per realpath workspace, restores existing workspace
+team state after tool/prompt registration, forwards canonical
+`session.idle`/`session.status`/`session.error`/`session.deleted` events, and
+disposes runtimes/subscriptions on `session_shutdown` or signal/exit shutdown.
+Managed peers are Pi child processes with durable native sessions under
+`.rolebox/pi-sessions` and descriptors/leases under `.rolebox/pi-team-sessions`;
+member child processes are marked `ROLEBOX_TEAM_MEMBER` with their seeded
+`ROLEBOX_ACTIVE_AGENT` role and shared workspace, expose only
+`team_list_roles`/`team_send_event`/`team_status`, and never start a delivery
+loop. Pi has no agent-preset registry, wakes the tracked interactive creator
+from peer events through the Pi host message API with the exact team delivery
+marker (busy/idle gated with busy kept through auto-retry/post-run-compaction
+`agent_end` until `agent_settled`/shutdown or the host reports idle; the
+creator's active role is re-checked before each wake and a role change refuses
+the prompt and pauses the team with the cursor retained; host session entries or
+the native Pi session file acknowledge a final assistant turn after the marker;
+because Pi's void messaging APIs swallow async failures, acceptance is confirmed
+from host lifecycle/message events or session entries within a bounded window
+and an unconfirmed or failed host injection pauses the team and retains its
+cursor without marking the session busy; the tracked session must match the
+current top-level session id, and child/team-member/graph-worker processes are
+not tracked), and keeps lifecycle tools only in the creator's top-level
+process; see [orchestration.md](orchestration.md#role-teams-dsh-and-pi) for
+the full Pi contract and limits. Loop dispatch resolves the acting role rather than the live session
 id, so a multi-round loop can complete. Prompt/context delivery still uses the
 host `systemPrompt` registry (full profiles); memory recall/scout are wired
-separately in the DSH entry.
+separately in the DSH entry, while Pi renders memory focus/recall (and its
+optional query scout) in the `before_agent_start` prompt transform described
+below.
 
-Pi runtime notes: the Pi system prompt no longer advertises withheld `loop_*` tools or
-`/stop-loop` (orchestration is graph-only; `/stop-loop` remains registered but unadvertised).
-Pi custom hook `module` paths resolve relative to each declaring role's own
-directory rather than the workspace working directory.
+Pi memory awareness lives in the same `before_agent_start` transform: it appends
+the bounded `## Relevant memory` and `## Session focus` blocks from the shared
+memory store, so Pi memory is no longer limited to the static session-start
+summary table. The current user prompt is captured from Pi
+`message_start`/`before_agent_start` session state (never by reading a stale
+previous-turn transcript); synthetic user injections clear the captured prompt.
+Recall caches renders per session/prompt/role, excludes focus-owned entries,
+does not repeat an existing block heading, and honors role `memory.recall`,
+`recall_mode`, `max_inject` (0 hides recall) and `min_relevance`, plus the role
+`tools` map and registered-tool availability. Session focus reads the one
+agent-curated focus entry and detects a newer compaction from Pi `compaction`
+session entries or the `session_compact` event marker using timestamps only —
+compaction summary text is never copied, stored or rendered. Both blocks are
+fail-soft and never break `before_agent_start`. Pi's optional query scout uses
+the extension context model seam (`ctx.modelRegistry.streamSimple`, falling back
+to `stream`/`complete`, with the active `ctx.model`) when present, applying the
+same `auto`/`always`/`deterministic` gates, 3-second hard deadline, 600-token
+cap, query sanitization/caps and content-free miss logging as DSH; without that
+seam, or for child/worker sessions, recall stays deterministic. Pi child/subagent
+processes run only this memory-aware prompt transform on top of
+`--append-system-prompt` and resolve the child subagent's own or inherited
+`memory` options; worker/child sessions without authorized memory tools receive
+no memory blocks. Focus/recall reads reuse the Pi hook pipeline's lazy store
+connection when available and still work when summary injection is disabled.
+
+Pi runtime notes: Pi registers the shared six-tool `loop_*` surface backed by
+its live LoopCoordinator and starts loops from `|loop|` through the shared
+chat-message logic; `/stop-loop` cancels the active loop, and `graph_wait`
+waits against the same outcome store as the other Pi graph tools. The Pi host
+`tool_call` hook and tool interceptor enforce the acting top-level role's
+`tools:` map for every tool call, including Pi's built-in tools (`bash`,
+`read`, `write`, `edit`, `grep`, `find`, `ls`, ...) and rolebox-registered
+tools, with host names and common aliases (`Bash`, `Read`, `Write`, `Edit`,
+`Glob`, `Grep`, `ApplyPatch`, `ReadImage`, `WebFetch`, `WebSearch`),
+exact-over-longest-trailing-wildcard precedence, fail-closed policy lookup, and
+the base agent unrestricted; child subagent roles are skipped (their spawned
+tool allowlist/worker grant governs them). Rolebox-registered tools invoked by
+a graph worker through the host worker channel are checked against the known
+worker agent's `tools:` map in addition to the worker grant;
+`graph_submit_outcome` and the worker process's native Pi tools follow the
+worker grant/allowlist instead, not the role `tools:` map (matching DSH's
+worker exemption). Pi graph workers support native, discover and code tool
+presentation: code exposes `graph_worker_tools` and `graph_worker_code` and
+keeps granted native/proxy tools active but hidden from model declarations via
+`prepareLoadout`; `graph_worker_tools(action: "call")` and `graph_worker_code`
+broker through the per-call Pi `ctx.executeTool` pipeline (validation,
+`tool_call`/`tool_result` hooks, permissions and nested-call semantics; Pi's
+never-reject `isError` outcomes map to failed worker results). Code
+presentation and the broker require a Pi host exposing
+`ExtensionToolContext.executeTool` and `exposure`/`prepareLoadout` (verified
+against Pi 1.9); older hosts report broker unavailability. A Pi worker role
+with direct private subagents and `graph_declare` enabled receives downward
+delegation tools and direct-child instructions; the shared host boundary
+enforces direct-child targets, own-graph scope, attempt credentials and refusal
+of `graph_audit`. Leaf workers cannot delegate. Computer-use/browse-use family
+seams keep their own per-role decisions.
+Pi maps the host `tool_result` event into the shared tool-after pipeline
+(`handleToolAfter`) with the shared text projection of result content
+(`[tool error]` prefix on errors): custom `tool.execute.after` hooks and
+function `tool_after` observe/evidence and `onToolAfter` handlers run once per
+result, the handler never blocks or mutates the Pi results, failures are
+contained/logged, and shutdown unsubscribes it. Pi custom hook `module` paths
+resolve relative to each declaring role's own directory rather than the
+workspace working directory.
 Pi chat activation subscribes to both `message_start` and host `session_start`:
 for `startup`, `reload`, `resume` and `fork` it replays the session's last user
 message to restore function activation, while `reason: "new"` and ordinary live
@@ -484,11 +570,47 @@ rejects symlinked or non-regular sidecar files along with symlinked sidecar
 roots/ancestor components (including a symlinked `.rolebox`), skips symlinked
 native workspace session directories when listing/reading, writes prompt/dedup
 files atomically, and transcript replay/restore is read-only without synthetic
-completion events. Clearing the active role (`/role none`, `/role off`,
-`/role clear`, or the selector's clear entry) restores the host model that was
-active before the first role switch; the base-model reference is persisted in
-the active-role entry, so a clear after `/resume` still restores the pre-role
-model, and a failed or unresolved model restore still clears the role.
+completion events. Pi active-role state is session-scoped: `/role`,
+`/role none`/`off`/`clear` and `Ctrl+Shift+R` resolve the current session from
+the command/event/extension context, `/role` persists `rolebox-active-role`
+into that session, and `session_start` restores that session's own entry
+(including an explicit `null` clear, which stays the base agent and is never
+replaced by `defaultRole`) without re-persisting or announcing. A `defaultRole`
+activation or fork-inherited selection is persisted as that session's own
+`rolebox-active-role` entry without announcing the switch, so reload/resume and
+later forks keep the role. A fork with no
+own entry inherits the parent selection from `session_start.previousSessionFile`
+(or explicit previous entries) when the host exposes it; an in-memory parent
+with neither cannot be inherited. Explicit event/context `agent` fields still
+take precedence over the session-scoped role in agent extraction and tool
+policies. Project `defaultRole`
+is promoted and validated before agent registration and applied only to
+`new`/`startup` sessions with no persisted/in-memory selection and no
+`ROLEBOX_ACTIVE_AGENT` seed; invalid values warn and are ignored. Child and
+graph-worker Pi processes do not register the switcher or `/rolebox-reload` and
+keep their seeded role fixed. Top-level Pi sessions register `/rolebox-reload`,
+which runs the host `reload()` flow and reports an error through `ui.notify`
+when the host lacks command-context `reload()` or the reload fails, without
+throwing into Pi. Pi `resources_discover` is scoped to the session's active
+role/agent: it returns only that role's registered skill directories, resolves
+a child process's seeded `ROLEBOX_ACTIVE_AGENT` id to that subagent's own
+skills, and falls back to the deduplicated union of every registered
+role/subagent skill directory when no active role resolves (unrecorded session
+or explicit base-agent clear). Global skill-name deduplication keeps the first
+role/subagent occurrence, so a later role exposing the same skill name does not
+receive that directory while active. Pi discovers resources only at startup
+and reload, so after `/role` run `/rolebox-reload` (or Pi's `/reload`) to
+refresh role-scoped skills; reload emits `session_shutdown`/`session_start`/
+`resources_discover`, rolebox disposes and reinitializes its runtime, and the
+session's persisted role (including a persisted `defaultRole` activation) is
+restored before rediscovery. Clearing restores that session's pre-role base
+model, whose
+reference is kept across role switches and persisted with the active-role entry
+so it survives `/resume`; if a role model cannot be parsed/resolved, is absent
+from the Pi model registry, or `setModel()` returns false/throws, Pi still
+switches (or keeps the current model on restore), surfaces a `ui.notify`
+`warning` when UI exists plus `log.warn` on every host, and never throws in
+non-UI/print/JSON modes.
 
 Declare custom hooks in `role.yaml`:
 
@@ -977,7 +1099,16 @@ warnings as the global file, and a non-object block is warned about and
 ignored. Role notification configuration replaces scalar defaults and the
 channel list, merging events by key on top of the global configuration. Role
 notifications are wired on OpenCode (v1 and v2) and Pi; DSH, Codex and
-Antigravity do not install the notification service.
+Antigravity do not install the notification service. On Pi, prompts delivered
+to the top-level interactive session are checked against the tracked current
+session id: a different target (or an unknown current session) is refused with
+a warning and a `session.error` when a bridge is present instead of being
+injected into the wrong session; external per-message model overrides are
+refused as unsupported, and an explicit `agent` must match the interactive
+session's active role (base-agent or unknown role refuses). Matching sessions
+and callers that omit agent/model keep the existing delivery path, managed
+child/team-member sessions bypass the interactive checks, and a host without a
+tracker retains the legacy fallback.
 
 ## Dispatch checkpoints
 
@@ -1185,4 +1316,7 @@ tools:
 
 These policies also match `rb_` collision aliases by their canonical names.
 Node `tools` lists are legacy metadata and cannot grant a denied tool; native,
-discovery and code presentation use the same worker permissions.
+discovery and code presentation use the same worker permissions. On Pi, code
+presentation's hidden-declaration view and `ctx.executeTool` broker preserve
+the same worker grant, `tool_call` hook and permission decisions as native
+calls.
