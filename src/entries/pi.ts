@@ -1,9 +1,10 @@
 import { registerPiGraphWorker } from "../platform/adapters/pi/execution/graph-worker.ts";
+import { createPiOwnedSessionScope } from "../platform/adapters/pi/execution/graph-session-scope.ts";
+import { createPiGraphNotificationSender } from "../platform/adapters/pi/execution/graph-notifications.ts";
 import { createPiHostState } from "../platform/adapters/pi/host-state.ts";
 import { resolvePiChildModel } from "../platform/adapters/pi/child-model.ts";
 import { buildGraphWorkerRolePrompt, findGraphWorkerRole } from "../prompt/graph-worker.ts";
 import { buildPublicAgentsBlock } from "../prompt/builder.ts";
-import { createGraphNotificationSender } from "../platform/graph-notifications.ts";
 import { openGraphWorkerChannel } from "../graph/application/worker-channel.ts";
 import { piWorkerToolConfig, piWorkerToolAllowed, type PiWorkerToolConfig } from "../platform/adapters/pi/tools/worker-tools.ts";
 import type { CanonicalToolDef } from "../platform/types.ts";
@@ -742,6 +743,18 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     const sessionAdapter = new PiProcessSessionAdapter(undefined, piSessionDir);
     sessionAdapter.setEventBridge(eventBridge);
 
+    // Pi-owned graph scope: refreshed on session_start from the active Pi
+    // session directory, workspace sidecars/native transcripts, team peer
+    // descriptors and the current session id.
+    const teamWorkspace = resolvePiTeamWorkspace(process.env, process.cwd());
+    const piOwnedScope = createPiOwnedSessionScope({
+      workspace: process.cwd(),
+      additionalWorkspaces:
+        teamWorkspace === process.cwd() ? [] : [teamWorkspace],
+      activeSessionDir: hostState.sessionDir(),
+      currentSessionId: hostState.sessionId(),
+    });
+
     // Recover orphaned Pi sessions from sidecar files.
     const recoveredSessions = await sessionAdapter.recoverOrphanedSessions();
     if (recoveredSessions > 0) {
@@ -1193,8 +1206,23 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // configuration keyed by (graph, node, outcome), so a worker can neither
     // author nor select the command.
     let graphSessionId: (() => string | undefined) | undefined;
+    const graphWait = new GraphWait(outcomeStoreRoot);
     const graphApplication = GraphApplication.open({
-      notifications: { send: createGraphNotificationSender(notifyClient, id => graphSessionId?.() === id) },
+      notifications: {
+        send: createPiGraphNotificationSender({
+          client: notifyClient,
+          canDeliver: id => graphSessionId?.() === id,
+          waiter: graphWait,
+          onSuppressed: notification => {
+            log.debug("Graph notification suppressed for active graph_wait", {
+              graphId: notification.graphId,
+              runId: notification.runId,
+              sessionId: notification.sessionId,
+            });
+          },
+        }),
+        ownedSessionIds: () => piOwnedScope.sessionIds(),
+      },
       workspaceDir: process.cwd(),
       storeRoot: outcomeStoreRoot,
       deliver: outcomeDelivery.deliver,
@@ -1241,7 +1269,6 @@ export default async function(pi: PiExtensionApi): Promise<void> {
       watchCompletion: outcomeDelivery.watchCompletion,
     });
     outcomeHost = graphApplication.host;
-    const graphWait = new GraphWait(outcomeStoreRoot);
     bridgeUnsubscribers.push(() => { graphWait.close(); outcomeDelivery.close(); graphApplication.close(); });
     let workerToolDefinitions: Readonly<Record<string, CanonicalToolDef>> = {};
     const workerToolConfigs = new Map<string, PiWorkerToolConfig>();
@@ -1327,21 +1354,26 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // process is continued from its persisted state, and one that was declared
     // but never started gets its first execution — through the same runtime
     // entry the declaration seam uses. Opt-out: `ROLEBOX_ENGINE_RECOVERY`.
+    //
+    // Deferred to the first top-level `session_start` (non-session CLI
+    // invocations such as `pi --help` perform no recovery), skipped in
+    // child/team-worker processes, and filtered to Pi-owned session origins so
+    // foreign (e.g. DSH) graphs in the shared workspace store are untouched.
     const graphRecoveryValue = (process.env.ROLEBOX_ENGINE_RECOVERY ?? "").trim().toLowerCase();
     const graphRecoveryEnabled =
       graphRecoveryValue !== "off" &&
       graphRecoveryValue !== "0" &&
       graphRecoveryValue !== "false";
-    // The sweep names each graph's RECORDED declaring invocation (the host's
-    // own per-graph fact, in memory and on disk). The boot session is
-    // deliberately NOT substituted for it: a graph declared by another
-    // invocation would then be attributed to whichever session happens to be
-    // current, and a dispatch it arms would run under a parent it never had.
-    // A graph with no recorded origin re-arms nothing and says so in the
-    // report's per-effect refusals.
-    if (graphRecoveryEnabled) {
-      try {
-        const outcomeRecovery = await outcomeHost.recoverDeclaredGraphs();
+    let bootGraphRecoveryPromise: Promise<void> | undefined;
+    const runPiBootGraphRecovery = (): void => {
+      if (isChildProcess || !graphRecoveryEnabled || bootGraphRecoveryPromise !== undefined) return;
+      const host = outcomeHost;
+      if (!host) return;
+      bootGraphRecoveryPromise = (async () => {
+        try {
+          const outcomeRecovery = await host.recoverDeclaredGraphs({
+            sessionIds: piOwnedScope.sessionIds(),
+          });
         if (
           outcomeRecovery.started.length > 0 ||
           outcomeRecovery.resumed.length > 0 ||
@@ -1409,7 +1441,7 @@ export default async function(pi: PiExtensionApi): Promise<void> {
         // was listening is applied through the SAME completion bridge — and any
         // execution the manager cannot name is reported as unwatched rather
         // than silently awaited.
-        const watching = await outcomeHost.retainAwaitingCompletions(
+        const watching = await host.retainAwaitingCompletions(
           outcomeRecovery.awaitingCompletion,
         );
         if (
@@ -1426,12 +1458,25 @@ export default async function(pi: PiExtensionApi): Promise<void> {
             ),
           });
         }
-      } catch (err) {
-        log.warn("Declared outcome graph recovery failed", {
-          error: formatError(err),
-        });
-      }
-    }
+        } catch (err) {
+          log.warn("Declared outcome graph recovery failed", {
+            error: formatError(err),
+          });
+        }
+      })();
+    };
+
+    onSessionStartHandler = (event, ctx) => {
+      const sessionId =
+        extensionEventSessionId(isExtensionRecord(event) ? event : {}, ctx) ??
+        hostState.sessionId();
+      piOwnedScope.refresh({
+        currentSessionId: sessionId,
+        activeSessionDir: hostState.sessionDir(),
+      });
+      graphApplication.notifications?.refresh();
+      runPiBootGraphRecovery();
+    };
 
 
     // ── session.status synthesis ────────────────────────────────────────
