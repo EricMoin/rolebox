@@ -29,7 +29,7 @@
  * are structural too. `@deepseek-ai/*` is imported type-only — the cordis `Events`
  * interface and the `declare module` augmentations that extend it — so those imports
  * erase at build time. This module MUST NOT value-import `@deepseek-ai/*` and MUST
- * NOT import from `@opencode-ai/*`.
+ * NOT import from an OpenCode host package.
  *
  * @module
  */

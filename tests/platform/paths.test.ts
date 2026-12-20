@@ -187,9 +187,9 @@ describe("platform path modules stay free of platform SDK imports", () => {
     resolve(import.meta.dirname, "../../src/platform/factory.ts"),
   ];
   const importsPlatformSdk = (specifier: string) =>
-    specifier.includes("@deepseek-ai/") || specifier.includes("@opencode-ai/");
+    specifier.includes("@deepseek-ai/") || specifier.includes("@opencode/");
 
-  it("contains no @deepseek-ai/* or @opencode-ai/* imports", () => {
+  it("contains no @deepseek-ai/* or @opencode/* imports", () => {
     for (const file of FILES) {
       const source = readSource(file);
       expect(importReferences(source).length, `${file} has imports to inspect`).toBeGreaterThan(0);
@@ -203,15 +203,15 @@ describe("platform path modules stay free of platform SDK imports", () => {
   it("flags platform SDK imports in fixtures via AST and ignores comments and strings", () => {
     const violating = parseSourceText([
       'import type { Plugin } from "@deepseek-ai/dsh-plugin";',
-      'import { tool } from "@opencode-ai/plugin";',
+      'import { tool } from "@opencode/plugin";',
     ].join("\n"));
     const benign = parseSourceText([
-      '// import { tool } from "@opencode-ai/plugin";',
+      '// import { tool } from "@opencode/plugin";',
       'const note = "@deepseek-ai/dsh-plugin";',
       'import { join } from "node:path";',
     ].join("\n"));
     expect(forbiddenImports(violating, importsPlatformSdk).map((reference) => reference.specifier))
-      .toEqual(["@deepseek-ai/dsh-plugin", "@opencode-ai/plugin"]);
+      .toEqual(["@deepseek-ai/dsh-plugin", "@opencode/plugin"]);
     expect(forbiddenImports(benign, importsPlatformSdk)).toEqual([]);
   });
 });

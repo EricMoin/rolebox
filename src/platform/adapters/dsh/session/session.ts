@@ -54,7 +54,7 @@
  *
  * The dsh session service is consumed structurally (duck-typed). This module
  * does NOT import `@deepseek-ai/dsh-session` or any `@deepseek-ai/*` package,
- * and MUST NOT import from `@opencode-ai/*`.
+ * and MUST NOT import from an OpenCode host package.
  *
  * @module
  */

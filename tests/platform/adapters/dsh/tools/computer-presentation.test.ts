@@ -26,7 +26,7 @@ import {
 } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 import type { DshToolDefinition } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 import { buildCanonicalTools } from "../../../../../src/platform/tool-assembly.ts";
-import { opencodeCapabilities } from "../../../../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../../../../src/platform/capabilities.ts";
 import { createComputerTools } from "../../../../../src/computer/tools.ts";
 
 const COMPUTER_TOOL_NAMES = [
@@ -63,7 +63,7 @@ function compiledComputerTools(): Record<string, DshToolDefinition> {
     buildCanonicalTools({
       resolvedRoles: [],
       directory: process.cwd(),
-      capabilities: opencodeCapabilities(),
+      capabilities: fullCapabilities(),
       computerUse: true,
     }),
   ) as Record<string, DshToolDefinition>;
@@ -145,7 +145,7 @@ describe("dsh computer_* native presentation", () => {
       buildCanonicalTools({
         resolvedRoles: [],
         directory: process.cwd(),
-        capabilities: opencodeCapabilities(),
+        capabilities: fullCapabilities(),
       }),
     ) as Record<string, DshToolDefinition>;
 

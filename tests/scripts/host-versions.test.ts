@@ -46,25 +46,23 @@ describe("host-version policy table", () => {
     expect(dsh.length).toBeGreaterThan(0);
     for (const entry of dsh) expect(entry.channel).toBe("next");
     expect(hostChannelFor("@deepseek-ai/cordis")).toBe("latest");
-    expect(hostChannelFor("@opencode-ai/plugin")).toBe("latest");
-    // The v2 line is a separate scope with the same channel.
     expect(hostChannelFor("@opencode/plugin")).toBe("latest");
     expect(hostChannelFor("@earendil-works/pi-coding-agent")).toBe("latest");
     expect(hostChannelFor("typescript")).toBeUndefined();
   });
 
   it("flags host devDependencies the table does not cover", () => {
-    expect(findUntrackedHosts(["@opencode-ai/plugin", "@deepseek-ai/dsh-llm", "typescript"])).toEqual([]);
+    expect(findUntrackedHosts(["@opencode/plugin", "@deepseek-ai/dsh-llm", "typescript"])).toEqual([]);
     expect(findUntrackedHosts(["@deepseek-ai/brand-new-host", "@earendil-works/pi-tui", "zod"])).toEqual([
       "@deepseek-ai/brand-new-host",
       "@earendil-works/pi-tui",
     ]);
-    // Both opencode scopes are families: a new v1 or v2 host package is a
-    // policy error until it gets a HOST_PACKAGES row of its own, while the
-    // two tracked entries themselves never cross-match.
-    expect(findUntrackedHosts(["@opencode/plugin", "@opencode-ai/plugin"])).toEqual([]);
-    expect(findUntrackedHosts(["@opencode-ai/brand-new-host", "@opencode/brand-new-host"])).toEqual([
-      "@opencode-ai/brand-new-host",
+    // The tracked OpenCode package passes, while a new package under the same
+    // host family is a policy error until it gets a HOST_PACKAGES row.
+    expect(findUntrackedHosts(["@opencode/plugin", "@opencode/util"])).toEqual([
+      "@opencode/util",
+    ]);
+    expect(findUntrackedHosts(["@openai/brand-new-host", "@opencode/brand-new-host"])).toEqual([
       "@opencode/brand-new-host",
     ]);
   });
@@ -145,12 +143,12 @@ const PACKAGE_JSON_FIXTURE = `{
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "4.0.2",
-    "@opencode-ai/plugin": "^1.3.0",
+    "@opencode/plugin": "^2.0.18",
     "@earendil-works/pi-coding-agent": ">=0.70.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.2",
-    "@opencode-ai/plugin": "^1.3.0",
+    "@opencode/plugin": "2.5.1",
     "@earendil-works/pi-coding-agent": "0.86.0",
     "typescript": "^5.7.0"
   }
@@ -160,22 +158,22 @@ const PACKAGE_JSON_FIXTURE = `{
 describe("devDependencies pin planning", () => {
   it("rewrites only the named devDependencies pins", () => {
     const plan = planDevDependencyPins(PACKAGE_JSON_FIXTURE, [
-      { name: "@opencode-ai/plugin", version: "1.18.31" },
+      { name: "@opencode/plugin", version: "2.6.0" },
       { name: "@earendil-works/pi-coding-agent", version: "0.87.0" },
     ]);
     expect(plan.missing).toEqual([]);
     expect(plan.edits).toEqual([
-      { name: "@opencode-ai/plugin", from: "^1.3.0", to: "1.18.31" },
+      { name: "@opencode/plugin", from: "2.5.1", to: "2.6.0" },
       { name: "@earendil-works/pi-coding-agent", from: "0.86.0", to: "0.87.0" },
     ]);
     const after = JSON.parse(plan.text) as {
       peerDependencies: Record<string, string>;
       devDependencies: Record<string, string>;
     };
-    expect(after.devDependencies["@opencode-ai/plugin"]).toBe("1.18.31");
+    expect(after.devDependencies["@opencode/plugin"]).toBe("2.6.0");
     expect(after.devDependencies["@earendil-works/pi-coding-agent"]).toBe("0.87.0");
     // Peer ranges are policy, not pins: they must survive untouched.
-    expect(after.peerDependencies["@opencode-ai/plugin"]).toBe("^1.3.0");
+    expect(after.peerDependencies["@opencode/plugin"]).toBe("^2.0.18");
     expect(after.peerDependencies["@earendil-works/pi-coding-agent"]).toBe(">=0.70.0");
     expect(after.devDependencies["@deepseek-ai/cordis"]).toBe("4.0.2");
     expect(after.devDependencies["typescript"]).toBe("^5.7.0");

@@ -19,7 +19,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { OpencodeClient } from "@opencode-ai/sdk";
+import type { OpencodeClient } from "../helpers/session-adapter.ts";
 import {
   activeLoopManager,
   pendingCorrections,
@@ -35,7 +35,7 @@ import { DISPATCH_ROUND_TIMEOUT_MS, LOOP_PROGRESS_MARKER } from "../../src/loop/
 import type { DispatchInput, DispatchTask } from "../../src/dispatch/types.ts";
 import type { DispatchManager } from "../../src/dispatch/core/manager.ts";
 import type { ISessionClient } from "../../src/platform/ports/session-client.ts";
-import { OpencodeSessionAdapter } from "../../src/platform/adapters/opencode/session.ts";
+import { OpencodeSessionAdapter } from "../helpers/session-adapter.ts";
 
 const AGENT = "test-agent";
 

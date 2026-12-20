@@ -68,7 +68,7 @@ export class ToolService implements PluginService {
     // completion bridge), which this service never builds. The entry that owns
     // such a layer assembles the declared-graph tool face and hands it in
     // through `ctx.outcomeGraphTools` — dsh and Pi assemble their own, and the
-    // opencode entries pass theirs through this same seam. An entry that hands
+    // OpenCode entry passes its through this same seam. An entry that hands
     // in nothing registers no `graph_*` tool at all.
 
     // 6. Assemble shared canonical tools + OpenCode-only extras

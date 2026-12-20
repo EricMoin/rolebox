@@ -35,7 +35,7 @@
 
 ## Pi (plugin platform) parity
 
-Tool-surface parity with the opencode plugin is enforced by `tests/platform/adapters/pi/parity.test.ts`: the shared opencode tool surface — hashline/memory/web/signal/asset/reference/session/task_* plus memory_update/lsp_*/function_graph/skill_compose/context_assemble — is registered by `PiLightweightServiceStack` on Pi. The graph tools are not part of that shared surface: they come from each host's own outcome capability layer instead — on Pi that layer supplies `graph_declare` / `graph_submit_outcome` / `graph_status` / `graph_audit` / `graph_control` / `graph_wait` to the stack, and both opencode entries register the shared graph tools except `graph_wait`. Pi also registers the shared six-tool `loop_*` surface (`loop_start`, `loop_status`, `loop_cancel`, `loop_output`, `loop_history`, `loop_list`) backed by its live LoopCoordinator and, in top-level sessions, the shared `team_*` surface backed by the durable team runtime; DSH registers the same `loop_*` and `team_*` tools. See [compatibility.md](compatibility.md) for the parity matrix.
+Tool-surface parity with the OpenCode plugin is enforced by `tests/platform/adapters/pi/parity.test.ts`: the shared OpenCode tool surface — hashline/memory/web/signal/asset/reference/session/task_* plus memory_update/lsp_*/function_graph/skill_compose/context_assemble — is registered by `PiLightweightServiceStack` on Pi. The graph tools are not part of that shared surface: they come from each host's own outcome capability layer instead — on Pi that layer supplies `graph_declare` / `graph_submit_outcome` / `graph_status` / `graph_audit` / `graph_control` / `graph_wait` to the stack, and the OpenCode v2 plugin registers the shared graph tools except `graph_wait`. Pi also registers the shared six-tool `loop_*` surface (`loop_start`, `loop_status`, `loop_cancel`, `loop_output`, `loop_history`, `loop_list`) backed by its live LoopCoordinator and, in top-level sessions, the shared `team_*` surface backed by the durable team runtime; DSH registers the same `loop_*` and `team_*` tools. See [compatibility.md](compatibility.md) for the parity matrix.
 
 - `dispatch_*` and `task_retry` are intentionally withheld on OpenCode and Pi: bare dispatch calls bypass the graph engine's budget accounting and approval gates, and `task_retry` re-dispatches outside the graph engine. `loop_*` is registered on Pi and DSH; OpenCode's ToolService still withholds the loop surface.
 - `asset_hot_reload` is opencode-only and is deliberately not forwarded to Pi.
@@ -228,7 +228,7 @@ Operating-system permissions and these platform limits still apply.
   `.rolebox/computer/` instead of an image.
 - **Registration is host-side.** dsh, Pi, Codex and Antigravity register the 14 tools
   themselves (`src/entries/dsh.ts:2237-2246`, `src/entries/pi.ts:1244`,
-  `src/entries/codex.ts:138`, `src/entries/antigravity.ts:182`); the two opencode entries enforce the gate and the
+  `src/entries/codex.ts:138`, `src/entries/antigravity.ts:182`); the OpenCode v2 plugin enforces the gate and the
   explicit role restrictions as agent-config tool rules
   (`src/prompt/agent-config.ts:119-144`). A host that registers no `computer_*`
   tool shows none to any role, whatever that role's `tools:` map says.

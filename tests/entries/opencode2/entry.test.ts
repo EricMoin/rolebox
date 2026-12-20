@@ -10,7 +10,7 @@ import ts from "typescript";
  *     (node_modules/@opencode/plugin/dist/promise/plugin.d.ts:54-59). The module
  *     is imported for real and its default export is checked against that shape.
  *
- *  2. THE WIRING — `setup(ctx)` must project rolebox's v1 handler map onto the
+ *  2. THE WIRING — `setup(ctx)` must project rolebox's shared handler map onto the
  *     v2 domains: tools through `ctx.tool.transform`, tool/session hooks through
  *     `ctx.tool.hook` / `ctx.session.hook`, roles/skills/the loop-stop command
  *     through their transforms, and the event stream through
@@ -18,9 +18,9 @@ import ts from "typescript";
  *
  * The service graph is injected (`Opencode2EntryDeps`) rather than booted: the
  * real composition spawns eleven services, LSP clients and process-level
- * handlers, which is what tests/entries/opencode/entry.test.ts already covers for v1. What is
- * under test here is the ADAPTER between the two handler vocabularies, so the
- * fake hands `setup` exactly the handler map the real composition returns.
+ * handlers. What is under test here is the ADAPTER between the shared handler
+ * map and the v2 host domains, so the fake hands `setup` exactly the handler
+ * map the real composition returns.
  *
  * The fake Context is a deliberate partial: it carries only the domains the
  * entry touches, then crosses the published contract in ONE documented place
@@ -47,6 +47,7 @@ import type {
   Opencode2CreateInput,
   Opencode2SessionAdapter,
 } from "../../../src/platform/adapters/opencode2/session.ts";
+import { normalizeOpencode2Event } from "../../../src/platform/adapters/opencode2/event-bridge.ts";
 import { OpencodeWorkerTools } from "../../../src/platform/adapters/opencode/worker-tools.ts";
 import { FunctionSource, PLUGIN_ID, SkillScope } from "../../../src/constants.ts";
 import { hookState, HookState } from "../../../src/hooks/state.ts";
@@ -55,6 +56,10 @@ import { functionRuntime } from "../../../src/function/runtime-state.ts";
 import { handleChatMessage } from "../../../src/hooks/chat-message.ts";
 import type { HookDeps } from "../../../src/hooks/deps.ts";
 import type { ResolvedFunction, ResolvedRole } from "../../../src/types.ts";
+import { HookService } from "../../../src/core/services/hook-service.ts";
+import { EventBus } from "../../../src/core/event-bus.ts";
+import { fullCapabilities } from "../../../src/platform/capabilities.ts";
+import { subscribeLogRecords } from "../../../src/log/index.ts";
 
 // ── Domain shapes, derived from the real Context ────────────────────────────
 
@@ -95,12 +100,12 @@ type ToolAfterEvent = Omit<ToolBeforeEvent, "id"> & { id: string } & (
 );
 
 /**
- * The object the 1.x host hands `handleToolAfter`
- * (node_modules/@opencode-ai/plugin/dist/index.d.ts:249-258): `{ title, output,
- * metadata }`. The fake handler is typed as THIS shape, so the assertions below
- * pin the field names a 1.x consumer reads — not the v2 event's `status`.
+ * The post-tool output object the shared `handleToolAfter` contract reads:
+ * `{ title, output, metadata }`. The fake handler is typed as THIS shape, so
+ * the assertions below pin the field names consumers read — not the v2 event's
+ * `status`.
  */
-interface V1ToolAfterOutput {
+interface HandlerToolAfterOutput {
   title: string;
   output: string;
   metadata: Record<string, unknown>;
@@ -398,7 +403,7 @@ function makeRole(
 }
 
 /**
- * How much the fake v1 compaction handler contributes. `handleCompacting`
+ * How much the fake compaction handler contributes. `handleCompacting`
  * pushes its runtime-state block into `output.context` only when rolebox has
  * state to preserve (src/hooks/compaction.ts:102); an empty list models a
  * session with nothing to carry.
@@ -407,10 +412,10 @@ interface HandlerOptions {
   compactingContext?: string[];
 }
 
-/** The v1 handler map as `createPluginHooks` returns it (composition.ts:176-190). */
+/** The shared handler map as `createPluginHooks` returns it (composition.ts:176-190). */
 function makeHandlers(
   calls: string[],
-  afterOutputs: V1ToolAfterOutput[],
+  afterOutputs: HandlerToolAfterOutput[],
   options: HandlerOptions = {},
 ) {
   return {
@@ -428,7 +433,7 @@ function makeHandlers(
       input: { agent?: string; sessionID: string },
       output: { parts: Array<{ type: string; text?: string }> },
     ) => {
-      // The agent is recorded on purpose: `input.agent` is what scopes the v1
+      // The agent is recorded on purpose: `input.agent` is what scopes the shared
       // handler's work, so a case can pin what the entry forwarded.
       calls.push(`chat.message:${input.sessionID}:${input.agent}`);
       const part = output.parts[0];
@@ -443,7 +448,7 @@ function makeHandlers(
     },
     "tool.execute.after": async (
       input: { sessionID?: string; tool?: string; args?: unknown },
-      output: V1ToolAfterOutput,
+      output: HandlerToolAfterOutput,
     ) => {
       calls.push(`tool.execute.after:${input.tool}`);
       afterOutputs.push(output);
@@ -475,10 +480,10 @@ function makeDeps(role: ResolvedRole, options: HandlerOptions = {}): {
   deps: Opencode2EntryDeps;
   calls: string[];
   /** Every object the entry handed `tool.execute.after`, in call order. */
-  afterOutputs: V1ToolAfterOutput[];
+  afterOutputs: HandlerToolAfterOutput[];
 } {
   const calls: string[] = [];
-  const afterOutputs: V1ToolAfterOutput[] = [];
+  const afterOutputs: HandlerToolAfterOutput[] = [];
   const handlers = makeHandlers(calls, afterOutputs, options);
   const deps: Opencode2EntryDeps = {
     createHooks: (async () => {
@@ -637,7 +642,7 @@ function runtimeHostImports(entry: string): { scanned: number; specifiers: Set<s
 }
 
 describe("opencode v2 entry — runtime import graph", () => {
-  it("never imports @opencode-ai/plugin at runtime", () => {
+  it("imports only the v2 @opencode/plugin host package at runtime", () => {
     const { scanned, specifiers } = runtimeHostImports(
       path.resolve(import.meta.dirname, "../../../src/entries/opencode2.ts"),
     );
@@ -645,8 +650,6 @@ describe("opencode v2 entry — runtime import graph", () => {
     expect(scanned).toBeGreaterThan(100);
     // The only host package the graph loads is the v2 plugin API itself.
     expect([...specifiers]).toEqual(["@opencode/plugin (import-statement)"]);
-    // And no reachable file even mentions the v1 package as a value import.
-    expect([...specifiers].join(" ")).not.toContain("@opencode-ai/plugin");
   });
 });
 
@@ -685,7 +688,7 @@ describe("opencode v2 entry — setup wiring", () => {
     expect(calls).toContain("handlers.dispose");
   });
 
-  it("recreates the v1 tool.execute.before view and writes mutations back", async () => {
+  it("recreates the shared tool.execute.before view and writes mutations back", async () => {
     const { deps, calls } = makeDeps(role);
     const { ctx, fake } = makeContextInTmp();
     const plugin = createOpencode2Plugin(deps);
@@ -707,7 +710,7 @@ describe("opencode v2 entry — setup wiring", () => {
     await cleanup();
   });
 
-  it("rebuilds the v1 { title, output, metadata } object from the v2 execute.after union", async () => {
+  it("rebuilds the shared { title, output, metadata } object from the v2 execute.after union", async () => {
     const { deps, calls, afterOutputs } = makeDeps(role);
     const { ctx, fake } = makeContextInTmp();
     const plugin = createOpencode2Plugin(deps);
@@ -741,7 +744,7 @@ describe("opencode v2 entry — setup wiring", () => {
     expect(calls.filter((c) => c === "tool.execute.after:rolebox_ping")).toHaveLength(2);
     expect(afterOutputs).toHaveLength(2);
 
-    // The 1.x shape: exactly these field names, with the tool text in `output`.
+    // The shared shape: exactly these field names, with the tool text in `output`.
     const completed = afterOutputs[0] as unknown as Record<string, unknown>;
     expect(Object.keys(completed).sort()).toEqual(["metadata", "output", "title"]);
     expect(typeof completed.title).toBe("string");
@@ -787,7 +790,7 @@ describe("opencode v2 entry — setup wiring", () => {
 
     expect(afterOutputs[0]?.output).toBe("plain string content");
     expect(afterOutputs[1]?.output).toBe("raw value");
-    // No title and no metadata on the result -> the v1 defaults.
+    // No title and no metadata on the result -> the handler defaults.
     expect(afterOutputs[1]?.title).toBe("");
     expect(afterOutputs[1]?.metadata).toEqual({});
 
@@ -808,7 +811,7 @@ describe("opencode v2 entry — setup wiring", () => {
     } as unknown as PromptEvent;
     await fake.prompt?.(event);
 
-    // No agent is recorded and the host has none: the v1 input is the
+    // No agent is recorded and the host has none: the handler input is the
     // pre-repair shape, and the turn still runs.
     expect(calls).toContain("chat.message:ses_1:undefined");
     expect((event as PromptEvent).prompt.text).toBe("expanded");
@@ -816,7 +819,7 @@ describe("opencode v2 entry — setup wiring", () => {
     await cleanup();
   });
 
-  it("resolves the session's acting agent and forwards it into the v1 chat.message input", async () => {
+  it("resolves the session's acting agent and forwards it into the shared chat.message input", async () => {
     const { deps, calls } = makeDeps(role);
     const { ctx, fake } = makeContextInTmp();
     // The host knows the session's agent even though `SessionPrompt` does not
@@ -851,7 +854,7 @@ describe("opencode v2 entry — setup wiring", () => {
 
     // (a) The host is asked first and, here, reports no agent for the session
     //     (`fake.sessionAgent` is undefined), so the mapping an earlier turn
-    //     recorded (by the v1 writer, or by the context hook from
+    //     recorded (by the shared writer, or by the context hook from
     //     `SessionContext.agent`) is the fallback — and that fallback is not
     //     cached either: the next turn sees the updated value.
     const recorded = "ses_recorded_agent";
@@ -969,7 +972,7 @@ describe("opencode v2 entry — setup wiring", () => {
     hookState.sessionAgentRegistry.delete(sessionID);
   });
 
-  it("drives the real v1 chat.message handler into role-scoped activation with the resolved agent", async () => {
+  it("drives the real shared chat.message handler into role-scoped activation with the resolved agent", async () => {
     // The end-to-end shape of the same claim: this handler IS
     // src/hooks/chat-message.ts, so what a resolved agent buys is observable in
     // session state rather than in an argument list.
@@ -1082,7 +1085,7 @@ describe("opencode v2 entry — setup wiring", () => {
     await cleanup();
   });
 
-  it("maps SystemPart[] to the v1 string[] and back", async () => {
+  it("maps SystemPart[] to the shared string[] and back", async () => {
     const { deps, calls } = makeDeps(role);
     const { ctx, fake } = makeContextInTmp();
     const plugin = createOpencode2Plugin(deps);
@@ -1225,7 +1228,7 @@ describe("opencode v2 entry — setup wiring", () => {
     await cleanup();
   });
 
-  it("leaves the compaction event untouched when the v1 hook contributes no block", async () => {
+  it("leaves the compaction event untouched when the shared hook contributes no block", async () => {
     const { deps } = makeDeps(role, { compactingContext: [] });
     const { ctx, fake } = makeContextInTmp();
     const plugin = createOpencode2Plugin(deps);
@@ -1248,21 +1251,93 @@ describe("opencode v2 entry — setup wiring", () => {
     await cleanup();
   });
 
-  it("relays the v2 event stream through the v1 event handler", async () => {
+  it("relays the raw v2 event stream through the shared event handler", async () => {
     const { deps, calls } = makeDeps(role);
     const { ctx, fake } = makeContextInTmp();
     const plugin = createOpencode2Plugin(deps);
     const cleanup = await runSetup(plugin.setup, ctx);
 
     fake.pushEvent({ type: "session.status", data: { sessionID: "ses_1", status: "busy" } });
-    for (let i = 0; i < 50 && !calls.some((c) => c.startsWith("event:")); i += 1) {
+    fake.pushEvent({
+      type: "session.execution.failed",
+      data: { sessionID: "ses_2", error: { message: "boom" } },
+    });
+    for (let i = 0; i < 100 && calls.filter((c) => c.startsWith("event:")).length < 2; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
 
     expect(calls).toContain("event:session.status");
+    // The handler receives the RAW host event: the entry no longer normalizes
+    // before calling it, so the handler itself owns the single normalization.
+    expect(calls).toContain("event:session.execution.failed");
+    expect(calls).not.toContain("event:session.error");
     expect(fake.calls).toContain("event.subscribe");
 
     await cleanup();
+  });
+
+  it("wires the v2 normalizer into the shared composition and emits canonical bus events once", async () => {
+    let receivedNormalizer: unknown;
+    const bus = new EventBus();
+    const emitted: Array<{ type: string; sessionID?: string; properties?: Record<string, unknown> }> = [];
+    for (const eventType of ["session.status", "session.error", "session.deleted"]) {
+      bus.on(`event:${eventType}`, (payload: unknown) => {
+        const event = payload as {
+          sessionID?: string;
+          properties?: Record<string, unknown>;
+        };
+        emitted.push({ type: eventType, sessionID: event.sessionID, properties: event.properties });
+      });
+    }
+    const hookService = new HookService();
+    const serviceCtx = {
+      session: {} as never,
+      resolvedRoles: [],
+      roleFunctionsMap: new Map(),
+      rawDirectory: tmpDir,
+      directory: tmpDir,
+      core: { getService: () => undefined } as never,
+      bus,
+      capabilities: fullCapabilities(),
+      normalizeEvent: normalizeOpencode2Event,
+    };
+    await hookService.init(serviceCtx);
+    const handlers = hookService.getHandlers() as Record<string, unknown> & {
+      event: (input: { event: unknown }) => Promise<void>;
+    };
+    const { ctx, fake } = makeContextInTmp();
+    const cleanup = await runSetup(
+      createOpencode2Plugin({
+        ...makeDeps(role).deps,
+        createHooks: (async (config: Parameters<Opencode2EntryDeps["createHooks"]>[0]) => {
+          receivedNormalizer = config.normalizeEvent;
+          return handlers;
+        }) as unknown as Opencode2EntryDeps["createHooks"],
+      }).setup,
+      ctx,
+    );
+    try {
+      expect(receivedNormalizer).toBe(normalizeOpencode2Event);
+      fake.pushEvent({ type: "session.status", data: { sessionID: "ses_busy", status: { type: "busy" } } });
+      fake.pushEvent({
+        type: "session.execution.failed",
+        data: { sessionID: "ses_failed", error: { message: "boom" } },
+      });
+      fake.pushEvent({ type: "session.deleted", data: { sessionID: "ses_deleted" } });
+      for (let i = 0; i < 100 && emitted.length < 3; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+
+      expect(emitted.find((entry) => entry.type === "session.status")?.sessionID).toBe("ses_busy");
+      const failed = emitted.find((entry) => entry.type === "session.error");
+      expect(failed?.sessionID).toBe("ses_failed");
+      expect(failed?.properties?.["error"]).toEqual({ message: "boom" });
+      const deleted = emitted.find((entry) => entry.type === "session.deleted");
+      expect(deleted?.properties?.["info"]).toEqual({ id: "ses_deleted" });
+    } finally {
+      await cleanup();
+      await hookService.dispose();
+    }
   });
 
   it("releases the deleted session's worker-tool binding from the event stream", async () => {
@@ -1379,6 +1454,148 @@ describe("opencode v2 entry — setup wiring", () => {
     release?.();
     await cleaning;
     expect(fake.returnSettled).toBe(true);
+  });
+
+  it("waits for an in-flight event handler before disposing handlers", async () => {
+    const { deps, calls } = makeDeps(role);
+    const handlers = makeHandlers(calls, []);
+    let entered: (() => void) | undefined;
+    const handlerEntered = new Promise<void>((resolve) => { entered = resolve; });
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const blockingDeps: Opencode2EntryDeps = {
+      ...deps,
+      createHooks: (async () => ({
+        ...handlers,
+        event: async (input: { event: { type: string } }) => {
+          calls.push(`event:start:${input.event.type}`);
+          entered?.();
+          await gate;
+          calls.push("event:done");
+        },
+      })) as unknown as Opencode2EntryDeps["createHooks"],
+    };
+    const { ctx, fake } = makeContextInTmp();
+    const cleanup = await runSetup(createOpencode2Plugin(blockingDeps).setup, ctx);
+
+    fake.pushEvent({ type: "session.status", data: { sessionID: "ses_inflight", status: "busy" } });
+    await handlerEntered;
+    expect(calls).toContain("event:start:session.status");
+
+    const cleaning = cleanup();
+    // Let cleanup reach its wait on the in-flight handler. It must not call
+    // handlers.dispose while the handler is still running.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(calls).not.toContain("event:done");
+    expect(calls.filter((call) => call === "handlers.dispose")).toHaveLength(0);
+
+    release?.();
+    await cleaning;
+    expect(calls).toContain("event:done");
+    expect(calls.indexOf("event:done")).toBeLessThan(calls.indexOf("handlers.dispose"));
+    expect(calls.filter((call) => call === "handlers.dispose")).toHaveLength(1);
+  });
+
+  it("skips an event racing stop and never handles events after stop", async () => {
+    const { deps, calls } = makeDeps(role);
+    const { ctx, fake } = makeContextInTmp();
+    const cleanup = await runSetup(createOpencode2Plugin(deps).setup, ctx);
+
+    // The iterator is already resolved with this event when cleanup begins;
+    // the relay must not start handling it once stop is requested.
+    fake.pushEvent({ type: "session.status", data: { sessionID: "ses_racing_stop", status: "busy" } });
+    await cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(calls.filter((call) => call.startsWith("event:"))).toHaveLength(0);
+
+    // Nothing queued by the host after cleanup is handled either.
+    fake.pushEvent({ type: "session.status", data: { sessionID: "ses_after_stop", status: "idle" } });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(calls.filter((call) => call.startsWith("event:"))).toHaveLength(0);
+  });
+
+  it("stays silent when process-shutdown disposal races a late relayed event", async () => {
+    // The process-level shutdown coordinator disposes the core/HookService
+    // directly on SIGTERM, without waiting for the entry's Cleanup. A late
+    // event can still reach the relay's captured handler after that disposal;
+    // it must be a silent no-op instead of logging a missing-normalizer WARN.
+    const warnings: string[] = [];
+    const unsubscribeLogs = subscribeLogRecords((record) => {
+      if (record.channel === "hook-service" && record.level === "warn" && record.message.includes("event normalizer")) {
+        warnings.push(record.message);
+      }
+    });
+    const bus = new EventBus();
+    const emitted: string[] = [];
+    bus.on("event:session.status", () => {
+      emitted.push("event:session.status");
+    });
+    const hookService = new HookService();
+    const serviceCtx = {
+      session: {} as never,
+      resolvedRoles: [],
+      roleFunctionsMap: new Map(),
+      rawDirectory: tmpDir,
+      directory: tmpDir,
+      core: { getService: () => undefined } as never,
+      bus,
+      capabilities: fullCapabilities(),
+      normalizeEvent: (raw: unknown) => raw as never,
+    };
+    await hookService.init(serviceCtx);
+    const rawHandlers = hookService.getHandlers() as Record<string, unknown> & {
+      event: (input: { event: unknown }) => Promise<void>;
+    };
+    const rawEvent = rawHandlers.event;
+    const seenEvents: string[] = [];
+    const wrappedHandlers = {
+      ...rawHandlers,
+      event: async (input: { event: unknown }) => {
+        seenEvents.push("event");
+        await rawEvent(input);
+      },
+    };
+    const base = makeDeps(role);
+    const deps: Opencode2EntryDeps = {
+      ...base.deps,
+      createHooks: (async () => wrappedHandlers) as unknown as Opencode2EntryDeps["createHooks"],
+    };
+    const { ctx: pluginCtx, fake } = makeContextInTmp();
+    const cleanup = await runSetup(createOpencode2Plugin(deps).setup, pluginCtx);
+    try {
+      // Same call the ProcessShutdownCoordinator participant makes: dispose the
+      // core/HookService while the v2 event relay is still subscribed.
+      await hookService.dispose();
+      fake.pushEvent({
+        type: "session.status",
+        data: { sessionID: "ses_shutdown_race", status: { type: "busy" } },
+      });
+      for (let i = 0; i < 200 && seenEvents.length === 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      expect(seenEvents).toHaveLength(1);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(warnings).toEqual([]);
+      expect(emitted).toEqual([]);
+    } finally {
+      await cleanup();
+      unsubscribeLogs();
+    }
+  });
+
+  it("shares one concurrent cleanup and stays idempotent", async () => {
+    const { deps, calls } = makeDeps(role);
+    const { ctx, fake } = makeContextInTmp();
+    const cleanup = await runSetup(createOpencode2Plugin(deps).setup, ctx);
+
+    const first = cleanup();
+    const second = cleanup();
+    expect(second).toBe(first);
+    await Promise.all([first, second]);
+    const disposed = fake.disposed;
+    await cleanup();
+    expect(fake.disposed).toBe(disposed);
+    expect(calls.filter((call) => call === "handlers.dispose")).toHaveLength(1);
   });
 
   it("contains a rejecting iterator return and makes cleanup idempotent", async () => {
@@ -1526,7 +1743,7 @@ describe("opencode v2 entry — setup wiring", () => {
  * runs the module's own default export against the REAL composition — role
  * bootstrap from a temp `rolebox/` tree, `createPluginHooks`, and every
  * registration adapter — with the fake host Context. It is the only case that
- * proves `setup` works end to end without a v1 handler map handed to it.
+ * proves `setup` works end to end without an injected handler map handed to it.
  */
 describe("opencode v2 entry — real service graph", () => {
   it("boots the composition and registers the resolved role", async () => {

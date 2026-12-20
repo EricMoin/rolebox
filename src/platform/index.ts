@@ -32,6 +32,7 @@ export type { PlatformContext } from "./context.ts";
 export type { PlatformCapabilities } from "./capabilities.ts";
 export {
   opencodeCapabilities,
+  fullCapabilities,
   piCapabilities,
   dshCapabilities,
   codexCapabilities,

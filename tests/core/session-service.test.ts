@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { SessionService } from "../../src/core/services/session-service.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import { __resetForTest } from "../../src/logger.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 
 // ── helpers ────────────────────────────────────────────────────────
 
@@ -36,7 +36,7 @@ function makeMinimalContext(): PluginContext {
     // PluginContext.capabilities is required and always present on a real
     // context (src/core/context.ts:35-40); an undeclared host resolves to
     // the minimal set before the context is built, never to undefined.
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

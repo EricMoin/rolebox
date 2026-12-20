@@ -24,7 +24,7 @@ import {
 } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 import type { DshToolDefinition } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 import { buildCanonicalTools } from "../../../../../src/platform/tool-assembly.ts";
-import { opencodeCapabilities } from "../../../../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../../../../src/platform/capabilities.ts";
 import { createBrowseTools } from "../../../../../src/browse/tools.ts";
 import { BROWSE_TOOL_NAMES } from "../../../../../src/loader/browse-grants.ts";
 
@@ -37,7 +37,7 @@ function compiledBrowseTools(): Record<string, DshToolDefinition> {
     buildCanonicalTools({
       resolvedRoles: [],
       directory: process.cwd(),
-      capabilities: opencodeCapabilities(),
+      capabilities: fullCapabilities(),
       browseUse: true,
     }),
   ) as Record<string, DshToolDefinition>;
@@ -122,7 +122,7 @@ describe("dsh browse_* native presentation", () => {
       buildCanonicalTools({
         resolvedRoles: [],
         directory: process.cwd(),
-        capabilities: opencodeCapabilities(),
+        capabilities: fullCapabilities(),
       }),
     ) as Record<string, DshToolDefinition>;
     expect(Object.keys(compiled)).toContain("web_fetch");

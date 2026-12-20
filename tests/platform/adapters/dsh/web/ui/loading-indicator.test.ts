@@ -193,7 +193,7 @@ describe("shared loading indicator", () => {
     expect(
       forbiddenImports(
         source,
-        (specifier) => specifier.includes("@deepseek-ai/") || specifier.includes("@opencode-ai/"),
+        (specifier) => specifier.includes("@deepseek-ai/") || specifier.includes("@opencode/"),
       ),
     ).toEqual([]);
   });

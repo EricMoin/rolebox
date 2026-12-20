@@ -12,7 +12,7 @@
  *   - provider start() delegation order: onSpawn → registered host provider
  *     (`spawnProviderName`, default "spawn") → `DshSpawnNotWiredError`, plus
  *     the recursion guard for a host name colliding with a rolebox agent id
- *   - the adapter source stays free of @opencode-ai / @deepseek-ai imports
+ *   - the adapter source stays free of @opencode / @deepseek-ai imports
  *
  * @module
  */
@@ -877,9 +877,9 @@ describe("DshAgentRegistrar import boundary", () => {
     resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/roles", file),
   );
   const isPlatformSdk = (specifier: string): boolean =>
-    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
+    specifier.includes("@opencode/") || specifier.includes("@deepseek-ai/");
 
-  it("contains no @opencode-ai or @deepseek-ai imports in any split module", () => {
+  it("contains no @opencode or @deepseek-ai imports in any split module", () => {
     const registrar = readSource(FILES[0]!);
     // Positive control: the AST scan observes the facade's real split imports.
     expect(hasImport(registrar, "./subagent-capabilities.ts")).toBe(true);
@@ -893,14 +893,14 @@ describe("DshAgentRegistrar import boundary", () => {
     const probe = parseSourceText(`
       // import type {} from "@deepseek-ai/decoy";
       import type {} from "@deepseek-ai/dsh-tools";
-      export { thing } from "@opencode-ai/sdk";
-      const lazy = import("@opencode-ai/dynamic");
+      export { thing } from "@opencode/sdk";
+      const lazy = import("@opencode/dynamic");
       const req = require("@deepseek-ai/require");
     `, "probe.ts");
     expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
       "import:@deepseek-ai/dsh-tools",
-      "re-export:@opencode-ai/sdk",
-      "dynamic-import:@opencode-ai/dynamic",
+      "re-export:@opencode/sdk",
+      "dynamic-import:@opencode/dynamic",
       "require:@deepseek-ai/require",
     ]);
   });

@@ -17,7 +17,7 @@ import type { CanonicalToolContext, CanonicalToolDef } from "../../src/platform/
 import { createOutcomeGraphTools } from "../../src/graph/tools/index.ts";
 import { createGraphToolSet } from "../../src/graph/tools/graph-tools.ts";
 import type { ResolvedRole } from "../../src/types.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -37,7 +37,7 @@ function makeBaseOpts(): BuildToolsOptions {
   return {
     resolvedRoles: [makeResolvedRole()],
     directory: "/tmp/test",
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

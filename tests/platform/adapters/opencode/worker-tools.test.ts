@@ -68,13 +68,6 @@ describe("OpenCode graph tool presentation", () => {
     expect(JSON.stringify(unavailable)).toContain("unavailable or not authorized");
   });
 
-  it("keeps v1 default MCP nodes and refuses explicit presentation without changing host permissions", async () => {
-    const controller = new OpencodeWorkerTools({ host: () => undefined, nativeActivation: false,
-      supportsPresentation: false, catalog: async () => { throw new Error("Incomplete catalog must not be used"); } });
-    const { toolPresentation: _presentation, ...legacy } = request("native", ["external_service_lookup"]);
-    await expect(controller.prepare(legacy)).resolves.toBeUndefined();
-    await expect(controller.prepare(request("native"))).rejects.toThrow("independently of host permissions");
-  });
   it("activates discovered native tools and keeps graph control and unrelated tools unavailable", async () => {
     const descriptor = { name: "custom_lookup", description: "Look up data", inputSchema: { type: "object" } };
     const controller = new OpencodeWorkerTools({ host: () => undefined, nativeActivation: true, catalog: async () => [descriptor] });
@@ -155,4 +148,3 @@ describe("OpenCode graph tool presentation", () => {
     );
   });
 });
-

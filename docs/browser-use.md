@@ -66,7 +66,7 @@ failure — the gate decided before the tool surface was built.
 | DSH | Registers the 24 tools when the gate is on and the host exposes its tool-guard seam, the surface that refuses a call for a role that never granted it. Without the seam, registration is refused rather than exposed unprotected. The gate is applied before `enabledNamespaces`, so a namespace list matching `browse_*` cannot turn the family on. One session manager per plugin boot is closed when the plugin disposes, and the browser workflow block is injected as the `rolebox:browse` prompt context for the tools a role or worker actually has. |
 | Pi | Adds the family to its extra tools only when the gate is on, and a browse interceptor seam refuses a per-role call and returns the correction, so a role's `tools:` map is enforced per call. The workflow block is appended to the system transform and to a worker's prompt. |
 | Codex | Takes the `browseUse` host option, resolves the same gate, builds the same family, and appends the workflow block to the MCP initialization instructions. |
-| OpenCode (v1 and v2) | Registers neither family. With the gate on, role configuration materializes an explicit `false` for every `browse_*` tool the role's `tools:` map does not grant, so the policy is recorded even though no tool is added. |
+| OpenCode v2 | Does not register the family. With the gate on, role configuration materializes an explicit `false` for every `browse_*` tool the role's `tools:` map does not grant, so the policy is recorded even though no tool is added. |
 
 The injected block is titled **Browser use workflow**. It teaches the
 snapshot-then-act loop, points at `browse_read` and `browse_screenshot` for
@@ -396,7 +396,7 @@ the saved path instead of pixels.
   has no rolebox permission-dialog callback. Its global gate controls registration,
   and host-supplied thread identity attributes native-role restrictions per call.
   Managed graph workers do not receive this family through dynamic callbacks.
-  DSH, Pi and OpenCode also apply their supported role restrictions.
+  DSH, Pi and OpenCode v2 also apply their supported role restrictions.
 
 ## Tests
 

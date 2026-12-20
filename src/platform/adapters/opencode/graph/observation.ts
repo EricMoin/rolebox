@@ -181,7 +181,7 @@ export class OpencodeSessionObserver {
   /**
    * The platform's own pull read, as far as a SYNCHRONOUS port can carry it.
    *
-   * The port's read is a promise (both opencode adapters read over the host's
+   * The port's read is a promise (the OpenCode adapter reads over the host's
    * own API), so this method does what a total synchronous answer CAN do: it
    * starts one read per session (a burst of questions issues one read), answers
    * from the last reading that landed, and answers `unknown` — never a guess —

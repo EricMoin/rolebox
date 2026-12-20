@@ -4,7 +4,7 @@ import { compare as compareSemver } from "semver";
  *
  * rolebox consumes three host families as devDependencies:
  *
- *   @opencode-ai/*   @deepseek-ai/*   @earendil-works/*
+ *   @opencode/*   @deepseek-ai/*   @earendil-works/*
  *
  * HOST_PACKAGES below is the single source of the policy: one row per tracked
  * package, each with the npm dist-tag ("channel") it follows. A host dependency
@@ -61,9 +61,7 @@ export interface HostPackage {
  * new host devDependency: check and update read nothing else.
  */
 export const HOST_PACKAGES: readonly HostPackage[] = [
-  // opencode 1.x host — published to `latest`.
-  { name: "@opencode-ai/plugin", channel: "latest" },
-  // opencode v2 host — a separate product line, also published to `latest`.
+  // opencode v2 host — the only supported OpenCode host, published to `latest`.
   { name: "@opencode/plugin", channel: "latest" },
   // cordis — `latest` is the stable line; `next` is prerelease.
   { name: "@deepseek-ai/cordis", channel: "latest" },
@@ -109,12 +107,9 @@ export const HOST_PACKAGES: readonly HostPackage[] = [
 
 /**
  * Package scopes that are host packages: every devDependency under one of these
- * scopes must also appear in HOST_PACKAGES. A family matches on "<scope>/", so
- * the sibling scopes "@opencode-ai" (v1) and "@opencode" (v2) never match each
- * other's packages.
+ * scopes must also appear in HOST_PACKAGES. A family matches on "<scope>/".
  */
 export const HOST_FAMILIES: readonly string[] = [
-  "@opencode-ai",
   "@opencode",
   "@deepseek-ai",
   "@earendil-works",

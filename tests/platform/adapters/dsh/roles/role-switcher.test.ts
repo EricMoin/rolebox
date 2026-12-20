@@ -1055,14 +1055,14 @@ describe("dsh role-switcher boundary", () => {
   const ROLE_SWITCHER = resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/roles/role-switcher.ts");
   const BARREL = resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/index.ts");
   const isPlatformSdk = (specifier: string): boolean =>
-    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
+    specifier.includes("@opencode/") || specifier.includes("@deepseek-ai/");
 
   it("the barrel no longer exports ACTIVE_ROLE_EVENT", async () => {
     const barrel = await import("../../../../../src/platform/adapters/dsh/index.ts");
     expect("ACTIVE_ROLE_EVENT" in barrel).toBe(false);
   });
 
-  it("the dsh role-switcher sources stay free of @opencode-ai / @deepseek-ai imports", () => {
+  it("the dsh role-switcher sources stay free of @opencode / @deepseek-ai imports", () => {
     const switcher = readSource(ROLE_SWITCHER);
     const barrel = readSource(BARREL);
     // Positive control: the AST scan observes real imports/re-exports in both files.
@@ -1077,14 +1077,14 @@ describe("dsh role-switcher boundary", () => {
     const probe = parseSourceText(`
       // import type {} from "@deepseek-ai/decoy";
       import type {} from "@deepseek-ai/dsh-tools";
-      export { thing } from "@opencode-ai/sdk";
-      const lazy = import("@opencode-ai/dynamic");
+      export { thing } from "@opencode/sdk";
+      const lazy = import("@opencode/dynamic");
       const req = require("@deepseek-ai/require");
     `, "probe.ts");
     expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
       "import:@deepseek-ai/dsh-tools",
-      "re-export:@opencode-ai/sdk",
-      "dynamic-import:@opencode-ai/dynamic",
+      "re-export:@opencode/sdk",
+      "dynamic-import:@opencode/dynamic",
       "require:@deepseek-ai/require",
     ]);
   });

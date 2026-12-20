@@ -10,7 +10,7 @@ import { PluginCore } from "../../src/core/plugin-core.ts";
 import { EventBus } from "../../src/core/event-bus.ts";
 import { StartupChecker } from "../../src/recovery/startup-check.ts";
 import { mergeRecoveryConfigs } from "../../src/recovery/config.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 
@@ -47,7 +47,7 @@ function makeContext(core: PluginCore, dir: string): PluginContext {
     directory: dir,
     core,
     bus: new EventBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

@@ -2,8 +2,8 @@
  * PiLightweightServiceStack — Minimal PluginCore-equivalent service stack
  * for the Pi (plugin) platform.
  *
- * Pi cannot run the full PluginCore because PluginCore depends on the
- * `@opencode-ai/plugin` SDK's client object. This stack provides a
+ * Pi runs this lightweight replacement instead of the full PluginCore host
+ * composition. This stack provides a
  * lightweight replacement that:
  *
  *   1. Initializes PiSessionAdapter for filesystem-backed session reading
@@ -15,7 +15,7 @@
  *
  * Dispatch/loop tools are omitted entirely when no real override is supplied.
  *
- * Must NOT import from @opencode-ai/plugin.
+ * Must NOT import from any host SDK.
  *
  * @module
  */
@@ -103,7 +103,7 @@ export interface PiLightweightServiceStackOptions {
  *
  * Orchestrates the creation, compilation, and registration of all rolebox
  * tools with the Pi extension API. Does not use PluginCore or any
- * @opencode-ai/plugin imports.
+ * host SDK imports.
  */
 export class PiLightweightServiceStack implements IHookProvider {
   private _toolFactory: PiToolFactory;

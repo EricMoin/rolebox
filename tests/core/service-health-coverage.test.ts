@@ -14,7 +14,7 @@ import { ExtensionService } from "../../src/core/services/extension-service.ts";
 import { ToolService } from "../../src/core/services/tool-service.ts";
 import { HookService } from "../../src/core/services/hook-service.ts";
 import { HealthMonitorService } from "../../src/core/services/health-monitor-service.ts";
-import { minimalCapabilities, opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { minimalCapabilities, fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 import { createCompositionFixture } from "./composition-fixture.ts";
 import { __resetForTest } from "../../src/logger.ts";
@@ -83,7 +83,7 @@ function makeContext(): PluginContext {
     directory: "/tmp",
     core: makeCore(),
     bus: new EventBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

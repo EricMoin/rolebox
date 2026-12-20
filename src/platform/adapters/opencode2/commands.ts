@@ -4,23 +4,16 @@
  * v2 registers commands imperatively:
  *   `await ctx.command.transform(editor => editor.add({ name, description?, execute }))`
  * where the invocation is `{ sessionID, prompt, delivery }`
- * (node_modules/@opencode/plugin/dist/promise/command.d.ts:6-15). The v1 path
- * instead put a command TEMPLATE into the opencode config
- * (src/platform/adapters/opencode/hook-config.ts):
+ * (node_modules/@opencode/plugin/dist/promise/command.d.ts:6-15).
  *
- *   commands[STOP_LOOP_COMMAND] = { template: STOP_LOOP_SIGNAL,
- *                                   description: "Stop the active loop" }
- *
- * so the host turned the template into a user message and rolebox's
- * `chat.message` hook saw `STOP_LOOP_SIGNAL`. v2's `execute` is the plugin's own
- * handler — the host sends nothing on its own — so the signal has to be
- * delivered here, and the call that reproduces the v1 behaviour is
- * `session.prompt`:
+ * The command's `execute` is the plugin's own handler — the host sends nothing
+ * on its own — so the loop-stop signal has to be delivered here, and
+ * `session.prompt` is the call that delivers it:
  *
  *  - `session.prompt({ sessionID, text })` enqueues a USER message in the
  *    session inbox (`SessionPromptOutput = SessionInbox.User`,
- *    …/client/dist/effect/api/api.d.ts:307-320) — exactly what the v1 command
- *    template produced, and the delivery the `prompt` session hook observes
+ *    …/client/dist/effect/api/api.d.ts:307-320) — the user-message delivery the
+ *    `prompt` session hook observes
  *    (`SessionPrompt = { sessionID, messageID, prompt, metadata, delivery }`,
  *    …/promise/session.d.ts:13-23).
  *  - `session.synthetic(...)` (…/api.d.ts:340-350) would inject the text as a
@@ -41,9 +34,9 @@
 
 import type { Plugin as Opencode2Plugin } from "@opencode/plugin";
 import { STOP_LOOP_COMMAND, STOP_LOOP_SIGNAL } from "../../../loop/constants.ts";
-import { STOP_LOOP_COMMAND_DESCRIPTION } from "../opencode/stop-loop-command.ts";
 
-export { STOP_LOOP_COMMAND_DESCRIPTION };
+/** The description the opencode command registration carries. */
+export const STOP_LOOP_COMMAND_DESCRIPTION = "Stop the active loop";
 
 /** `SessionInbox.Delivery` (…/schema/dist/session-inbox.d.ts:3). */
 export type Opencode2CommandDelivery = "steer" | "queue";
@@ -132,8 +125,6 @@ type _PromptInputSatisfiesHost = _IsTrue<
 >;
 
 // ── Command ────────────────────────────────────────────────────────────────
-
-/** The description the v1 config hook registers, shared with it via opencode/stop-loop-command.ts. */
 
 /**
  * The v2 loop-stop command: delivers `STOP_LOOP_SIGNAL` into the invoking

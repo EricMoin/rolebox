@@ -158,8 +158,9 @@ alias/passthrough path — prefer the explicit `provider/model-id` form.
 ```
 
 How the split is consumed per platform:
-- **opencode** writes the string verbatim as the agent's `model:` field
-  (`src/platform/adapters/opencode/agent-registrar.ts`).
+- **opencode** splits on the first slash into the v2 agent's
+  `model: { id, providerID, variant? }` reference
+  (`src/platform/adapters/opencode2/agents.ts`).
 - **pi** splits on the first slash and resolves the pair against pi's model
   registry (`src/platform/adapters/pi/roles/role-switcher.ts`,
   `src/entries/pi.ts`).
@@ -168,20 +169,21 @@ How the split is consumed per platform:
   (`src/platform/adapters/dsh/roles/agent-registrar.ts`; see the
   [dsh plugin contract](dsh-plugin-contract.md) §4.2).
 
-*From `src/platform/adapters/opencode/agent-registrar.ts` — `serializeAgentFile` writes the agent's `model:` field verbatim:*
+*From `src/platform/adapters/opencode2/agents.ts` — `resolveModel` maps the resolved `provider/model` id into the v2 agent's `model` reference:*
 
 ```ts
-function serializeAgentFile(agent: AgentDefinition): string {
-  const lines = [
-    ROLEBOX_AGENT_MARKER,
-    "---",
-    `name: ${agent.name}`,
-    `description: ${agent.description}`,
-  ];
-  if (agent.mode) lines.push(`mode: ${agent.mode}`);
-  if (agent.model) lines.push(`model: ${agent.model}`);
-  lines.push("---", "", agent.systemPrompt);
-  return lines.join("\n");
+function resolveModel(
+  config: RoleboxAgentConfig,
+): Opencode2AgentModelRef | undefined {
+  const ref = splitModel(config.model);
+  if (ref === null) {
+    return undefined;
+  }
+  return {
+    id: ref.id,
+    providerID: ref.provider,
+    ...(config.variant !== undefined ? { variant: config.variant } : {}),
+  };
 }
 ```
 

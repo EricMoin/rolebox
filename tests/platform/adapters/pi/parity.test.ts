@@ -41,7 +41,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { PiLightweightServiceStack } from "../../../../src/platform/adapters/pi/service-stack.ts";
 import { buildCanonicalTools } from "../../../../src/platform/tool-assembly.ts";
-import { opencodeCapabilities } from "../../../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../../../src/platform/capabilities.ts";
 import { createTaskTools } from "../../../../src/dispatch/query/task-tools.ts";
 import { createFunctionGraphTool } from "../../../../src/function/function-graph.ts";
 import { createSkillComposeTool } from "../../../../src/asset/skill-compose.ts";
@@ -333,7 +333,7 @@ describe("Pi ↔ opencode tool-surface parity (S11)", () => {
       resolvedRoles: [makeRole()],
       directory: process.cwd(),
       sessionClient: makeSessionClient() as unknown as ISessionClient,
-      capabilities: opencodeCapabilities(),
+      capabilities: fullCapabilities(),
       dispatchManager: makeDispatchManager(),
       taskToolsOverride: buildTaskTools() as never,
       extraTools: buildExtraTools() as never,

@@ -234,7 +234,7 @@ to record AI tool use as an MP4 plus a synchronized JSONL timeline and local HTM
 replay. These tools inherit their family's global/project/host gate, role tool
 rules and worker grants; there is no separate recording config or `role.yaml`
 field. DSH, Pi, Codex and Antigravity expose them when the corresponding family is registered;
-the OpenCode entries do not register either family. Restart the host after
+the OpenCode plugin does not register either family. Restart the host after
 updating rolebox to load the schemas.
 
 Open a browser page first, then call `browse_record` with
@@ -1134,7 +1134,7 @@ A role file declares the same schema under a `notifications:` wrapper in
 warnings as the global file, and a non-object block is warned about and
 ignored. Role notification configuration replaces scalar defaults and the
 channel list, merging events by key on top of the global configuration. Role
-notifications are wired on OpenCode (v1 and v2) and Pi; DSH, Codex and
+notifications are wired on OpenCode v2 and Pi; DSH, Codex and
 Antigravity do not install the notification service. On Pi, prompts delivered
 to the top-level interactive session are checked against the tracked current
 session id: a different target (or an unknown current session) is refused with
@@ -1189,7 +1189,7 @@ optional fields (`description`, `categories` for recovery strategies,
 `category` for recovery patterns). The loader warns about and skips malformed
 entries or unknown scopes without dropping the role or its valid entries. Role
 extensions are loaded by the PluginCore extension service in the OpenCode
-entries; Antigravity, Codex, DSH and the Pi lightweight stack do not compose
+plugin; Antigravity, Codex, DSH and the Pi lightweight stack do not compose
 that service.
 
 ## LSP

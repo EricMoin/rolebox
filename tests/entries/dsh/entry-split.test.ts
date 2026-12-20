@@ -128,7 +128,7 @@ describe("dsh entry progressive split", () => {
   it("keeps the extracted entry modules free of host SDK imports and entry back-imports", () => {
     const base = join(import.meta.dirname, "../../../src/platform/adapters/dsh/entry");
     const isPlatformSdk = (specifier: string): boolean =>
-      specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
+      specifier.includes("@opencode/") || specifier.includes("@deepseek-ai/");
     const sources = ["team-wiring.ts", "tool-registration.ts", "plugin-config.ts", "plugin-contract.ts", "web-surfaces.ts"]
       .map((file) => ({ file, source: readSource(join(base, file)) }));
     // Positive control: the AST scan observes real imports in the extracted modules.

@@ -30,7 +30,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { buildCanonicalTools } from "../../src/platform/tool-assembly.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { createBrowseTools } from "../../src/browse/tools.ts";
 import { BROWSE_TOOL_NAMES as HUB_TOOL_NAMES } from "../../src/browse/tools.ts";
 import {
@@ -108,7 +108,7 @@ describe("browse tool surface — hub, host wire and assembly", () => {
     const assembled = buildCanonicalTools({
       resolvedRoles: [],
       directory: "/tmp/rolebox-browse-integration",
-      capabilities: opencodeCapabilities(),
+      capabilities: fullCapabilities(),
       browseUse: true,
     });
     const browseKeys = Object.keys(assembled).filter(isBrowseToolName).sort();
@@ -127,7 +127,7 @@ describe("browse tool surface — hub, host wire and assembly", () => {
       const tools = buildCanonicalTools({
         resolvedRoles: [],
         directory: "/tmp/rolebox-browse-integration",
-        capabilities: opencodeCapabilities(),
+        capabilities: fullCapabilities(),
         ...(browseUse === undefined ? {} : { browseUse }),
       });
       expect(Object.keys(tools).filter(isBrowseToolName), String(browseUse)).toEqual([]);

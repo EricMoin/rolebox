@@ -42,13 +42,13 @@
 | Pi 选角色，再清除或恢复会话 | 选角色可切换模型，但没有保存第一次切换前的基础模型；恢复激活主要依赖消息事件。 | 保存原模型的 provider 和 ID，跨角色切换及 `/resume` 后仍可用 `/role none` 恢复。原生 `session_start` 的 startup、reload、resume、fork 原因会重放最后一条用户消息，避免在普通助手消息上反复读历史。[角色切换](../src/platform/adapters/pi/roles/role-switcher.ts) · [激活恢复](../src/platform/adapters/pi/hooks/chat-activation.ts) |
 | Antigravity 执行工具或等待 worker | `PreToolUse` 内部异常会返回允许，状态锁未取得时有无锁写入的路径。服务轮询遇到未知 `runState` 可能一直等待。 | `PreToolUse` 内部异常或畸形调用返回拒绝，状态锁不可用时写入失败。通过 ConversationService 启动的 worker 连续收到未知状态达到阈值后记为失败，默认 **10 次**。[hook 入口](../src/platform/adapters/antigravity/hooks/hook-runner.ts) · [状态锁](../src/platform/adapters/antigravity/hooks/state-lock.ts) · [轮询](../src/platform/adapters/antigravity/session.ts) |
 | DSH 查看某条消息时的文件差异 | 扫描整个会话并以第一次出现的文件记录去重。传入某条消息时，后续事件也可能进入结果。 | `session_diff` 指定消息后只读取该事件及以前的差异；同一文件保留截至该点最后一次上报的记录。图 worker 的资源也改为随 `agent/disposed` 释放。[会话差异](../src/platform/adapters/dsh/session/session.ts) · [差异提取](../src/platform/adapters/dsh/session/session-log.ts) · [worker 生命周期](../src/platform/adapters/dsh/execution/graph-worker.ts) |
-| OpenCode v1 / v2 删除 worker 会话 | 删除事件会被转发，但两套入口对会话所属工具绑定缺少完整的释放路径，状态可能留到插件退出。 | 两个入口收到 `session.deleted` 都会定位会话并释放 worker 工具状态。长期运行的宿主可以在删除会话时回收对应绑定。[v1 入口](../src/entries/opencode.ts) · [v2 入口](../src/entries/opencode2.ts) |
+| OpenCode v2 删除 worker 会话 | 删除事件会被转发，但对会话所属工具绑定缺少完整的释放路径，状态可能留到插件退出。 | 收到 `session.deleted` 会定位会话并释放 worker 工具状态。长期运行的宿主可以在删除会话时回收对应绑定。[v2 入口](../src/entries/opencode2.ts) |
 
 ## 角色、函数和开发工具
 
 | 场景 | 旧行为 | 新决策及实际影响 |
 |---|---|---|
-| 在 `role.yaml` 写 `notifications` 或 `extensions` | 配置模型和消费者已有这些字段，但角色加载器没有把这两个块保留到解析结果中。 | 加载器校验并保留有效条目。角色通知在 OpenCode v1/v2、Pi 生效；角色扩展由 OpenCode 的扩展服务加载。一个角色里的错误扩展条目会告警，其他合法条目可继续加载。[加载器](../src/loader/role-loader.ts) · [宿主支持范围](../skills/rolebox-config/references/runtime.md) |
+| 在 `role.yaml` 写 `notifications` 或 `extensions` | 配置模型和消费者已有这些字段，但角色加载器没有把这两个块保留到解析结果中。 | 加载器校验并保留有效条目。角色通知在 OpenCode v2、Pi 生效；角色扩展由 OpenCode 的扩展服务加载。一个角色里的错误扩展条目会告警，其他合法条目可继续加载。[加载器](../src/loader/role-loader.ts) · [宿主支持范围](../skills/rolebox-config/references/runtime.md) |
 | 两个角色各有一个同名函数 | 自动激活和部分事件路径会遍历所有角色的函数，同名定义可能串到另一个角色。激活回合也会被后来的用户消息重置。 | 按当前角色选择函数；多个角色命名空间并存而角色未知时得到空集。`turn_count(n)` 从实际激活回合算起。`continue_until: user_approval()` 使用本轮真实用户消息标记，自动续写提醒不会满足它。[消息处理](../src/hooks/chat-message.ts) · [函数语义](../skills/rolebox-config/references/assets.md) |
 | 解析多个子代理时其中一个出错 | 子代理在并行解析时直接写共享函数表，父角色最终被跳过也可能留下部分注册。 | 每个角色先用本地函数表完成解析，成功后才发布。父角色失败时，下次查询不会看见这个失败角色遗留的子代理函数。[角色解析](../src/resolver/orchestrator.ts) · [边界测试](../tests/resolver/orchestrator-hardening.test.ts) |
 | 技能、函数或引用的 Markdown 带 YAML 文件头 | 解析器按 `---` 前缀定位分隔符，`----` 或 `--- text` 也可能被识别为边界。 | 分隔符必须单独成行，支持尾部空格和 CRLF。文件头 YAML 出错时，解析结果保留结束分隔符之后的正文，调用方可以分别处理元数据错误和正文。[文件头解析](../src/resolver/frontmatter.ts) · [分隔符用例](../tests/resolver/frontmatter.test.ts) |

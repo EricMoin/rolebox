@@ -2,7 +2,7 @@
  * PiAgentRegistrar — IAgentRegistrar adapter for Pi (plugin) platform agents.
  *
  * Maintains an in-memory registry of AgentDefinitions. Does NOT import from
- * any Pi SDK (@opencode-ai/plugin or @opencode-ai/sdk). The actual Pi API
+ * any Pi or host SDK. The actual Pi API
  * hookup (pi.on("before_agent_start", ...)) happens in the extension entry
  * point, not here.
  *

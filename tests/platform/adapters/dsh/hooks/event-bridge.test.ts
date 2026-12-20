@@ -335,18 +335,18 @@ describe("mapDshEventType", () => {
 });
 
 describe("DshEventBridge import boundary", () => {
-  it("never imports @opencode-ai, and only type-imports @deepseek-ai", () => {
+  it("never imports @opencode, and only type-imports @deepseek-ai", () => {
     const source = readSource(
       resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/hooks/event-bridge.ts"),
     );
     const imports = importReferences(source);
     // `@deepseek-ai/cordis` is imported type-only for the `Events` vocabulary (erased at
     // build time); a VALUE import of any platform SDK would add a runtime dependency to
-    // src/, and `@opencode-ai/*` is forbidden outright.
+    // src/, and `@opencode/*` is forbidden outright.
     const forbidden = imports
       .filter(
         ({ typeOnly, specifier }) =>
-          specifier.includes("@opencode-ai/") ||
+          specifier.includes("@opencode/") ||
           (specifier.includes("@deepseek-ai/") && !typeOnly),
       )
       .map(({ specifier }) => specifier);

@@ -242,7 +242,7 @@ longer exists.
 ### 4.1 `memory_write`
 
 ```typescript
-import { tool } from "@opencode-ai/plugin";
+import { defineTool as tool } from "../platform/ports/tool-factory.ts";
 import { z } from "zod";
 
 export function createMemoryWriteTool() {

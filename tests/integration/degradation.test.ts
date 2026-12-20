@@ -38,8 +38,8 @@ import type { Message, FileDiff, Todo, SessionStatus } from "../../src/platform/
 
 // Test helpers & state management
 import { cleanupTestState, createMockClient } from "./helpers.ts";
-import { OpencodeSessionAdapter } from "../../src/platform/adapters/opencode/session.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { OpencodeSessionAdapter } from "../helpers/session-adapter.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 
 // ── ── ── ── ── ── ── ── ── ── ── ── ── ── ── ── ── ──
 //  Helper: minimal PluginContext for PluginCore.init()
@@ -54,7 +54,7 @@ function makeContext(core: PluginCore, dir: string): PluginContext {
     directory: dir,
     core,
     bus: core.getBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

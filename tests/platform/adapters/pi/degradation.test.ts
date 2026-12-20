@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { DispatchService } from "../../../../src/core/services/dispatch-service.ts";
 import { LoopService } from "../../../../src/core/services/loop-service.ts";
 import { EventBus } from "../../../../src/core/event-bus.ts";
-import { minimalCapabilities, opencodeCapabilities, piCapabilities, sessionCreateUnavailableMessage, type PlatformCapabilities } from "../../../../src/platform/capabilities.ts";
+import { minimalCapabilities, fullCapabilities, piCapabilities, sessionCreateUnavailableMessage, type PlatformCapabilities } from "../../../../src/platform/capabilities.ts";
 import type { PluginCoreLike } from "../../../../src/core/service.ts";
 import { SERVICE_NAMES, type ServiceName } from "../../../../src/core/service-names.ts";
 import { hookState } from "../../../../src/hooks/state.ts";
@@ -190,12 +190,12 @@ describe("DispatchService — Pi graceful degradation", () => {
 });
 
 describe("DispatchService — normal capabilities (no degradation)", () => {
-  it("init() with opencodeCapabilities does not degrade", async () => {
+  it("init() with fullCapabilities does not degrade", async () => {
     const { core, serviceMap } = createMiniCore();
     const svc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, svc);
 
-    const ctx = createServiceCtx(core, opencodeCapabilities());
+    const ctx = createServiceCtx(core, fullCapabilities());
     ctx.session = createMockSessionClient() as any;
 
     // With a valid session client and full capabilities, init should succeed

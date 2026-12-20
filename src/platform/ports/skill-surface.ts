@@ -7,7 +7,7 @@
  * `ctx.skills` SkillProvider registry, Pi's `resources_discover` skill
  * paths, or opencode's filesystem skill sync).
  *
- * Must NOT import from @deepseek-ai/* or @opencode-ai/*.
+ * Must NOT import from any host SDK package.
  */
 
 import type { SkillScope } from "../../constants.ts";

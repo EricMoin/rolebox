@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { OpencodeClient } from "@opencode-ai/sdk";
+import type { OpencodeClient } from "../helpers/session-adapter.ts";
 import {
   activeLoopManager,
   pendingCorrections,
@@ -12,7 +12,7 @@ import {
 import { createHealthyPluginHooks, type PluginHookHandlers } from "../helpers/plugin-hooks.ts";
 import { LOOP_PROGRESS_MARKER } from "../../src/loop/constants.ts";
 import type { LoopState } from "../../src/loop/types.ts";
-import { OpencodeSessionAdapter } from "../../src/platform/adapters/opencode/session.ts";
+import { OpencodeSessionAdapter } from "../helpers/session-adapter.ts";
 
 function createMockClient(): OpencodeClient {
   return {

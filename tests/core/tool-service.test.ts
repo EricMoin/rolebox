@@ -12,7 +12,7 @@ import { SERVICE_NAMES, type ServiceName } from "../../src/core/service-names.ts
 import type { PluginCoreLike } from "../../src/core/service.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import { EventBus } from "../../src/core/event-bus.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 
 const TASK_KEYS = ["task_budget", "task_chronology", "task_export", "task_graph", "task_search"];
@@ -72,7 +72,7 @@ async function fixture(): Promise<{ tools: ToolService; ctx: PluginContext }> {
     directory: dir,
     core,
     bus: new EventBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 
   await dispatchService.init(ctx);

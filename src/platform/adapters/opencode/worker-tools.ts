@@ -13,7 +13,6 @@ export interface OpencodeWorkerToolOptions {
   catalog(): Promise<readonly WorkerToolDescriptor[]>;
   /** True when the host's context hook can activate tools between model turns. */
   nativeActivation: boolean;
-  supportsPresentation?: boolean;
   contextCatalogOnly?: boolean;
   ready?(): boolean;
 }
@@ -27,13 +26,11 @@ export class OpencodeWorkerTools {
 
   constructor(options: OpencodeWorkerToolOptions) {
     this.#options = options;
-    if (options.supportsPresentation !== false) {
-      this.inheritedTools = (sessionID) =>
-        this.#catalogs
-          .get(sessionID)
-          ?.map((tool) => tool.name)
-          .filter((name) => declaredToolsAllow(name, undefined));
-    }
+    this.inheritedTools = (sessionID) =>
+      this.#catalogs
+        .get(sessionID)
+        ?.map((tool) => tool.name)
+        .filter((name) => declaredToolsAllow(name, undefined));
   }
 
   bind(sessionID: string, request: OutcomeDispatchRequest): void {
@@ -67,15 +64,6 @@ export class OpencodeWorkerTools {
   }
 
   async prepare(request: OutcomeDispatchRequest): Promise<void> {
-    if (this.#options.supportsPresentation === false) {
-      if (request.toolPresentation !== undefined) {
-        throw new Error(
-          "OpenCode v1 tool presentation is unsupported: the plugin API cannot filter the complete " +
-            "custom/MCP tool catalog independently of host permissions. Keep the default native presentation.",
-        );
-      }
-      return;
-    }
     if (request.toolPresentation === undefined) return undefined;
     if (this.#options.ready?.() === false) {
       throw new Error("OpenCode worker tool enforcement hooks are unavailable");

@@ -74,7 +74,7 @@ try {
   assert(bin.startsWith("#!/usr/bin/env node\n"));
   await writeFile(join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }));
   const development = JSON.parse(await readFile(join(repository, "package.json"), "utf8")).devDependencies as Record<string, string>;
-  const peers = ["@opencode-ai/plugin", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js", "@earendil-works/pi-coding-agent"].map(name => `${name}@${development[name]}`);
+  const peers = ["@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js", "@earendil-works/pi-coding-agent"].map(name => `${name}@${development[name]}`);
   command(process.execPath, [npmCli, "install", "--omit=optional", "--no-audit", "--no-fund", "--prefer-offline", "--foreground-scripts", "--loglevel=verbose", archive, ...peers], consumer, 300_000);
   const installedSkill = join(environment.XDG_CONFIG_HOME!, "opencode", "skills", "rolebox-config");
   assert.equal(
@@ -126,8 +126,14 @@ try {
     assert.equal(typeof startAntigravityMcpServer, "function");
     const manifest = require("rolebox/package.json");
     assert.equal(manifest.engines.node, ">=26.4.0");
-    await import("rolebox");
-    await import("rolebox/server");
+    const rootModule = await import("rolebox");
+    const serverModule = await import("rolebox/server");
+    for (const entry of [rootModule.default, serverModule.default]) {
+      assert.equal(entry.id, "rolebox");
+      assert.equal(typeof entry.setup, "function");
+      assert.equal("server" in entry, false);
+      assert.equal("tui" in entry, false);
+    }
     await import("rolebox/pi");
     await import("rolebox/dsh");
     console.log("packed ESM entries: PASS");
@@ -266,16 +272,27 @@ try {
     import dsh from "rolebox/dsh";
     import { name as clientName } from "rolebox/client";
     import type { RoleSwitchDockProps, SuggestDockProps, RoleboxRolesPanelProps } from "rolebox/client";
-    const id: string | undefined = tui.id;
+    const id: string = tui.id;
+    const setup: unknown = tui.setup;
+    const opencodeId: string = opencode.id;
+    const opencodeSetup: unknown = opencode.setup;
+    const serverId: string = server.id;
+    const serverSetup: unknown = server.setup;
+    // The package root and ./server both resolve to the v2 plugin module, and
+    // the TUI module is the v2-only { id, setup } shape.
+    // @ts-expect-error v1 TUI function is no longer exported
+    void tui.tui;
+    // @ts-expect-error v1 package-root server factory is no longer exported
+    void opencode.server;
     const name: string = clientName;
     type ClientProps = RoleSwitchDockProps | SuggestDockProps | RoleboxRolesPanelProps;
     const props: ClientProps | undefined = undefined;
-    void [id, name, props, startCodexMcpServer, startAntigravityMcpServer, opencode, server, pi, dsh];
+    void [id, setup, opencodeId, opencodeSetup, serverId, serverSetup, name, props, startCodexMcpServer, startAntigravityMcpServer, opencode, server, pi, dsh];
   `);
   command(process.execPath, [join(repository, "node_modules/typescript/bin/tsc"), "--noEmit", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--strict", "--skipLibCheck", typeProbe], consumer);
   console.log("packed consumer declarations: PASS");
   const tuiProbe = join(consumer, "tui-probe.mjs");
-  await writeFile(tuiProbe, 'import assert from "node:assert/strict"; import tui from "rolebox/tui"; assert.equal(tui.id, "rolebox-tui"); console.log("packed TUI import: PASS");');
+  await writeFile(tuiProbe, 'import assert from "node:assert/strict"; import tui from "rolebox/tui"; assert.equal(tui.id, "rolebox-tui"); assert.equal(typeof tui.setup, "function"); assert.equal("tui" in tui, false); assert.equal("server" in tui, false); console.log("packed TUI import: PASS");');
   process.stdout.write(command(process.execPath, ["--experimental-ffi", tuiProbe], consumer));
   console.log("packed Node CLI and npm install lifecycle: PASS");
 } catch (error) {

@@ -3,7 +3,7 @@ import { PluginCore, DescriptiveCycleError } from "../../src/core/plugin-core.ts
 import { ServiceSupervisor } from "../../src/core/service-supervisor.ts";
 import type { PluginService } from "../../src/core/service.ts";
 import type { PluginContext } from "../../src/core/context.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 import { fakeServiceName, fakeServiceNames } from "../helpers/service-names.ts";
 
@@ -31,7 +31,7 @@ function makeContext(core: PluginCore): PluginContext {
     directory: "/tmp",
     core,
     bus: core.getBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

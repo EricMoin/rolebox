@@ -25,15 +25,13 @@ import { beforeEach as resetBeforeEach } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { vi } from "vitest";
-import type { OpencodeClient } from "@opencode-ai/sdk";
 import { createPluginHooks, managerMap, pendingCorrections } from "../../src/core/composition.ts";
 import { roleFunctionsMap } from "../../src/resolver/registry.ts";
 import type { ResolvedRole, ResolvedSubAgent } from "../../src/types.ts";
 import { RoleMode } from "../../src/constants.ts";
-import { OpencodeSessionAdapter } from "../../src/platform/adapters/opencode/session.ts";
-import { normalizeOpencodeEvent } from "../../src/platform/adapters/opencode/event-bridge.ts";
-import { createOpencodeConfigHandler } from "../../src/platform/adapters/opencode/hook-config.ts";
-import type { Hooks } from "@opencode-ai/plugin";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
+import type { CanonicalEvent, CanonicalEventType } from "../../src/platform/ports/event-bridge.ts";
+import { OpencodeSessionAdapter, type OpencodeClient } from "../helpers/session-adapter.ts";
 import { createTempWorkspace } from "../helpers/temp-workspace.ts";
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -260,7 +258,7 @@ export interface TestContext {
   /** Temporary directory path (cleaned up on ctx.cleanup()). */
   tmpDir: string;
   /** The plugin hooks object returned by createPluginHooks(). */
-  hooks: Hooks;
+  hooks: IntegrationPluginHooks;
   /** The mock client used during initialization. */
   client: OpencodeClient;
   /** The resolved role that was injected into PluginCore. */
@@ -272,6 +270,46 @@ export interface TestContext {
    * the hot-reload watcher), removes tmpDir and resets state. Idempotent safe.
    */
   cleanup: () => Promise<void>;
+}
+
+/** Local host-shaped view of the handlers `createPluginHooks` returns. */
+export interface IntegrationPluginHooks {
+  event?: (input: { event: unknown }) => Promise<void>;
+  "chat.message"?: (
+    input: { agent?: string; sessionID: string },
+    output: { parts: Array<{ type: string; text?: string }> },
+  ) => Promise<void>;
+  "tool.execute.before"?: (
+    input: { tool: string; sessionID: string; callID: string },
+    output: { args: Record<string, unknown> },
+  ) => Promise<void>;
+  "tool.execute.after"?: (
+    input: { sessionID?: string; tool?: string; args?: unknown },
+    output: unknown,
+  ) => Promise<void>;
+  "experimental.chat.system.transform"?: (
+    input: { sessionID?: string; agent?: string },
+    output: { system: string[] },
+  ) => Promise<void>;
+  "experimental.session.compacting"?: (
+    input: { sessionID: string },
+    output: { context: string[]; prompt?: string },
+  ) => Promise<void>;
+  dispose?: () => Promise<void>;
+}
+
+/** Canonical passthrough normalizer for events already in `{ type, properties }` shape. */
+function normalizeCanonicalTestEvent(raw: unknown): CanonicalEvent {
+  const event =
+    typeof raw === "object" && raw !== null
+      ? (raw as { type?: unknown; properties?: unknown })
+      : {};
+  const rawType = typeof event.type === "string" ? event.type : "unknown";
+  const properties =
+    typeof event.properties === "object" && event.properties !== null && !Array.isArray(event.properties)
+      ? { ...(event.properties as Record<string, unknown>) }
+      : {};
+  return { type: rawType as CanonicalEventType, rawType, properties };
 }
 
 /**
@@ -333,11 +371,8 @@ export async function createTestContext(): Promise<TestContext> {
 
     // ── Create hooks via production composition ─────────────────────────
     const client = createMockClient();
-    // The SAME array instance reaches the composition and the host-owned config
-    // handler, so a hot reload that mutates it in place is visible to both — the
-    // behaviour the config contribution had when it lived in the core.
     const resolvedRoles = [role];
-    const hooks = await createPluginHooks({ platformId: "opencode",
+    const hooks = await createPluginHooks({
       resolvedRoles,
       session: new OpencodeSessionAdapter(client),
       roleFunctionsMap,
@@ -346,9 +381,9 @@ export async function createTestContext(): Promise<TestContext> {
       globalSkillsDir,
       configDir,
       builtinDir,
-      normalizeEvent: normalizeOpencodeEvent,
-      extraHandlers: { config: createOpencodeConfigHandler(resolvedRoles) },
-    }) as unknown as Hooks;
+      capabilities: fullCapabilities(),
+      normalizeEvent: normalizeCanonicalTestEvent,
+    }) as unknown as IntegrationPluginHooks;
 
     // Teardown order is LIFO: disposers registered later run first. Register
     // the singleton reset first so disposing the hooks/core (and its hot-reload

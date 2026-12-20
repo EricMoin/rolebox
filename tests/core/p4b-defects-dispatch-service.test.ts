@@ -16,7 +16,7 @@ import type { DispatchManager } from "../../src/dispatch/core/manager.ts";
 import { hookState } from "../../src/hooks/state.ts";
 import { configureLogging } from "../../src/log/index.ts";
 import { createMemorySink, type MemorySink } from "../../src/log/sinks/memory.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { beginLogTest, endLogTest } from "../helpers/log.ts";
 import { makeSessionClient } from "./helpers.ts";
 
@@ -29,7 +29,7 @@ function makeContext(directory: string): PluginContext {
     directory,
     core: undefined as never,
     bus: undefined as never,
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

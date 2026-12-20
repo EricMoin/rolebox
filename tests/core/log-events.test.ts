@@ -47,7 +47,7 @@ import type { PluginService, PluginCoreLike } from "../../src/core/service.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import { ServiceSupervisor, SUPERVISOR_DEFAULTS } from "../../src/core/service-supervisor.ts";
 import { HealthMonitorService } from "../../src/core/services/health-monitor-service.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 import { fakeServiceName } from "../helpers/service-names.ts";
 import { beginLogTest, endLogTest } from "../helpers/log.ts";
@@ -115,7 +115,7 @@ function makeContext(core: PluginCore, dir: string): PluginContext {
     directory: dir,
     core,
     bus: core.getBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

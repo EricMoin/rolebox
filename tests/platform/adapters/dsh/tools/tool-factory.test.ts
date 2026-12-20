@@ -49,7 +49,7 @@ import type {
 import type { DshContentBlock } from "../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import type { DshContentBlock as SharedDshContentBlock } from "../../../../../src/platform/adapters/dsh/contract-types.ts";
 import type { DshContentBlock as SubagentDshContentBlock } from "../../../../../src/platform/adapters/dsh/roles/subagent-contract.ts";
-import { opencodeCapabilities } from "../../../../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../../../../src/platform/capabilities.ts";
 import { defineTool } from "../../../../../src/platform/ports/tool-factory.ts";
 import type { CanonicalToolDef } from "../../../../../src/platform/types.ts";
 import type { ResolvedRole } from "../../../../../src/types.ts";
@@ -76,7 +76,7 @@ function makeBaseOpts(): BuildToolsOptions {
   return {
     resolvedRoles: [makeResolvedRole()],
     directory: "/tmp/test",
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 
@@ -760,9 +760,9 @@ describe("dsh tool-factory adapter import hygiene", () => {
     resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/contract-types.ts"),
   ];
   const isPlatformSdk = (specifier: string): boolean =>
-    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
+    specifier.includes("@opencode/") || specifier.includes("@deepseek-ai/");
 
-  it("contains no @opencode-ai/* or @deepseek-ai/* imports in any split module", () => {
+  it("contains no @opencode/* or @deepseek-ai/* imports in any split module", () => {
     const toolFactory = readSource(FILES[0]!);
     // Positive control: the AST scan observes the facade's real split imports.
     expect(hasImport(toolFactory, "./tool-schema.ts")).toBe(true);
@@ -776,14 +776,14 @@ describe("dsh tool-factory adapter import hygiene", () => {
     const probe = parseSourceText(`
       // import type {} from "@deepseek-ai/decoy";
       import type {} from "@deepseek-ai/dsh-tools";
-      export { thing } from "@opencode-ai/sdk";
-      const lazy = import("@opencode-ai/dynamic");
+      export { thing } from "@opencode/sdk";
+      const lazy = import("@opencode/dynamic");
       const req = require("@deepseek-ai/require");
     `, "probe.ts");
     expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
       "import:@deepseek-ai/dsh-tools",
-      "re-export:@opencode-ai/sdk",
-      "dynamic-import:@opencode-ai/dynamic",
+      "re-export:@opencode/sdk",
+      "dynamic-import:@opencode/dynamic",
       "require:@deepseek-ai/require",
     ]);
   });

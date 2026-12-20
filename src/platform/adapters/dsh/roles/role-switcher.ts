@@ -66,7 +66,7 @@
  * registrar and the prompt adapter own the read side.
  *
  * The dsh surface is consumed structurally (duck typing). This module does
- * NOT import `@deepseek-ai/*` (or `@opencode-ai/*`).
+ * NOT import `@deepseek-ai/*` (or any OpenCode host package).
  *
  * @module
  */

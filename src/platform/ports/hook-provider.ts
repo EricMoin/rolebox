@@ -9,7 +9,7 @@
  * valid hook provider conforming to the same shape as opencode's
  * HookService.getHandlers().
  *
- * Must NOT import from @opencode-ai/plugin or @opencode-ai/sdk.
+ * Must NOT import from any host SDK package.
  */
 
 /**

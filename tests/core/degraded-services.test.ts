@@ -5,7 +5,7 @@ import { SERVICE_NAMES, type ServiceName } from "../../src/core/service-names.ts
 import { EventBus } from "../../src/core/event-bus.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import type { PluginCoreLike } from "../../src/core/service.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 
 function makeCore(services: Map<ServiceName, unknown>): PluginCoreLike {
@@ -26,7 +26,7 @@ function makeCtx(services: Map<ServiceName, unknown>): PluginContext {
     directory: "/tmp",
     core: makeCore(services),
     bus: new EventBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

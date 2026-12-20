@@ -9,7 +9,7 @@ import type { PluginCoreLike } from "../../src/core/service.ts";
 import type { DispatchService } from "../../src/core/services/dispatch-service.ts";
 import { EventBus } from "../../src/core/event-bus.ts";
 import { hookState } from "../../src/hooks/state.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -43,7 +43,7 @@ function makeCtx(dir: string, dispatchService: unknown): PluginContext {
     directory: dir,
     core,
     bus: new EventBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

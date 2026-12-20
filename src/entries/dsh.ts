@@ -72,7 +72,7 @@ import { createGraphWaitTool } from "../graph/tools/wait.ts";
  * dsh registry stores the definition raw (no `defineTool()` compile step);
  * the structural contract is identical, so direct registration is safe.
  *
- * MUST NOT import `@opencode-ai/plugin` (or any platform SDK).
+ * MUST NOT import any host platform SDK.
  *
  * @module
  */

@@ -2,7 +2,7 @@ import { beforeEach as resetBeforeEach } from "vitest";
 /** Top-level teammate discovery must survive both fast and full reloads. */
 
 const { HotReloadService } = await import("../../src/core/services/hot-reload-service.ts");
-const { opencodeCapabilities } = await import("../../src/platform/capabilities.ts");
+const { fullCapabilities } = await import("../../src/platform/capabilities.ts");
 const { roleOpenRegistry } = await import("../../src/resolver/registry.ts");
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -40,7 +40,7 @@ function makeCtx(dir: string, core: any = makeMockCore()): any {
     builtinDir: dir,
     // Always present on a real PluginContext; the reload reads it to select
     // the harness's model catalog.
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

@@ -2,8 +2,8 @@
  * opencode v2 session adapter — implements ISessionClient on top of the
  * `@opencode/plugin` v2 promise session domain (`ctx.session`).
  *
- * opencode v2 is a separate product from the 1.x line the v1 adapter
- * (../opencode/session.ts) targets, and two differences shape this file:
+ * opencode v2 is a separate product line with its own plugin contract, and
+ * two differences shape this file:
  *
  *  1. The plugin session domain is a REDUCED projection of the HTTP client:
  *       type SessionDomain = Pick<SessionApi, "create" | "get" | "switchAgent"
@@ -14,7 +14,7 @@
  *     plugin, so each of them degrades here — documented, and never throwing.
  *
  *  2. The transport is a plain promise client: it THROWS instead of returning
- *     the v1 result tuple. The ISessionClient error contract is kept anyway —
+ *     a result tuple. The ISessionClient error contract is kept anyway —
  *     read paths never throw, create() re-throws transient transport failures
  *     and raises SessionCreateRejectedError on a server-side rejection.
  *
@@ -766,8 +766,8 @@ export class Opencode2SessionAdapter implements ISessionClient {
       // `location.directory` (Location.PublicRef, …/generated/types.d.ts:27).
       const agent =
         options.agent !== undefined && options.agent !== "" ? options.agent : undefined;
-      // A v2 session does NOT inherit the model of the agent it is created for
-      // (the 1.x host resolves the agent's model itself), so a dispatch would
+      // A v2 session does NOT inherit the model of the agent it is created for,
+      // so a dispatch would
       // otherwise run on the host's DEFAULT model. The resolved role model —
       // the same value the agent registration carries — is named here instead,
       // variant included. An agent the map does not know, or whose role

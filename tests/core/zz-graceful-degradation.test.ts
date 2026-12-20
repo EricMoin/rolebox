@@ -8,7 +8,7 @@ import { LoopService } from "../../src/core/services/loop-service.ts";
 import { RecoveryService } from "../../src/core/services/recovery-service.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import { StartupChecker } from "../../src/recovery/startup-check.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 
 // ── helpers ────────────────────────────────────────────────────────
@@ -25,7 +25,7 @@ function makeContext(core: PluginCore, dir?: string): PluginContext {
     directory: dir ?? "/tmp/test-graceful",
     core,
     bus: core.getBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

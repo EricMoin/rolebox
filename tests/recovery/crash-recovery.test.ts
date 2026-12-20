@@ -36,7 +36,7 @@ import {
 } from "../../src/recovery/startup-check.ts";
 import { acquireStateLock, StaleLockTimeoutMs } from "../../src/dispatch/concurrency/state-lock.ts";
 import { __resetForTest } from "../../src/logger.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "../core/helpers.ts";
 import { fakeServiceName, fakeServiceNames } from "../helpers/service-names.ts";
 
@@ -91,7 +91,7 @@ function makeContext(core: PluginCore): PluginContext {
     directory: "/tmp/test-crash-recovery",
     core,
     bus: core.getBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 
@@ -291,7 +291,7 @@ describe("(c) Combined corruption + stale lock", () => {
       directory: dir,
       core,
       bus: core.getBus(),
-      capabilities: opencodeCapabilities(),
+      capabilities: fullCapabilities(),
     };
     await expect(core.init(ctx)).resolves.toBeUndefined();
   });

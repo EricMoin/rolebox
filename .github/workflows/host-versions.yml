@@ -1,6 +1,6 @@
 name: Host versions
 
-# Policy: the platform host packages (@opencode-ai/*, @deepseek-ai/*,
+# Policy: the platform host packages (@opencode/*, @deepseek-ai/*,
 # @earendil-works/*) are devDependencies and must follow their published
 # channel. scripts/host-versions.ts holds the tracked table and the channel per
 # package; `npm run check:hosts` compares each resolved version against it.

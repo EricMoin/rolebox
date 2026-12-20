@@ -34,9 +34,9 @@ describe("dsh dispatch code import hygiene", () => {
     "../../../../../src/platform/adapters/dsh/execution",
   );
   const isPlatformSdk = (specifier: string): boolean =>
-    specifier.includes("@opencode-ai") || specifier.includes("@deepseek-ai/");
+    specifier.includes("@opencode") || specifier.includes("@deepseek-ai/");
 
-  it("contains no @opencode-ai or @deepseek-ai imports", () => {
+  it("contains no @opencode or @deepseek-ai imports", () => {
     const files = [
       "dispatch.ts",
       "dispatch-settlement-registry.ts",

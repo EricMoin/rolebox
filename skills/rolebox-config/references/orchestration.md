@@ -421,9 +421,8 @@ granted native/proxy tools active and callable through `ctx.executeTool` while
 validation, `tool_call`/`tool_result` hooks, permissions and nested-call
 semantics. Code presentation and the broker require a Pi host exposing
 `ExtensionToolContext.executeTool` and `exposure`/`prepareLoadout` (verified
-against Pi 1.9); older hosts report broker unavailability. OpenCode 2 supports
-native and discovery but rejects code invocation; OpenCode 1 rejects explicit
-presentation configuration. Codex supports native presentation only and refuses
+against Pi 1.9); older hosts report broker unavailability. OpenCode v2 supports
+native and discovery but rejects code invocation. Codex supports native presentation only and refuses
 `discover` and `code`.
 Worker instructions should use available native tools and the dedicated outcome
 submission instead of inventing shell or file wrapper APIs.

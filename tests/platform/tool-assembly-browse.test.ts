@@ -11,7 +11,7 @@
 
 import { describe, it, expect } from "vitest";
 import { buildCanonicalTools, type BuildToolsOptions } from "../../src/platform/tool-assembly.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { defineTool } from "../../src/platform/ports/tool-factory.ts";
 import type { BrowseSessionManager, BrowseSessionInfo } from "../../src/browse/session.ts";
 import { BROWSE_TOOL_NAMES } from "../../src/loader/browse-grants.ts";
@@ -22,7 +22,7 @@ function baseOptions(): BuildToolsOptions {
   return {
     resolvedRoles: [],
     directory: "/tmp/rolebox-browse-assembly",
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

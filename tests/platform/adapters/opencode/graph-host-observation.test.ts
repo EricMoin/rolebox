@@ -190,13 +190,13 @@ describe("opencode graph host — explicit degradation", () => {
 // ── The session's own reading ───────────────────────────────────────────────
 
 /**
- * The v1 shape the graph host's port actually reads: the canonical
+ * The state-only client shape the graph host's port reads: the canonical
  * `SessionStatus` map behind `ISessionClient.status`
  * (src/session/types.ts:141-150). Only the member this case reaches is
  * implemented, and the cast is the same documented crossing the other partial
  * fixtures in this file make.
  */
-function makeV1StatusClient(status: () => Promise<SessionStatus | null>): ISessionClient {
+function makeStateOnlyClient(status: () => Promise<SessionStatus | null>): ISessionClient {
   return { status } as unknown as ISessionClient;
 }
 
@@ -344,22 +344,19 @@ describe("opencode graph host — a session's own activity state and outcome", (
     );
   });
 
-  it("keeps v1 state-only: a canonical status yields a state and never an outcome", async () => {
-    // THE v1 SDK's `Session` HAS NO TERMINAL OUTCOME
-    // (node_modules/@opencode-ai/sdk/dist/gen/types.gen.d.ts:465-492 — id,
-    // projectID, directory, parentID, summary, share, title, version, time,
-    // revert), so v1 stays state-only and nothing here invents an outcome.
+  it("keeps state-only clients: a canonical status yields a state and never an outcome", async () => {
+    // A client whose session snapshot carries no terminal outcome stays
+    // state-only; nothing here invents an outcome.
     const port = opencodeGraphSessionPort(
-      makeV1StatusClient(() => Promise.resolve<SessionStatus>({ type: "busy" })),
+      makeStateOnlyClient(() => Promise.resolve<SessionStatus>({ type: "busy" })),
     );
     const reading = await port.status?.({ sessionID: "ses_v1" });
     expect(reading).toEqual({ state: "busy" });
     expect(reading !== null && reading !== undefined && "outcome" in reading).toBe(false);
 
-    // THE ONE READER BOTH ENTRIES SHARE reads v1's own payload shape
-    // (`properties.status` = `{ type: "busy" } | { type: "retry", … } |
-    // { type: "idle" }`, …/sdk/dist/gen/types.gen.d.ts:406-412) and ignores
-    // anything else, so an unrecognised state changes nothing.
+    // The shared status reader reads the canonical payload shape
+    // (`{ type: "busy" } | { type: "retry", … } | { type: "idle" }`) and
+    // ignores anything else, so an unrecognised state changes nothing.
     expect(opencodeSessionStatusState({ type: "idle" })).toBe("idle");
     expect(opencodeSessionStatusState({ type: "retry", attempt: 1, message: "m", next: 2 })).toBe(
       "retry",
@@ -367,8 +364,8 @@ describe("opencode graph host — a session's own activity state and outcome", (
     expect(opencodeSessionStatusState({ type: "something-new" })).toBeUndefined();
     expect(opencodeSessionStatusState(undefined)).toBeUndefined();
 
-    // AND THE HOST READS THAT STATE AS RUNNING — never `completed`, which no v1
-    // read could justify.
+    // AND THE HOST READS THAT STATE AS RUNNING — never `completed`, which no
+    // state-only read could justify.
     const { host } = openHost(makeSession({ status: () => Promise.resolve(reading ?? null) }), {
       sessionEndFeed: true,
     });

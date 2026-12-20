@@ -1,14 +1,13 @@
 /**
- * Shared own-property lookup and envelope normalization for the opencode
- * family's event bridges.
+ * Shared own-property lookup and envelope normalization for the OpenCode
+ * event bridge.
  *
- * Both bridges map host wire event names onto the canonical event union through
- * a `satisfies`-guarded literal table and normalize the raw wire envelope into
+ * The bridge maps host wire event names onto the canonical event union through
+ * a `satisfies`-guarded literal table and normalizes the raw wire envelope into
  * a {@link CanonicalEvent}. The raw type is an arbitrary value off the wire, so
  * inherited `Object.prototype` names such as `toString` or `__proto__` must
  * resolve to "unknown" instead of returning an inherited value, and a payload
- * that is not a plain record contributes an empty properties bag. Keeping these
- * steps in one place prevents the two bridges from drifting.
+ * that is not a plain record contributes an empty properties bag.
  */
 
 import type {
@@ -30,12 +29,12 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export interface OpencodeEventEnvelopeShape {
-  /** The field carrying the host's payload: v1 `properties`, v2 `data`. */
+  /** The field carrying the host's payload: OpenCode v2 uses `data`. */
   readonly payloadField: "properties" | "data";
   /** The bridge's own event-type mapper. */
   readonly mapType: (rawType: string) => CanonicalEventType;
   /**
-   * Optional post-copy payload normalization (for example v2's v1-shaped
+   * Optional post-copy payload normalization (for example v2's canonical
    * `session.deleted` `info` alias). Mutates only the copied properties bag.
    */
   readonly extendProperties?: (

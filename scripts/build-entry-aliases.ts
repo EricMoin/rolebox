@@ -1,7 +1,7 @@
 import { existsSync, unlinkSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 
-// Builds the legacy published entry aliases (dist/index.js, dist/pi-extension.js,
+// Builds the legacy published entry aliases (dist/pi-extension.js,
 // dist/dsh-plugin.js) as re-export stubs over the canonical dist/entries modules.
 //
 // The purge below exists because tsc never cleans its outDir: a tree built from
@@ -14,7 +14,6 @@ const projectRoot = import.meta.dirname ? resolve(import.meta.dirname, "..") : p
 
 // The legacy published entry paths and the canonical modules they re-export.
 const legacyAliases = [
-  { alias: "index", entry: "opencode" },
   { alias: "pi-extension", entry: "pi" },
   { alias: "dsh-plugin", entry: "dsh" },
 ]

@@ -22,7 +22,7 @@ import { DispatchService } from "../../src/core/services/dispatch-service.ts";
 import { HealthMonitorService } from "../../src/core/services/health-monitor-service.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import { hookState } from "../../src/hooks/state.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { createMockClient } from "../dispatch/helpers.ts";
 
 function makeContext(core: PluginCore, dir: string): PluginContext {
@@ -34,7 +34,7 @@ function makeContext(core: PluginCore, dir: string): PluginContext {
     directory: dir,
     core,
     bus: core.getBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

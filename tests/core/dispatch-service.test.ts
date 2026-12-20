@@ -8,7 +8,7 @@ import type { PluginContext } from "../../src/core/context.ts";
 import { createMockClient } from "../dispatch/helpers.ts";
 import { __resetForTest } from "../../src/logger.ts";
 import { hookState } from "../../src/hooks/state.ts";
-import { minimalCapabilities, opencodeCapabilities, piCapabilities } from "../../src/platform/capabilities.ts";
+import { minimalCapabilities, fullCapabilities, piCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 // CanonicalToolContext fixture, shared with the tests/asset tool call sites
 // (same convention as the ../dispatch/helpers.ts import above).
@@ -29,7 +29,7 @@ function makeContext(overrides?: Partial<PluginContext>): PluginContext {
     // Required on PluginContext (src/core/context.ts:14,40), and restated after
     // the Partial<PluginContext> spread that would redeclare them as optional.
     session: overrides?.session ?? makeSessionClient(),
-    capabilities: overrides?.capabilities ?? opencodeCapabilities(),
+    capabilities: overrides?.capabilities ?? fullCapabilities(),
   };
 }
 

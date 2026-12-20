@@ -11,12 +11,11 @@
  */
 import { createPluginHooks } from "../../src/core/composition.ts";
 import type { CreatePluginHooksConfig } from "../../src/core/composition.ts";
-import { normalizeOpencodeEvent } from "../../src/platform/adapters/opencode/event-bridge.ts";
+import type { CanonicalEvent, CanonicalEventType } from "../../src/platform/ports/event-bridge.ts";
 
 /**
  * The opencode-shaped handler map these suites drive. It mirrors the handlers
- * `HookService` assembles plus the adapter-provided `config` contribution;
- * every signature is the host's, not the core's.
+ * `HookService` assembles; every signature is the host's, not the core's.
  */
 export interface PluginHookHandlers {
   tool: Record<string, unknown>;
@@ -41,14 +40,35 @@ export interface PluginHookHandlers {
     input: { sessionID: string },
     output: { context: string[]; prompt?: string },
   ) => Promise<void>;
-  config?: (config: Record<string, unknown>) => Promise<void>;
   dispose: () => Promise<void>;
+}
+
+/**
+ * Canonical passthrough normalizer for tests whose events are already in the
+ * canonical `{ type, properties }` shape. Production hosts normalize their own
+ * native envelopes; the shared hook pipeline only needs the canonical form.
+ */
+function normalizeCanonicalTestEvent(raw: unknown): CanonicalEvent {
+  const event =
+    typeof raw === "object" && raw !== null
+      ? (raw as { type?: unknown; properties?: unknown })
+      : {};
+  const rawType = typeof event.type === "string" ? event.type : "unknown";
+  const properties =
+    typeof event.properties === "object" && event.properties !== null && !Array.isArray(event.properties)
+      ? { ...(event.properties as Record<string, unknown>) }
+      : {};
+  return {
+    type: rawType as CanonicalEventType,
+    rawType,
+    properties,
+  };
 }
 
 /**
  * Configuration accepted by the helper: the production config with only the
  * now-required `normalizeEvent` made optional (the helper supplies the
- * opencode normalizer by default).
+ * canonical passthrough normalizer by default).
  */
 type HealthyHooksConfig = Omit<CreatePluginHooksConfig, "normalizeEvent"> & {
   normalizeEvent?: CreatePluginHooksConfig["normalizeEvent"];
@@ -85,7 +105,7 @@ export async function createHealthyPluginHooks(
 ): Promise<PluginHookHandlers> {
   const hooks = await createPluginHooks({
     ...config,
-    normalizeEvent: config.normalizeEvent ?? normalizeOpencodeEvent,
+    normalizeEvent: config.normalizeEvent ?? normalizeCanonicalTestEvent,
   });
   if (!isPluginHookHandlers(hooks)) {
     throw new Error("createPluginHooks returned a handler map without the expected handlers");

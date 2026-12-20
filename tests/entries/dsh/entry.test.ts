@@ -25,7 +25,7 @@
  *     the new role set; the configured defaultRole is re-applied to the
  *     reloaded set
  *   - the disposer cleans up registrations/listeners
- *   - the plugin source stays free of @opencode-ai / @deepseek-ai imports
+ *   - the plugin source stays free of @opencode / @deepseek-ai imports
  *
  * @module
  */
@@ -75,7 +75,7 @@ import type {
 import { buildCanonicalTools } from "../../../src/platform/tool-assembly.ts";
 import { createAllLspTools, LspClientManager, LspDocumentManager } from "../../../src/lsp/index.ts";
 import { COMPUTER_TOOL_NAMES } from "../../../src/loader/computer-grants.ts";
-import { opencodeCapabilities } from "../../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../../src/platform/capabilities.ts";
 import type {
   DshSpawnDelegate,
   DshSubagentProvider,
@@ -3623,7 +3623,7 @@ describe("dsh native tool-presentation surface", () => {
       buildCanonicalTools({
         resolvedRoles: [],
         directory: process.cwd(),
-        capabilities: opencodeCapabilities(),
+        capabilities: fullCapabilities(),
       }),
     ) as Record<string, DshToolDefinition>;
   }
@@ -4091,9 +4091,9 @@ describe("dsh bundle patch files", () => {
 describe("dsh-plugin import hygiene", () => {
   const FILE = resolve(import.meta.dirname, "../../../src/entries/dsh.ts");
   const isPlatformSdk = (specifier: string): boolean =>
-    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
+    specifier.includes("@opencode/") || specifier.includes("@deepseek-ai/");
 
-  it("contains no @opencode-ai or @deepseek-ai imports", () => {
+  it("contains no @opencode or @deepseek-ai imports", () => {
     const source = readSource(FILE);
     // Positive control: the AST scan observes the entry's real adapter imports.
     expect(hasImport(source, "../platform/adapters/dsh/entry/tool-registration.ts")).toBe(true);

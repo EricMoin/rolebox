@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { HotReloadService } from "../../src/core/services/hot-reload-service.ts";
-import { opencodeCapabilities, opencodeV2Capabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities, opencodeCapabilities } from "../../src/platform/capabilities.ts";
 import type { IAgentRegistrar } from "../../src/platform/ports/agent-registrar.ts";
 import { configureLogging } from "../../src/log/index.ts";
 import { createMemorySink } from "../../src/log/sinks/memory.ts";
@@ -104,7 +104,7 @@ function makeCtx(dir: string, core: PluginCoreLike = makeMockCore()): PluginCont
     builtinDir: dir,
     // Always present on a real PluginContext; the reload reads it to select
     // the harness's model catalog.
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 
@@ -537,7 +537,7 @@ describe("HotReloadService", () => {
 
     const svc = new HotReloadService();
     const core = makeMockCore();
-    // opencodeCapabilities() declares hasAgentFileSync: true; no registrar is
+    // fullCapabilities() declares hasAgentFileSync: true; no registrar is
     // injected, so the sync must be skipped instead of falling back to a
     // concrete platform registrar.
     await svc.init(makeCtx(tempDir, core));
@@ -564,7 +564,7 @@ describe("HotReloadService", () => {
     const ctx = makeCtx(tempDir, core);
     // The real v2 host shape: agents register in-process, so there is no file
     // registrar to drive even when one is injected.
-    ctx.capabilities = opencodeV2Capabilities();
+    ctx.capabilities = opencodeCapabilities();
     const { registrar, sync } = makeFakeRegistrar();
     ctx.agentRegistrar = registrar;
     await svc.init(ctx);

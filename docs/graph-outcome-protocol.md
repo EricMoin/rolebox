@@ -584,7 +584,7 @@ reason to the new dispatch prompt. This context persists with the dispatch effec
 the compiled node prompt stays unchanged. A subsequent retry starts from that same
 compiled prompt with its own reason, without accumulating earlier retry prompts.
 
-**Worker outcome contract across hosts.** DSH, Pi and OpenCode 1/2 deliver the
+**Worker outcome contract across hosts.** DSH, Pi and OpenCode v2 deliver the
 current node's complete compiled outcomes (`id`, optional `data.schema` and exact
 `data.version`, ordered `acceptance` gates), and its declared completion policy.
 The runtime reads this contract from the immutable plan on every initial,
@@ -596,7 +596,7 @@ JSON Schema documents. For example, the shipped `json-object@1` checks for a
 non-null, non-array object. Roles still own their report fields, outcome meanings,
 evidence requirements and domain acceptance criteria.
 
-**Worker role context across hosts.** DSH, Pi and OpenCode 1/2 include only the
+**Worker role context across hosts.** DSH, Pi and OpenCode v2 include only the
 worker role's explicitly auto-activated function instructions, without an inactive
 function catalog or parent-session function activation. DSH registers the role,
 active functions and resource guidance once in the worker's agent-scoped
@@ -605,13 +605,12 @@ shadows the inherited role section and preserves literal template text. Executio
 guidance, the task, outcome contract, attempt handoff and upstream inputs remain
 in the dispatch message. A worker requires a scoped system-prompt registry;
 role text is never copied back into the dispatch message as a fallback.
-Pi prepares the worker's role prompt before launch. OpenCode 1/2 replace the
-registered role text in their system hook with the worker-specific role prompt,
+Pi prepares the worker's role prompt before launch. OpenCode v2 replaces the
+registered role text in its system hook with the worker-specific role prompt,
 using the host-confirmed worker session identity. This retains role responsibilities,
 skills, references and auto-activated functions while omitting generated sub-agent
 and public-agent catalogs. Surrounding host system instructions remain intact,
-including when v1 combines them with the role text in one entry. Both OpenCode
-versions include worker tool guidance in the dispatch message; JSON fallback
+OpenCode v2 includes worker tool guidance in the dispatch message; JSON fallback
 guidance remains exclusive to DSH. Ordinary sessions retain their normal catalogs
 and function activation. Codex's MCP adapter currently has no graph dispatch backend.
 

@@ -41,7 +41,6 @@ describe("createTestContext", () => {
       expect(typeof hooks["chat.message"]).toBe("function");
       expect(typeof hooks["experimental.session.compacting"]).toBe("function");
       expect(typeof hooks.event).toBe("function");
-      expect(typeof hooks.config).toBe("function");
       expect(typeof hooks.dispose).toBe("function");
     } finally {
       await ctx.cleanup();

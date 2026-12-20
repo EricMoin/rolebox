@@ -23,8 +23,8 @@
  *     `Permission.Rule` is `{ action, resource, effect }`
  *     (…/schema/dist/permission.d.ts:306-310).
  *
- * The VALUES come from the same assembly the v1 path uses instead of being
- * re-derived: `buildAgentConfig` (src/prompt/agent-config.ts) supplies
+ * The VALUES come from the shared assembly instead of being re-derived:
+ * `buildAgentConfig` (src/prompt/agent-config.ts) supplies
  * prompt/mode/model/description/color/variant/temperature/top_p/tools/permission,
  * `transformPermission` (src/prompt/agent-config.ts) normalizes rolebox's
  * `{allow, deny}` permission block, and `splitModel` (src/platform/model-ref.ts)
@@ -354,16 +354,14 @@ export function mapResolvedRoleToAgent(role: ResolvedRole): Opencode2AgentRegist
  * Pure `ResolvedSubAgent` → agent patch mapping.
  *
  * Uses the shared opencode sub-agent builder
- * (src/platform/adapters/opencode/subagent-config.ts) in its `"config"` gate
- * mode: mode is always "subagent" and the agent is hidden, while per-sub-agent
- * overrides ride the same `buildAgentConfig` assembly as a role. The v1 hook
- * uses the same builder in `"raw"` mode so the two paths cannot drift on the
- * shared fields while preserving their distinct tool-gate behavior.
+ * (src/platform/adapters/opencode/subagent-config.ts): mode is always
+ * "subagent" and the agent is hidden, while per-sub-agent overrides ride the
+ * same `buildAgentConfig` assembly as a role.
  */
 export function mapResolvedSubAgentToAgent(
   sub: ResolvedSubAgent,
 ): Opencode2AgentRegistration {
-  const { name, config } = buildOpencodeSubAgentConfig(sub, { toolGates: "config" });
+  const { name, config } = buildOpencodeSubAgentConfig(sub);
   const patch = withConfigFields(
     {
       name,

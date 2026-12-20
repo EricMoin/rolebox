@@ -70,7 +70,7 @@
  * The store is workspace-scoped: the caller passes the workspace directory.
  * This module (and its split helpers ./active-role-types.ts,
  * ./active-role-file.ts, ./active-role-lock.ts, ./active-role-prune.ts) does
- * NOT import `@deepseek-ai/*` (or `@opencode-ai/*`).
+ * NOT import `@deepseek-ai/*` (or any OpenCode host package).
  *
  * @module
  */

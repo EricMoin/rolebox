@@ -1,24 +1,23 @@
 /**
  * opencode family — the OUTCOME run path's host capability layer (facade).
  *
- * ONE CAPABILITY LAYER, TWO ENTRIES. {@link opencodeGraphSessionPort} adapts
- * the session abstraction BOTH opencode adapters implement (`ISessionClient`,
+ * ONE CAPABILITY LAYER. {@link opencodeGraphSessionPort} adapts the session
+ * abstraction the OpenCode adapter implements (`ISessionClient`,
  * src/platform/ports/session-client.ts) to the small surface the
  * declared-graph run path needs, and {@link OpencodeGraphHost} assembles that
  * surface with a REAL `GraphApplication` / `OutcomeHost` — the same assembly
  * `src/entries/dsh.ts` and `src/entries/pi.ts` use — and hands back the
- * bound canonical tool face. The v1 entry (1.x `@opencode-ai/plugin`) and the v2
- * entry (2.x `@opencode/plugin` promise client, `ctx.session`) differ only in
- * which `ISessionClient` they pass and whether the platform has a session
- * `wait`: that difference is a VALUE in {@link OpencodeGraphHostOptions}, never a
- * second code path.
+ * bound canonical tool face. The OpenCode v2 entry (2.x `@opencode/plugin`
+ * promise client, `ctx.session`) supplies its `ISessionClient` and, when the
+ * host exposes one, a session `wait`: that difference is a VALUE in
+ * {@link OpencodeGraphHostOptions}, never a second code path.
  *
- * THE EXECUTION READING IS REAL ON BOTH PLATFORMS, FROM WHATEVER THE PLATFORM
- * ACTUALLY EXPOSES. `observeExecution` reads ONE ordered chain (see the
+ * THE EXECUTION READING IS REAL, FROM WHATEVER THE PLATFORM ACTUALLY EXPOSES.
+ * `observeExecution` reads ONE ordered chain (see the
  * observation module): an end this host recorded, the FRESH `session.status`
  * event state the entry feeds through `noteSessionStatus`, and the platform's
- * own pull read of the session — which on v2 carries the session's terminal
- * `outcome` and on v1 carries the activity state. A recorded session end
+ * own pull read of the session — which carries the session's terminal
+ * `outcome`. A recorded session end
  * answers `completed` as an OBSERVATION (the plan's acceptance still decides
  * settlement), after the post-end terminal-outcome read has ruled out a
  * failure; `idle` activity and a missing status answer `unknown`. The reading

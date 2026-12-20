@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { OpencodeClient } from "@opencode-ai/sdk";
+import type { OpencodeClient } from "../helpers/session-adapter.ts";
 import {
   userMessagedSessions,
   activeLoopManager,
@@ -16,7 +16,7 @@ import { functionSessionState } from "../../src/function/session-state.ts";
 import { hookState } from "../../src/hooks/state.ts";
 import { parseFunctionActivation as _realParseFn } from "../../src/function/parser.ts";
 import * as parser from "../../src/function/parser.ts";
-import { OpencodeSessionAdapter } from "../../src/platform/adapters/opencode/session.ts";
+import { OpencodeSessionAdapter } from "../helpers/session-adapter.ts";
 // Snapshot the real parser implementation at module load time for mock restore
 const realParseFunctionActivation = _realParseFn;
 

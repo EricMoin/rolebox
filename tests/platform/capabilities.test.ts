@@ -3,6 +3,7 @@ import { describe, it, expect } from "vitest";
 import {
   codexCapabilities,
   dshCapabilities,
+  fullCapabilities,
   minimalCapabilities,
   opencodeCapabilities,
   piCapabilities,
@@ -29,6 +30,39 @@ describe("platform capability declarations", () => {
     expect(opencodeCapabilities().hasRoleSwitch).toBe(false);
     expect(piCapabilities().hasRoleSwitch).toBe(true);
     expect(dshCapabilities().hasRoleSwitch).toBe(true);
+  });
+
+  it("declares the OpenCode 2.x production capability surface", () => {
+    expect(opencodeCapabilities()).toMatchObject({
+      platformId: "opencode",
+      hasSessionCreate: true,
+      hasSessionAbort: true,
+      hasBackgroundTasks: true,
+      hasMultiStepTools: true,
+      hasEventStream: true,
+      hasSessionFork: false,
+      hasSessionStatus: false,
+      hasAgentFileSync: false,
+      hasRoleSwitch: false,
+    });
+  });
+
+  it("provides the full reference set as an explicit test helper", () => {
+    const full = fullCapabilities();
+    expect(full).toMatchObject({
+      platformId: "opencode",
+      hasBackgroundTasks: true,
+      hasSessionFork: true,
+      hasSessionCreate: true,
+      hasSessionAbort: true,
+      hasAgentFileSync: true,
+      hasMultiStepTools: true,
+      hasEventStream: true,
+      hasSessionStatus: true,
+      hasRoleSwitch: false,
+    });
+    expect(fullCapabilities("custom").platformId).toBe("custom");
+    expect(full).not.toEqual(opencodeCapabilities());
   });
 
   it("declares Pi's implemented session create/fork/abort operations", () => {
@@ -80,9 +114,11 @@ describe("resolvePlatformCapabilities", () => {
   });
 
   it("keeps opencode reachable by name", () => {
-    // Fail-closed must not make the reference host unreachable.
+    // Fail-closed must not make the supported host unreachable.
     const caps = resolvePlatformCapabilities("opencode");
     expect(caps.hasBackgroundTasks).toBe(true);
-    expect(caps.hasAgentFileSync).toBe(true);
+    expect(caps.hasSessionCreate).toBe(true);
+    expect(caps.hasAgentFileSync).toBe(false);
+    expect(caps).toEqual(opencodeCapabilities());
   });
 });

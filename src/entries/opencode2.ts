@@ -1,23 +1,22 @@
 /**
- * opencode **v2** plugin entry — the loadable `<package>/server` module.
+ * opencode **v2** plugin entry — the loadable package root / `<package>/server`
+ * module.
  *
- * opencode 1.x loads `src/entries/opencode.ts` (`export default { id, server }`).
- * opencode 2.x is a separate released product (`@opencode/cli@2.0.18`) and a
- * different loader contract: it resolves a plugin entrypoint as
- * `<package>/server` and requires a default export shaped
- * `{ id, setup }` — a promise-returning `setup(context)` that may return a
- * `Cleanup` (node_modules/@opencode/plugin/dist/promise/plugin.d.ts:54-59).
- * v1 plugins are not loaded by v2, so `src/entries/opencode.ts` is untouched
- * and this file is the v2 side of the same product support.
+ * opencode 2.x (`@opencode/cli@2.0.18`) resolves a plugin entrypoint as
+ * `<package>/server` (falling back to the package root) and requires a default
+ * export shaped `{ id, setup }` — a promise-returning `setup(context)` that may
+ * return a `Cleanup`
+ * (node_modules/@opencode/plugin/dist/promise/plugin.d.ts:54-59). OpenCode 2.x
+ * is the only supported OpenCode host.
  *
  * What it does, in order:
- *  1. v1-parity initialization (log directory, rolebox directories, role
- *     bootstrap, project config, skill symlinks) — no file registrar: v2 agents
- *     register in-process (see `opencodeV2Capabilities`).
+ *  1. initialization (log directory, rolebox directories, role bootstrap,
+ *     project config, skill symlinks) — no file registrar: v2 agents register
+ *     in-process (see `opencodeCapabilities`).
  *  2. builds rolebox's service graph once through `createPluginHooks`
- *     (src/core/composition.ts) with the v2 session adapter and the v2
- *     capability set;
- *  3. adapts the returned **v1 handler map** onto the v2 domains —
+ *     (src/core/composition.ts) with the v2 session adapter, the v2 capability
+ *     set and the v2 event normalizer;
+ *  3. adapts the returned **shared hook handler map** onto the v2 domains —
  *     `ctx.tool.transform` / `ctx.tool.hook` / `ctx.session.hook` /
  *     `ctx.event.subscribe` — through the verified registration adapters in
  *     src/platform/adapters/opencode2/ (agents, skills, commands, tool factory,
@@ -28,20 +27,16 @@
  * way — a throw is logged and that single surface is skipped, exactly as
  * `createPluginHooks` degrades to no-op handlers instead of throwing
  * (src/core/composition.ts:41-62). `setup` only rejects when the service graph
- * itself fails to build, which is the same failure the v1 entry propagates.
+ * itself fails to build.
  *
- * RUNTIME IMPORT RULE: this module's graph must not import
- * `@opencode-ai/plugin` at runtime — an opencode v2 user does not install it.
- * Everything v1-shaped here (handler signatures, canonical events) is typed
- * structurally instead. See the grep proof in
- * tests/entries/opencode2/entry.test.ts.
+ * RUNTIME IMPORT RULE: this module's graph must not import any legacy
+ * OpenCode 1.x host package at runtime — it is not installed by an OpenCode v2
+ * user. Host-shaped signatures are typed structurally
+ * instead. See the grep proof in tests/entries/opencode2/entry.test.ts.
  */
 
 import { Plugin } from "@opencode/plugin";
-import { OpencodeAgentRegistrar } from "../platform/adapters/opencode/agent-registrar.ts";
 import { OpencodeWorkerTools } from "../platform/adapters/opencode/worker-tools.ts";
-import { normalizeOpencodeEvent } from "../platform/adapters/opencode/event-bridge.ts";
-import { createOpencodeConfigHandler } from "../platform/adapters/opencode/hook-config.ts";
 import type { Plugin as Opencode2Plugin } from "@opencode/plugin";
 import {
   Opencode2SessionAdapter,
@@ -75,22 +70,22 @@ import {
   initializeRoleboxRuntime,
   type InitializeRuntimeOptions,
 } from "../platform/factory.ts";
-import { opencodeV2Capabilities } from "../platform/capabilities.ts";
+import { opencodeCapabilities } from "../platform/capabilities.ts";
 import type { ResolvedRole } from "../types.ts";
 
-// ── v1 handler map (structural view) ────────────────────────────────────────
+// ── shared hook handler map (structural view) ───────────────────────────────
 
 /**
- * The subset of the v1 hook handler map this entry adapts, described
- * structurally so no `@opencode-ai/plugin` type reaches this module's runtime
- * graph. Every signature is copied from the handlers the HookService installs
+ * The subset of the shared hook handler map this entry adapts, described
+ * structurally so no host SDK type reaches this module's runtime graph. Every
+ * signature is copied from the handlers the HookService installs
  * (src/core/services/hook-service.ts); `createPluginHooks` returns that same
- * map plus the host handlers (src/core/composition.ts), so this view is the
- * entry's own narrowing of what the composition promises at compile time.
+ * map, so this view is the entry's own narrowing of what the composition
+ * promises at compile time.
  */
 interface Opencode2Handlers {
   tool: Record<string, CanonicalToolDef>;
-  event: (input: { event: CanonicalEvent }) => Promise<void>;
+  event: (input: { event: unknown }) => Promise<void>;
   "chat.message": (
     input: { agent?: string; sessionID: string },
     output: { parts: Array<{ type: string; text?: string }> },
@@ -169,10 +164,9 @@ function toOpencode2Handlers(value: unknown): Opencode2Handlers {
 }
 
 /**
- * The post-tool output v1 hands `handleToolAfter`: the 1.x host contract is
- * `{ title: string; output: string; metadata: any }`
- * (node_modules/@opencode-ai/plugin/dist/index.d.ts:249-258), and that is how
- * every consumer reads it — the recovery guards through `output.output`
+ * The post-tool output contract `handleToolAfter` reads:
+ * `{ title: string; output: string; metadata: any }`. Every consumer reads it
+ * this way — the recovery guards through `output.output`
  * (src/recovery/builtin/context-window-monitor.ts:133-147), the built-in and
  * custom hooks through `{ tool, args, output }`
  * (src/hooks/tool-after.ts:49,67,133,148) and `runToolObserve`
@@ -562,8 +556,8 @@ export function createOpencode2Plugin(
       const log = createSubLogger("opencode2-entry");
 
       // 1. Roles. Bootstrap failure is contained: a broken role file must not
-      //    stop the tool/hook surfaces from registering (the v1 entry throws
-      //    here; the v2 loader treats a rejected setup as a broken plugin).
+      //    stop the tool/hook surfaces from registering (the v2 loader treats a
+      //    rejected setup as a broken plugin).
       let resolvedRoles: ResolvedRole[] = [];
       let discovered = 0;
       try {
@@ -585,8 +579,7 @@ export function createOpencode2Plugin(
       syncSkillSymlinks(resolvedRoles, dirs.globalSkillsDir);
 
       // 2. The session adapter, built ONCE and shared by the service graph and
-      //    the declared-graph host: one adapter per plugin context, like the v1
-      //    entry (src/entries/opencode.ts).
+      //    the declared-graph host: one adapter per plugin context.
       //
       //    The resolved role models travel WITH it. A v2 session does NOT
       //    inherit the agent's model — `SessionCreateInput.model` is what the
@@ -662,8 +655,8 @@ export function createOpencode2Plugin(
         );
       }
 
-      // 2c. Service graph. Same composition the v1 entry uses; it installs the
-      //    process-level shutdown/flush handlers exactly once per process
+      // 2c. Service graph. The shared composition installs the process-level
+      //    shutdown/flush handlers exactly once per process
       //    (src/core/composition.ts:141-160), which is what the cleanup below
       //    reuses for an orderly v2 shutdown.
       const rawHandlers: unknown = await deps.createHooks({
@@ -675,15 +668,10 @@ export function createOpencode2Plugin(
         globalSkillsDir: dirs.globalSkillsDir,
         configDir: dirs.configDir,
         builtinDir: dirs.builtinDir,
-        capabilities: opencodeV2Capabilities(),
-        normalizeEvent: normalizeOpencodeEvent,
+        capabilities: opencodeCapabilities(),
+        normalizeEvent: normalizeOpencode2Event,
         ...(graphHost === undefined ? {} : { outcomeGraphTools: graphHost.createTools() }),
         isGraphWorker: sessionID => graphHost?.host.workerPrincipalOf(sessionID) !== undefined,
-        // Supplied for parity with the host-owned registrar seam. v2 declares
-        // `hasAgentFileSync: false` (agents register in-process), so the shared
-        // hot-reload runtime never drives this registrar's files.
-        agentRegistrar: new OpencodeAgentRegistrar(),
-        extraHandlers: { config: createOpencodeConfigHandler(resolvedRoles) },
       });
       const handlers = toOpencode2Handlers(rawHandlers);
       const workerCapabilityTools = graphHost === undefined ? {} : workerTools.createTools();
@@ -959,8 +947,11 @@ export function createOpencode2Plugin(
         ),
       );
 
-      // 3i. Event stream → v1 `event` handler, consumed in the background so
-      //     setup never blocks on the host's stream. Every event is also fed to
+      // 3i. Event stream → shared `event` handler, consumed in the background
+      //     so setup never blocks on the host's stream. The handler receives
+      //     the RAW v2 event and normalizes it once through `normalizeEvent`;
+      //     the relay also computes the canonical event for its observer and
+      //     log context. Every event is also fed to
       //     the declared-graph host, which is how a dispatched session's END
       //     (session.idle / session.error) AND its typed activity state
       //     (session.status: idle / busy / retry) reach it: on this platform the
@@ -975,45 +966,51 @@ export function createOpencode2Plugin(
       });
 
       // 4. Cleanup.
-      let cleaned = false;
-      return async () => {
-        if (cleaned) return;
-        cleaned = true;
-        abort.abort();
-        await disposeSubscription();
-        // Release the declared-graph host BEFORE the rolebox state is flushed:
-        // its watches and its application are closed here, and a store that
-        // cannot be closed must not stop the flush below.
-        try {
-          graphHost?.close();
-        } catch (err) {
-          log.warn("Failed to close the opencode v2 declared-graph host", formatError(err));
-        }
-        for (const dispose of disposers) {
+      let cleanupPromise: Promise<void> | undefined;
+      return () => {
+        if (cleanupPromise !== undefined) return cleanupPromise;
+        cleanupPromise = (async () => {
+          abort.abort();
+          // The relay's cleanup awaits the background task, so an in-flight
+          // event handler finishes before `handlers.dispose()` below.
+          await disposeSubscription();
+          // Release the declared-graph host BEFORE the rolebox state is flushed:
+          // its watches and its application are closed here, and a store that
+          // cannot be closed must not stop the flush below.
           try {
-            await dispose();
+            graphHost?.close();
           } catch (err) {
-            log.warn("Failed to dispose an opencode v2 registration", formatError(err));
+            log.warn("Failed to close the opencode v2 declared-graph host", formatError(err));
           }
-        }
-        try {
-          await handlers.dispose?.();
-        } catch (err) {
-          log.warn("Failed to dispose rolebox hook handlers", formatError(err));
-        }
-        flushRoleboxStateSync();
+          for (const dispose of disposers) {
+            try {
+              await dispose();
+            } catch (err) {
+              log.warn("Failed to dispose an opencode v2 registration", formatError(err));
+            }
+          }
+          try {
+            await handlers.dispose?.();
+          } catch (err) {
+            log.warn("Failed to dispose rolebox hook handlers", formatError(err));
+          }
+          flushRoleboxStateSync();
+        })();
+        return cleanupPromise;
       };
     },
   });
 }
 
 /**
- * Consume the v2 event stream in the background and relay every event into the
- * v1 `event` handler through `normalizeOpencode2Event`
- * (src/platform/adapters/opencode2/event-bridge.ts:172). Never throws: a host
- * whose `subscribe` — or whose iterator acquisition — throws is logged and
- * yields a no-op disposer, the same containment `safeRegister` gives every
- * other surface, so the rest of the plugin still registers (the entry's FAILURE
+ * Consume the v2 event stream in the background and relay every RAW event into
+ * the shared `event` handler, which normalizes it ONCE through the
+ * `normalizeEvent` configured at composition (`normalizeOpencode2Event`,
+ * src/platform/adapters/opencode2/event-bridge.ts). The relay computes the same
+ * canonical event for its observer and log context. Never throws: a host whose
+ * `subscribe` — or whose iterator acquisition — throws is logged and yields a
+ * no-op disposer, the same containment `safeRegister` gives every other
+ * surface, so the rest of the plugin still registers (the entry's FAILURE
  * POLICY above). A stream error after that stops only the relay.
  */
 function startEventRelay(
@@ -1022,8 +1019,8 @@ function startEventRelay(
   log: ReturnType<typeof createSubLogger>,
   abort: AbortController,
   /**
-   * Optional observer of every NORMALIZED canonical event, invoked AFTER the v1
-   * handler ran. Optional so the existing callers and tests are unaffected. The
+   * Optional observer of every NORMALIZED canonical event, invoked AFTER the
+   * event handler ran. Optional so the existing callers and tests are unaffected. The
    * relay awaits it and contains it, so an observer that throws stops neither
    * the relay nor the handler pipeline.
    */
@@ -1047,35 +1044,42 @@ function startEventRelay(
   // Node-backed EventTarget would warn past its listener ceiling. The same
   // promise is raced on every iteration instead.
   const aborted = new Promise<{ done: true }>((resolve) => {
+    if (abort.signal.aborted) {
+      resolve({ done: true });
+      return;
+    }
     abort.signal.addEventListener("abort", () => resolve({ done: true }), { once: true });
   });
 
-  void (async () => {
+  const relayTask = (async () => {
     try {
       for (;;) {
         if (stopped) break;
         // Race the next event against cleanup so a host that ignores the abort
         // signal cannot hold the relay open forever.
         const next = await Promise.race([iterator.next(), aborted]);
-        if (next.done) break;
-        let event: CanonicalEvent;
+        // Cleanup can stop the relay while a fetched event is racing it: never
+        // start handling an event after stop was requested.
+        if (stopped || next.done) break;
+        let canonical: CanonicalEvent;
         try {
-          event = normalizeOpencode2Event(next.value);
+          canonical = normalizeOpencode2Event(next.value);
         } catch (err) {
           log.warn("opencode v2 event could not be normalized — skipped", formatError(err));
           continue;
         }
+        if (stopped) break;
         try {
-          await handlers.event({ event });
+          await handlers.event({ event: next.value });
         } catch (err) {
           log.warn("opencode v2 event handler failed for one event", {
-            type: event.type,
+            type: canonical.type,
             ...formatError(err),
           });
         }
         if (onCanonical !== undefined) {
           try {
-            await onCanonical(event);
+            await onCanonical(canonical);
           } catch (err) {
             log.warn("opencode v2 event observer failed", formatError(err));
           }
@@ -1086,18 +1090,27 @@ function startEventRelay(
     }
   })();
 
-  let cleaned = false;
-  return async () => {
-    if (cleaned) return;
-    cleaned = true;
+  let cleanupPromise: Promise<void> | undefined;
+  return () => {
+    if (cleanupPromise !== undefined) return cleanupPromise;
     stopped = true;
-    // Close the host iterator so the stream stops buffering, and wait for the
-    // close promise so plugin teardown does not leave a pending rejection.
-    try {
-      await subscription.return?.();
-    } catch (err) {
-      log.debug("opencode v2 event subscription close failed", formatError(err));
-    }
+    // Let abort resolve any pending Promise.race so the relay task can finish
+    // even when the host iterator ignores the abort signal.
+    abort.abort();
+    cleanupPromise = (async () => {
+      // Close the host iterator so the stream stops buffering, and wait for the
+      // close promise so plugin teardown does not leave a pending rejection.
+      try {
+        await subscription.return?.();
+      } catch (err) {
+        log.debug("opencode v2 event subscription close failed", formatError(err));
+      }
+      // Wait for the relay task itself: an event handler that was already in
+      // flight finishes before cleanup returns, so the entry cannot dispose
+      // handlers underneath it, and no event fetched after stop is handled.
+      await relayTask;
+    })();
+    return cleanupPromise;
   };
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildCanonicalTools } from "../../src/platform/tool-assembly.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import type { CanonicalToolDef } from "../../src/platform/types.ts";
 import type { ResolvedRole, ResolvedSubAgent } from "../../src/types.ts";
 import { makeToolContext } from "../helpers/tool-context.ts";
@@ -27,7 +27,7 @@ function fixture(
   const execute = vi.fn(async () => result);
   const graph: CanonicalToolDef = { description: "Host-bound graph tool", args: {}, execute };
   const tools = buildCanonicalTools({
-    resolvedRoles: roles(), directory: "/tmp/rolebox-visibility", capabilities: opencodeCapabilities(),
+    resolvedRoles: roles(), directory: "/tmp/rolebox-visibility", capabilities: fullCapabilities(),
     outcomeGraphTools: { graph_declare: graph }, getEffectiveAgent, isWorkerSession,
   });
   return { tool: tools.graph_declare, execute };

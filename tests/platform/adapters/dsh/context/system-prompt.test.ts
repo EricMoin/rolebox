@@ -23,7 +23,7 @@
  *     same adapter disposes its prior entries first, so the duplicate-name-
  *     throwing registry never sees a duplicate and exactly one entry per
  *     contribution name survives
- *   - the adapter source stays free of @opencode-ai / @deepseek-ai imports
+ *   - the adapter source stays free of @opencode / @deepseek-ai imports
  *
  * @module
  */
@@ -542,9 +542,9 @@ describe("DshSystemPromptAdapter.dispose", () => {
 describe("dsh-system-prompt import hygiene", () => {
   const FILE = resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/context/system-prompt.ts");
   const isPlatformSdk = (specifier: string): boolean =>
-    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
+    specifier.includes("@opencode/") || specifier.includes("@deepseek-ai/");
 
-  it("contains no @opencode-ai or @deepseek-ai imports", () => {
+  it("contains no @opencode or @deepseek-ai imports", () => {
     const source = readSource(FILE);
     // Positive control: the AST scan observes real imports in this module.
     expect(hasImport(source, "./prompt-context-helpers.ts")).toBe(true);
@@ -555,14 +555,14 @@ describe("dsh-system-prompt import hygiene", () => {
     const probe = parseSourceText(`
       // import type {} from "@deepseek-ai/decoy";
       import type {} from "@deepseek-ai/dsh-tools";
-      export { thing } from "@opencode-ai/sdk";
-      const lazy = import("@opencode-ai/dynamic");
+      export { thing } from "@opencode/sdk";
+      const lazy = import("@opencode/dynamic");
       const req = require("@deepseek-ai/require");
     `, "probe.ts");
     expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
       "import:@deepseek-ai/dsh-tools",
-      "re-export:@opencode-ai/sdk",
-      "dynamic-import:@opencode-ai/dynamic",
+      "re-export:@opencode/sdk",
+      "dynamic-import:@opencode/dynamic",
       "require:@deepseek-ai/require",
     ]);
   });

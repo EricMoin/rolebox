@@ -5,7 +5,7 @@
  * notifications, and other services can operate without knowing
  * whether they're running on opencode, Claude Code, MCP, or standalone.
  *
- * Must NOT import from @opencode-ai/plugin or @opencode-ai/sdk.
+ * Must NOT import from any host SDK package.
  */
 
 import type {

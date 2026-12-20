@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { LspService } from "../../src/core/services/lsp-service.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import { __resetForTest } from "../../src/logger.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 import { beginLogTest, endLogTest } from "../helpers/log.ts";
 
@@ -23,7 +23,7 @@ function makeContext(overrides?: Partial<PluginContext>): PluginContext {
     // restated after the Partial<PluginContext> spread, which would otherwise
     // redeclare them as possibly undefined.
     session: overrides?.session ?? makeSessionClient(),
-    capabilities: overrides?.capabilities ?? opencodeCapabilities(),
+    capabilities: overrides?.capabilities ?? fullCapabilities(),
   };
 }
 

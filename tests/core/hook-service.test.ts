@@ -6,7 +6,7 @@ import { HookService } from "../../src/core/services/hook-service.ts";
 import { NotificationService } from "../../src/core/services/notification-service.ts";
 import { hookState } from "../../src/hooks/state.ts";
 import { EventBus } from "../../src/core/event-bus.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 import type { HookDeps } from "../../src/hooks/deps.ts";
 import type { MemoryStore } from "../../src/memory/store.ts";
@@ -66,7 +66,7 @@ describe("HookService notification ownership", () => {
       directory: dir,
       core: makeCore(services),
       bus,
-      capabilities: opencodeCapabilities(),
+      capabilities: fullCapabilities(),
       normalizeEvent: (event) => event as never,
     };
     const notifications = new NotificationService();
@@ -113,7 +113,7 @@ describe("HookService memory summary store", () => {
       directory: dir,
       core: makeCore(services),
       bus: new EventBus(),
-      capabilities: opencodeCapabilities(),
+      capabilities: fullCapabilities(),
       normalizeEvent: (event) => event as never,
     };
     const hooks = new HookService();
@@ -157,7 +157,7 @@ describe("HookService degraded dependency handling (P2-7)", () => {
       directory: dir,
       core: makeCore(services),
       bus,
-      capabilities: opencodeCapabilities(),
+      capabilities: fullCapabilities(),
       normalizeEvent: (raw) => raw as never,
     };
     const hooks = new HookService();
@@ -203,7 +203,7 @@ describe("HookService lifecycle and process-wide role maps (P2-16)", () => {
       directory: dir,
       core: makeCore(healthyServices()),
       bus: new EventBus(),
-      capabilities: opencodeCapabilities(),
+      capabilities: fullCapabilities(),
       normalizeEvent: (event) => event as never,
     };
   }

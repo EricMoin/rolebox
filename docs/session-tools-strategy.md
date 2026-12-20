@@ -78,7 +78,7 @@ return {
 All tools follow the existing pattern from `src/dispatch/tools.ts`:
 
 ```typescript
-import { tool } from "@opencode-ai/plugin";
+import { defineTool as tool } from "../platform/ports/tool-factory.ts";
 import { z } from "zod";
 
 export function createMyTool(client: PluginInput["client"]) {
@@ -632,7 +632,7 @@ function makeMockClient(overrides?: Partial<Record<string, Function>>): Opencode
 | Risk | Severity | Mitigation |
 |---|---|---|
 | Tool name collision with omo | Medium | Same names but richer descriptions; rolebox already coexists with omo per README |
-| SDK API changes between opencode versions | Medium | Pin peer dependency `@opencode-ai/plugin@^1.3.0`; wrap all client calls in error-unwrapping pattern |
+| SDK API changes between opencode versions | Medium | Pin peer dependency `@opencode/plugin@^2.0.18`; wrap all client calls in error-unwrapping pattern |
 | Large session message volume causing memory pressure | Low | Cap parallel fetches (20 sessions, batched 5 at a time); paginate with limit params |
 | `metadata.rolebox_tags` conflict with other plugins | Low | Namespaced key; other plugins unlikely to use same key |
 | `experimental.session.list` API deprecation | Low | Use `include_archived` as an optional flag; if the endpoint changes, fall back to v1 session.list with archived check |
@@ -651,7 +651,7 @@ None required. All configuration is via tool parameters.
 1. All 10 tools registered as `plugin.tool` hooks in `src/plugin-hooks.ts`
 2. `tsc --noEmit` passes with zero errors
 3. `npm test -- tests/session/` passes all 5 test files (minimum 40+ test cases)
-4. `npm test -- tests/dispatch/` and `npm test -- tests/entries/opencode/hooks.test.ts` pass with no regressions
+4. `npm test -- tests/dispatch/` and `npm test -- tests/entries/opencode2/entry.test.ts` pass with no regressions
 5. All client API calls use correct v2 flat parameter signatures with `directory: context.directory`
 6. All client API calls unwrap the `RequestResult` envelope with error handling
 7. `session_link` tool uses `HookDeps`; all other 9 tools use only `PluginInput["client"]`

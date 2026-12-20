@@ -1,28 +1,47 @@
 /**
- * OpenCode session adapter — implements ISessionClient by wrapping
- * the opencode SDK client (PluginInput["client"] or OpencodeClient).
+ * Test-only session adapter for shared loop/integration/degradation coverage.
  *
- * This adapter implements the platform-neutral ISessionClient over the
- * opencode SDK client (including prompt/create/abort).
+ * This is the former OpenCode v1 SDK session adapter, retained only as a test
+ * double so the platform-neutral loop, dispatch and degradation suites keep a
+ * realistic `ISessionClient` implementation. Production code no longer ships
+ * an OpenCode 1.x entry or adapter, and this file imports no host SDK.
  */
 
-import type { PluginInput } from "@opencode-ai/plugin";
-import { createSubLogger, type ILogObj, type Logger } from "../../../logger.ts";
+import { createSubLogger, type ILogObj, type Logger } from "../../src/logger.ts";
 import type {
   ISessionClient,
   SessionPromptPart,
   SessionPromptResultPart,
-} from "../../ports/session-client.ts";
-import { SessionCreateRejectedError } from "../../types.ts";
+} from "../../src/platform/ports/session-client.ts";
+import { SessionCreateRejectedError } from "../../src/platform/types.ts";
 import type {
   SessionInfo,
   Message,
   FileDiff,
   Todo,
   SessionStatus,
-} from "../../types.ts";
+} from "../../src/platform/types.ts";
 
-type SdkClient = PluginInput["client"];
+/** Local structural session client accepted by `OpencodeSessionAdapter`. */
+export interface OpencodeClient {
+  session: {
+    create(options?: unknown): Promise<unknown>;
+    prompt(options?: unknown): Promise<unknown>;
+    promptAsync(options?: unknown): Promise<unknown>;
+    messages(options?: unknown): Promise<unknown>;
+    status(options?: unknown): Promise<unknown>;
+    abort(options?: unknown): Promise<unknown>;
+    get(options?: unknown): Promise<unknown>;
+    list(options?: unknown): Promise<unknown>;
+    fork(options?: unknown): Promise<unknown>;
+    children(options?: unknown): Promise<unknown>;
+    todo(options?: unknown): Promise<unknown>;
+    diff(options?: unknown): Promise<unknown>;
+    delete?(options?: unknown): Promise<unknown>;
+    compact?(options?: unknown): Promise<unknown>;
+    [method: string]: unknown;
+  };
+}
 
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -104,22 +123,19 @@ function extractSingularResponse<T>(result: unknown, log: Logger<ILogObj>, opera
 }
 
 /**
- * Extract a human-readable rejection reason from the SDK's result-tuple
+ * Extract a human-readable rejection reason from the client's result-tuple
  * `error` field (the parsed HTTP error body — `ThrowOnError=false` path).
  *
- * For session.create the server error is a `BadRequestError`:
- *   { name: "BadRequest", data: { message: string, kind?: ... } }
- * (see @opencode-ai/sdk dist/gen/types.gen.d.ts — SessionCreateErrors /
- * BadRequestError). But the field is `unknown` and may take other shapes
- * (a plain string, a bare `{ message }`, or an arbitrary object), so extract
- * defensively and never fall through to a bare null that would hide the reason.
+ * The field is `unknown` and may take other shapes (a plain string, a bare
+ * `{ message }`, or an arbitrary object), so extract defensively and never
+ * fall through to a bare null that would hide the reason.
  */
 function extractCreateErrorReason(error: unknown): { reason: string; code?: string } {
   if (typeof error === "string") return { reason: error };
 
   if (typeof error === "object" && error !== null) {
     const e = error as { data?: unknown; message?: unknown; name?: unknown };
-    // Preferred: structured SDK body — { data: { message } } (BadRequestError).
+    // Preferred: structured error body — { data: { message } }.
     if (typeof e.data === "object" && e.data !== null) {
       const d = e.data as { message?: unknown };
       if (typeof d.message === "string") {
@@ -143,16 +159,16 @@ function extractCreateErrorReason(error: unknown): { reason: string; code?: stri
 }
 
 /**
- * ISessionClient adapter for the opencode platform.
+ * ISessionClient adapter used by shared tests.
  *
- * Wraps the raw SDK client and provides the canonical ISessionClient
+ * Wraps the raw session client and provides the canonical ISessionClient
  * interface used by all platform-agnostic services.
  */
 export class OpencodeSessionAdapter implements ISessionClient {
-  private session: NonNullable<SdkClient["session"]>;
+  private session: OpencodeClient["session"];
   private readonly _log: Logger<ILogObj>;
 
-  constructor(client: SdkClient, options?: { logger?: Logger<ILogObj> }) {
+  constructor(client: OpencodeClient, options?: { logger?: Logger<ILogObj> }) {
     this.session = client.session;
     this._log = options?.logger ?? createSubLogger("opencode-session");
   }
@@ -319,13 +335,9 @@ export class OpencodeSessionAdapter implements ISessionClient {
         this.logFailure("prompt", r.error, { id });
         return null;
       }
-      // opencode's promptAsync returns HTTP 204 (void data) on success — an
-      // accepted async prompt has no response body. Treat the ABSENCE of an
-      // error as success and return a truthy sentinel carrying the session id.
-      // Returning `r.data ?? null` here would collapse every successful async
-      // prompt to `null`, which the dispatch launcher interprets as a spawn
-      // failure. Only a thrown exception or an explicit `error` field is a
-      // real failure.
+      // promptAsync returns HTTP 204 (void data) on success — an accepted async
+      // prompt has no response body. Treat the ABSENCE of an error as success
+      // and return a truthy sentinel carrying the session id.
       return r.data ?? { id };
     } catch (error) {
       this.logFailure("prompt", error, { id });
@@ -387,19 +399,14 @@ export class OpencodeSessionAdapter implements ISessionClient {
         );
       }
       if (r.error) {
-        // Server-side rejection (result-tuple `error` field, e.g. HTTP 400
-        // BadRequestError). This is a REAL, non-transient failure — surface the
-        // underlying reason via a tagged error (NOT a bare null, which the
-        // dispatch launcher would only be able to report as "empty response",
-        // hiding the real cause). The `SessionCreateRejectedError` tag is what
-        // tells task-launcher's retry loop this is NOT transient, so it is
-        // never retried.
+        // Server-side rejection (result-tuple `error` field). This is a REAL,
+        // non-transient failure — surface the underlying reason via a tagged
+        // error rather than returning null.
         const { reason, code } = extractCreateErrorReason(r.error);
         throw new SessionCreateRejectedError(reason, code);
       }
       // A usable Session object names the real server id. An empty/malformed
-      // success body carries no addressable session; fabricating an id would
-      // only produce a session handle every later prompt/get/abort 404s on.
+      // success body carries no addressable session.
       if (!isPlainRecord(r.data) || typeof r.data.id !== "string" || r.data.id.length === 0) {
         throw new SessionCreateRejectedError(
           "opencode session create returned success without a session id — the created session cannot be addressed",
@@ -408,15 +415,7 @@ export class OpencodeSessionAdapter implements ISessionClient {
       }
       return r.data as unknown as SessionInfo;
     } catch (err) {
-      // A tagged SessionCreateRejectedError is a permanent rejection (server
-      // error or malformed success); do not log it as a transport failure.
       if (err instanceof SessionCreateRejectedError) throw err;
-      // Transport/network failure (e.g. the SDK's client.create threw — a
-      // dropped connection, timeout, or 5xx). This is a TRANSIENT failure and
-      // MUST remain observable to the caller so the dispatch launcher can
-      // retry it with backoff. Deliberately re-throw instead of returning null
-      // (as promptAsync/messages do). See task-launcher startBackgroundTask for
-      // the retry policy that keys off this distinction.
       this.logFailure("create", err);
       throw err;
     }
@@ -445,12 +444,9 @@ export class OpencodeSessionAdapter implements ISessionClient {
   }
 
   async compact(id: string): Promise<boolean> {
-    // `compact` is an optional capability not present on every generated SDK
-    // surface; model it structurally instead of reaching through `any`.
-    const sessionWithCompact = this.session as typeof this.session & {
-      compact?: (options: { path: { id: string } }) => Promise<unknown>;
-    };
-    const compact = sessionWithCompact.compact;
+    // `compact` is an optional capability not present on every client surface;
+    // model it structurally instead of reaching through `any`.
+    const compact = this.session.compact;
     if (typeof compact !== "function") {
       this._log.debug("opencode session compact unsupported — method absent", { id });
       return false;

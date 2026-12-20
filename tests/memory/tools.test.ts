@@ -11,8 +11,7 @@ import {
   createMemoryListTool,
   createMemoryUpdateTool,
 } from "../../src/memory/tools.ts";
-import type { ToolContext } from "@opencode-ai/plugin";
-import type { ToolResult } from "../../src/platform/types.ts";
+import type { CanonicalToolContext, ToolResult } from "../../src/platform/types.ts";
 import { z } from "zod";
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -21,7 +20,7 @@ function makeContext(
   dir: string,
   agent = "test-agent",
   sessionID = "test-session",
-): ToolContext {
+): CanonicalToolContext {
   return {
     sessionID,
     messageID: "msg-001",

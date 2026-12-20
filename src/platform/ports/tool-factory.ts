@@ -5,7 +5,7 @@
  * The defineTool() function creates platform-agnostic CanonicalToolDefs.
  * The IToolFactory adapter compiles them for the target platform.
  *
- * Must NOT import from @opencode-ai/plugin or @opencode-ai/sdk.
+ * Must NOT import from any host SDK package.
  */
 
 import type { z } from "zod";
@@ -34,7 +34,7 @@ export interface IToolFactory {
 /**
  * Create a platform-agnostic tool definition.
  *
- * This is the canonical replacement for `tool()` from @opencode-ai/plugin.
+ * This is the canonical replacement for the legacy OpenCode tool helper.
  * It performs no platform-specific transformation — it simply validates
  * the shape and returns the definition as-is.
  *

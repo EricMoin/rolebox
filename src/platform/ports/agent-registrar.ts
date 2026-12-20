@@ -6,7 +6,7 @@
  * whatever format the host expects (e.g. opencode agent files, MCP
  * tool declarations, in-memory registrations).
  *
- * Must NOT import from @opencode-ai/plugin or @opencode-ai/sdk.
+ * Must NOT import from any host SDK package.
  */
 
 import type { AgentDefinition } from "../types.ts";

@@ -16,7 +16,7 @@ the tool for the native desktop — application windows, the menu bar, dialogs a
 anything with no DOM.
 
 DSH, Pi, Codex and Antigravity expose the family by default. No global configuration or
-role YAML opt-in is required. Neither OpenCode entry registers the family. See
+role YAML opt-in is required. The OpenCode plugin does not register the family. See
 [compatibility](compatibility.md#computer-use) for host support.
 
 ## Availability and permissions
@@ -463,7 +463,7 @@ multiple monitors and the gaps between them.
 | Codex MCP | Text followed by an inline MCP image block |
 | Pi | Text followed by a Pi image content block; metadata stays in details |
 | dsh | Image bytes saved through the mounted attachment service, then rendered as durable image refs |
-| OpenCode v1/v2 | This family is not registered |
+| OpenCode v2 | This family is not registered |
 
 On dsh without an attachment service, the result remains text plus the saved
 path. The model route must support images; a successful file capture alone does

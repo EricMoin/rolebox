@@ -90,7 +90,8 @@ function replaceGraphWorkerPrompt(
   // Match the longer form first: either prompt can contain the other as a prefix.
   const pattern = new RegExp(prompts.map(prompt => prompt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
   let injected = false;
-  // OpenCode v1 keeps this array and joins the role prompt with host context in one entry.
+  // The shared system-transform interface keeps this array; the host entry owns
+  // how host context and the role prompt are combined.
   for (let index = 0; index < output.system.length; index += 1) {
     output.system[index] = output.system[index].replace(pattern, () => {
       const replacement = injected ? "" : workerPrompt;

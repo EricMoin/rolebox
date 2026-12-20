@@ -6,7 +6,7 @@ import { __resetForTest } from "../../src/logger.ts";
 import { writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 
 // ── helpers ────────────────────────────────────────────────────────
@@ -26,7 +26,7 @@ function makeContext(overrides?: Partial<PluginContext>): PluginContext {
     // restated after the Partial<PluginContext> spread, which would otherwise
     // redeclare them as possibly undefined.
     session: overrides?.session ?? makeSessionClient(),
-    capabilities: overrides?.capabilities ?? opencodeCapabilities(),
+    capabilities: overrides?.capabilities ?? fullCapabilities(),
   };
 }
 

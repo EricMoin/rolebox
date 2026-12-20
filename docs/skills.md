@@ -87,7 +87,7 @@ native discovery mechanism:
 
 | Platform | Mechanism | Where |
 |---|---|---|
-| opencode | Symlink sync into the global skills dir (`~/.config/opencode/skills/`), discovered by oh-my-openagent | `syncSkillSymlinks` (`src/sync/skill-symlinks.ts`), invoked from `src/entries/opencode.ts` |
+| opencode | Symlink sync into the global skills dir (`~/.config/opencode/skills/`), discovered by oh-my-openagent | `syncSkillSymlinks` (`src/sync/skill-symlinks.ts`), invoked from `src/entries/opencode2.ts` |
 | Pi | `registrar.registerSkillPath(agentId, dirname(skill.filePath))`, reported through `resources_discover` | `src/entries/pi.ts` |
 | dsh | A lazy `ctx.skills` `SkillProvider` registered on dsh's skill registry | `src/platform/adapters/dsh/roles/skill-provider.ts`; registered at `src/entries/dsh.ts` |
 

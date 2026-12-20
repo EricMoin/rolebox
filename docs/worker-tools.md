@@ -103,7 +103,7 @@ schema set. Code invocation is available only on hosts that support it.
 
 Explicit presentation settings are part of the compiled plan revision and are
 restored after a restart. The host checks authorization again. Pi and OpenCode
-2 retain `bash` and `graph_submit_outcome` as worker entry points. In Pi's
+retain `bash` and `graph_submit_outcome` as worker entry points. In Pi's
 `code` mode the granted native and proxy tools stay active and callable through
 `ctx.executeTool` while `prepareLoadout` hides their declarations from the
 model; `graph_worker_tools`, `graph_worker_code`, `graph_submit_outcome` and
@@ -140,8 +140,7 @@ a provider identifier.
 | --- | --- | --- | --- |
 | dsh | Registered built-in, custom and MCP tools | Native schema activation in Standard and Workbench. Other presets with explicit discovery also support broker invocation. | Granted host tools through the host registry in presets that allow code mode |
 | Pi | Tools actually loaded in the worker process | Native schema activation and broker `call` through `ctx.executeTool` | Granted host/native/proxy tools through `ctx.executeTool`; granted tools stay callable while hidden from model declarations via `prepareLoadout` |
-| OpenCode 1.x | Existing default behavior; explicit presentation unsupported | Explicitly unsupported | Explicitly unsupported |
-| OpenCode 2 | Tools in the worker's actual session context | Native schema activation | Explicitly unsupported |
+| OpenCode v2 | Tools in the worker's actual session context | Native schema activation | Explicitly unsupported |
 | Codex | Native Codex task tools plus scoped rolebox resource reads and outcome submission in managed graph workers | Explicitly unsupported | Explicitly unsupported |
 
 Pi exposes `ctx.executeTool` on its tool execution context (Pi 1.9), so both
@@ -155,11 +154,7 @@ native calls still use the host's tool pipeline. OpenCode does not provide an
 extension API for invoking tools through the complete native execution
 pipeline, including other plugins' permission hooks; its adapters reject code
 mode before starting the worker and reject broker call operations.
-OpenCode 1.x also lacks an independent tool-presentation hook: its prompt-level
-tool switches change permission rules, and its exposed registry does not include
-the complete MCP catalog. It therefore rejects any explicit `toolPresentation`
-configuration and preserves native presentation and host permissions.
-OpenCode 2 reads its catalog from the tools assembled for the worker's model
+OpenCode v2 reads its catalog from the tools assembled for the worker's model
 request, so custom and MCP tools are checked before the first model call and
 the discovery catalog updates with subsequent turns.
 Codex owns only the graph workers it creates through its app-server adapter. It

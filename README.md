@@ -203,7 +203,7 @@ mkdir -p ~/.config/opencode/rolebox && cd ~/.config/opencode/rolebox && rolebox 
 { "plugin": ["rolebox"] }
 ```
 
-opencode 1.x loads the package root (`{ id, server }`); opencode v2 resolves the same installed package through its plugin entrypoint `rolebox/server` (`{ id, setup }`, `src/entries/opencode2.ts`) instead, so no second package or extra install step is needed. What v2 registers — and every surface where it degrades — is listed in [compatibility.md](docs/compatibility.md#opencode-v2).
+OpenCode 2.x is the only supported OpenCode host. Its plugin entry is `dist/entries/opencode2.js` (`{ id, setup }`, `src/entries/opencode2.ts`), resolved both as `rolebox` (the package root) and as `rolebox/server`; no second package or extra install step is needed. What it registers — and every surface where it degrades — is listed in [compatibility.md](docs/compatibility.md#opencode-v2).
 
 ### pi
 
@@ -266,7 +266,7 @@ Details and supported boundaries: [docs/codex.md](docs/codex.md).
 <details>
 <summary><strong>Deprecated entry paths</strong></summary>
 
-The former `dist/index.js`, `dist/pi-extension.js`, and `dist/dsh-plugin.js` artifacts still resolve as generated re-export aliases, but they are deprecated — new checkouts and profile rows should use the canonical `dist/entries/*.js` paths instead.
+The former `dist/pi-extension.js` and `dist/dsh-plugin.js` artifacts still resolve as generated re-export aliases, but they are deprecated — new checkouts and profile rows should use the canonical `dist/entries/*.js` paths instead.
 
 </details>
 

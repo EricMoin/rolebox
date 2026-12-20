@@ -18,7 +18,7 @@
  *     on disk instead of clobbering it (sync and async), the entry with the
  *     larger `updatedAt` wins, the `.lock` file is released after every write,
  *     and a stale lock is taken over instead of wedging the write
- *   - the module stays free of `@deepseek-ai/*` / `@opencode-ai/*` imports
+ *   - the module stays free of `@deepseek-ai/*` / `@opencode/*` imports
  *
  * @module
  */
@@ -720,9 +720,9 @@ describe("ActiveRoleStore split modules", () => {
 
 describe("ActiveRoleStore module stays free of platform SDK imports", () => {
   const isPlatformSdk = (specifier: string): boolean =>
-    specifier.includes("@deepseek-ai/") || specifier.includes("@opencode-ai/");
+    specifier.includes("@deepseek-ai/") || specifier.includes("@opencode/");
 
-  it("contains no @deepseek-ai/* or @opencode-ai/* imports in any split module", () => {
+  it("contains no @deepseek-ai/* or @opencode/* imports in any split module", () => {
     const files = [
       "active-role-store.ts",
       "active-role-types.ts",
@@ -744,14 +744,14 @@ describe("ActiveRoleStore module stays free of platform SDK imports", () => {
     const probe = parseSourceText(`
       // import type {} from "@deepseek-ai/decoy";
       import type {} from "@deepseek-ai/dsh-tools";
-      export { thing } from "@opencode-ai/sdk";
-      const lazy = import("@opencode-ai/dynamic");
+      export { thing } from "@opencode/sdk";
+      const lazy = import("@opencode/dynamic");
       const req = require("@deepseek-ai/require");
     `, "probe.ts");
     expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
       "import:@deepseek-ai/dsh-tools",
-      "re-export:@opencode-ai/sdk",
-      "dynamic-import:@opencode-ai/dynamic",
+      "re-export:@opencode/sdk",
+      "dynamic-import:@opencode/dynamic",
       "require:@deepseek-ai/require",
     ]);
   });

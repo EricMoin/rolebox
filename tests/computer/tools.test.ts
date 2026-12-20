@@ -29,7 +29,7 @@ import {
   permissionRefusal,
   permissionVerdict,
 } from "../../src/computer/tools.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { ROLE_SNAPSHOT_TOOL_KEYS, buildCanonicalTools } from "../../src/platform/tool-assembly.ts";
 import { setPlatformForTest } from "../../src/platform/system/index.ts";
 import type { CanonicalToolContext, ToolResult } from "../../src/platform/types.ts";
@@ -627,7 +627,7 @@ describe("screenshot files and attachments", () => {
 // ── Registration ─────────────────────────────────────────────────────────────
 
 describe("tool registration", () => {
-  const base = { resolvedRoles: [], directory: process.cwd(), capabilities: opencodeCapabilities() };
+  const base = { resolvedRoles: [], directory: process.cwd(), capabilities: fullCapabilities() };
 
   it("declares exactly the documented tool names", () => {
     expect(Object.keys(createComputerTools()).sort()).toEqual(COMPUTER_TOOL_NAMES);

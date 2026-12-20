@@ -303,7 +303,7 @@ describe("computer-use grants — allow by default with explicit role restrictio
   });
 });
 
-// ── 3. opencode v1 + v2 emission ────────────────────────────────────────────
+// ── 3. opencode emission ────────────────────────────────────────────────────
 
 describe("opencode agent config — materializes explicit computer tool restrictions", () => {
   it("leaves the tools map untouched while the gate is OFF", () => {

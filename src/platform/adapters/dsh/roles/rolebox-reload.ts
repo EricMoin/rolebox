@@ -10,7 +10,7 @@
  * | HotReloadService (opencode)              | dsh substitute                          |
  * | ---------------------------------------- | --------------------------------------- |
  * | `ctx.resolvedRoles` / `ctx.roleFunctionsMap` | the SAME mutable objects injected here |
- * | `new OpencodeAgentRegistrar()` per reload | the EXISTING {@link DshAgentRegistrar} instance |
+ * | `ctx.agentRegistrar.sync(...)` per reload | the EXISTING {@link DshAgentRegistrar} instance |
  * | `ctx.core.restartService("dispatch-service")` (:372) | `refreshRoleSnapshotTools` (dispose + re-register role-snapshot tools) + `refreshSkills` (skill-catalog invalidation) |
  *
  * The dsh platform has no dispatch service to restart: graph nodes and loop

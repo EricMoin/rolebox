@@ -4,7 +4,7 @@
  * Platform adapters implement this to translate native event streams
  * into CanonicalEvents that the core event handler can process uniformly.
  *
- * Must NOT import from @opencode-ai/plugin or @opencode-ai/sdk.
+ * Must NOT import from any host SDK package.
  */
 
 import type { CanonicalEvent, CanonicalEventType } from "../types.ts";

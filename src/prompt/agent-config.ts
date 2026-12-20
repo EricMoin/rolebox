@@ -32,8 +32,8 @@ export interface RoleboxAgentConfig {
  * Inputs to {@link buildAgentConfig} that do not come from the role itself.
  *
  * Each is optional: a caller that passes nothing gets the config-file gates
- * resolved for the current workspace, which is what every production caller
- * (the opencode v1 config hook and the v2 agent transform) does.
+ * resolved for the current workspace, which is what the production caller
+ * (the OpenCode v2 agent transform) does.
  */
 export interface BuildAgentConfigOptions {
   /**
@@ -63,7 +63,7 @@ export interface BuildAgentConfigOptions {
  * Workspace hint for the project-config lookup.
  *
  * `buildAgentConfig` is called from hosts that do not pass a workspace (the
- * opencode v1 config hook, the v2 agent transform), yet the project config —
+ * OpenCode v2 agent transform), yet the project config —
  * the `.rolebox/config.json` that can carry `computerUse: true` — lives under
  * the WORKSPACE, which is not guaranteed to be the process cwd. The entry that
  * owns the plugin context registers its directory here once at boot; an

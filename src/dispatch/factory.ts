@@ -1,8 +1,7 @@
 /**
  * Shared DispatchManager factory.
  *
- * Platform-agnostic: does NOT import from @opencode-ai/plugin or
- * @earendil-works/pi-coding-agent. Both platform entry points
+ * Platform-agnostic: does NOT import from any host SDK package. Both platform entry points
  * (DispatchService on OpenCode, pi-extension on Pi) use this factory
  * to construct a DispatchManager with identical configuration and
  * lineage registration logic.

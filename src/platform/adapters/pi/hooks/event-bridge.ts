@@ -7,7 +7,7 @@
  * The host vocabulary is imported **type-only** from the optional
  * `@earendil-works/pi-coding-agent` peer, so the literal tables below are
  * compiler-checked while the imports erase at build time. This module MUST NOT
- * value-import the host and MUST NOT import from `@opencode-ai/*`.
+ * value-import the host and MUST NOT import from any OpenCode host package.
  *
  * @module
  */

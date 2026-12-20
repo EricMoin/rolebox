@@ -5,7 +5,7 @@ import { SERVICE_NAMES, type ServiceName } from "../../src/core/service-names.ts
 import { EventBus } from "../../src/core/event-bus.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import type { PluginCoreLike } from "../../src/core/service.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { fullCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
 import { beginLogTest, endLogTest } from "../helpers/log.ts";
 import { configureLogging } from "../../src/log/index.ts";
@@ -29,7 +29,7 @@ function makeContext(core: PluginCoreLike = makeCore()): PluginContext {
     directory: "/tmp",
     core,
     bus: new EventBus(),
-    capabilities: opencodeCapabilities(),
+    capabilities: fullCapabilities(),
   };
 }
 

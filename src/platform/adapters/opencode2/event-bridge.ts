@@ -11,8 +11,8 @@
  * (…/schema/dist/event.d.ts, `Payload`: the type discriminant is `type`, the
  * payload is `data` — v1's `properties` is gone).
  *
- * Conventions are taken from the v1 normalizer
- * (src/platform/adapters/opencode/event-bridge.ts):
+ * Conventions are shared with the opencode event-type helper
+ * (src/platform/adapters/opencode/event-type-map.ts):
  *  - a mapping table guarded by the host's own event-name union, so a typo or a
  *    name the host does not declare is a compile error instead of a dead entry;
  *  - an unmapped or unrecognised event resolves to "unknown" with the raw type
@@ -26,7 +26,7 @@
  * `properties.info.id` for session.deleted and `properties.info.sessionID` for
  * message.updated. Every mapped v2 event carries `sessionID` inside `data`
  * (verified against the installed 2.0.18 declarations), and `session.deleted`
- * gets the v1-shaped `info: { id }` alias it reads.
+ * gets the canonical `info: { id }` alias it reads.
  *
  * The envelope (`id`, `created`, `location`, `metadata`) is NOT carried: the
  * canonical shape (src/platform/types.ts) has no envelope slot and no
@@ -82,7 +82,7 @@ type Opencode2EventName = Opencode2EventNameOf<Opencode2Event>;
 /**
  * Mapping from v2 event type strings to canonical event types.
  *
- * `Partial` is intentional, exactly as in the v1 bridge: rolebox handles a
+ * `Partial` is intentional: rolebox handles a
  * subset of the host's vocabulary. The `satisfies` guard makes a key the host
  * does not declare — or a typo — a compile error instead of a dead mapping.
  * Every other v2 event (text/reasoning streaming, tool input deltas, permission
@@ -104,11 +104,11 @@ export const OPENCODE2_EVENT_TYPE_MAP = {
    * (src/dispatch/core/error-utils.ts) already reads.
    */
   "session.execution.failed": "session.error",
-  /** dispatch delete handling (src/hooks/event-handler.ts); the normalizer adds the v1 `info.id` alias. */
+  /** dispatch delete handling (src/hooks/event-handler.ts); the normalizer adds the canonical `info.id` alias. */
   "session.deleted": "session.deleted",
-  /** v1 parity (its table maps `session.created`); no rolebox consumer. */
+  /** Shared vocabulary parity; no rolebox consumer. */
   "session.created": "session.created",
-  /** A user message entered the session — v1's `message.updated` creation half. */
+  /** A user message entered the session — the creation half of `message.updated`. */
   "session.inbox.delivered": "message.created",
 
   // Part streams — v1's `message.part.updated`, which its table documents as
@@ -144,7 +144,7 @@ export function mapOpencode2EventType(rawType: string): CanonicalEventType {
  *
  * Uses the structural `{ type; data? }` contract. Unknown event types are
  * mapped to "unknown" with the raw type preserved for debugging — the same
- * degradation the v1 normalizer applies.
+ * degradation the shared event envelope applies.
  *
  * @param rawEvent - The raw event from `ctx.event.subscribe()`.
  * @returns A normalized CanonicalEvent.
@@ -153,10 +153,10 @@ export function normalizeOpencode2Event(rawEvent: unknown): CanonicalEvent {
   return normalizeOpencodeEventEnvelope(rawEvent, {
     payloadField: "data",
     mapType: mapOpencode2EventType,
-    // v1-compat alias: v1's `session.deleted` payload was `{ info: Session }`
-    // and `handleEvent` reads `properties.info.id`
+    // Canonical-shape alias: the shared event handler reads
+    // `properties.info.id`
     // (src/hooks/event-handler.ts). v2 carries only `{ sessionID }`
-    // (…/schema/dist/session-event.d.ts, `Deleted`), so the v1 shape is
+    // (…/schema/dist/session-event.d.ts, `Deleted`), so the canonical shape is
     // reconstructed from it — `sessionID` itself is kept at the top level,
     // which is also what the custom/built-in hook phases read.
     extendProperties: (rawType, properties) => {

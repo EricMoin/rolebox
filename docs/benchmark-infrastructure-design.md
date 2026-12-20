@@ -57,7 +57,7 @@ P1-6/P1-7 已落地：worker 原子写入有界 `progress.json`（phase、耗时
 | 宿主 | 当前集成对设计的影响 |
 |---|---|
 | dsh（首发） | 复用角色激活与 graph 集成；专用取消路径要确认终态，新增顶层运行与 usage 契约 |
-| OpenCode（后续） | v1/v2 有不同能力，不能只按共同 `platformId` 缓存或比较；分别通过同一套适配器合约 |
+| OpenCode v2（后续） | 有独立的能力集（无 session fork/status、无 agent 文件同步），不能只按共同 `platformId` 缓存或比较；通过同一套适配器合约集成 |
 | Pi（后续） | 有专用 worker 路径，能力声明现已包含 session create/fork/abort；adapter 应接入实际 worker 路径 |
 | Codex | 已有原生公共角色映射、会话读取与受 sandbox 约束的 graph worker 执行入口；尚无 benchmark headless driver、激活回执和独立 usage 契约，不能据此声称已支持原生 role benchmark |
 
@@ -377,7 +377,7 @@ grader 返回 `metricId / value / unit / direction / verdict / evidenceRefs / re
 
 可信评分控制器持有 oracle 主副本、评分规则和 ScoreRecord 写权限；被测代码运行于单独受限单元，结果由可信 test adapter 收集。agent 可写的 JSON/JUnit/日志只能作为待验证产物，不能直接作为权威成绩。语言内单元测试可能与被测代码共享进程，无法防止所有自省/伪造；此类 grader 必须声明限制，不能宣称防作弊。更强要求使用外部行为测试、独立服务边界或 VM，仍由外部控制器确定分数。
 
-隔离还必须覆盖 host home/config/data/cache/temp/session roots。dsh 首期使用独立 host profile、工作目录、active-role sidecar 与 memory/state；不能连接用户正在使用的 dsh 实例来做有副作用的试验。trial 内关闭 dsh reloader 与宿主 HMR，原生 profile 的相关控制需在 P0 验证；现有 `ROLEBOX_HOT_RELOAD=false` 可用于 rolebox reload 开关，但不能假定它同时约束宿主 HMR。由外层 watch 生成新版本，所有 symlink 只能指向冻结副本。后续接入 OpenCode 还要覆盖其基于 home 的 agents 路径和 skills 链接清理，不能仅重定向 XDG 目录。
+隔离还必须覆盖 host home/config/data/cache/temp/session roots。dsh 首期使用独立 host profile、工作目录、active-role sidecar 与 memory/state；不能连接用户正在使用的 dsh 实例来做有副作用的试验。trial 内关闭 dsh reloader 与宿主 HMR，原生 profile 的相关控制需在 P0 验证；现有 `ROLEBOX_HOT_RELOAD=false` 可用于 rolebox reload 开关，但不能假定它同时约束宿主 HMR。由外层 watch 生成新版本，所有 symlink 只能指向冻结副本。后续接入 OpenCode 还要覆盖其基于 home 的配置目录和 skills 链接清理，不能仅重定向 XDG 目录。
 
 电脑操作任务需要独立 VM/桌面会话和重置机制；不能把用户当前桌面当作可复现、可并发的 fixture。首期没有这种能力时拒绝该类 case，并说明缺失能力。
 
