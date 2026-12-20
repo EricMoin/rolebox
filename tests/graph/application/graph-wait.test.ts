@@ -173,6 +173,76 @@ describe("graph wait", () => {
     expect(result.run_id).not.toBe(old.run_id);
   });
 
+  it("tracks active waits by graph and session and clears them on resolve/reject", async () => {
+    const f = await fixture();
+    expect(f.waiter.isWaiting("flow", "parent")).toBe(false);
+    const first = f.wait();
+    const second = f.wait();
+    expect(f.waiter.isWaiting("flow", "parent")).toBe(true);
+    expect(f.waiter.isWaiting("flow")).toBe(true);
+    expect(f.waiter.isWaiting("flow", "other")).toBe(false);
+    expect(f.waiter.isWaiting("other", "parent")).toBe(false);
+    await f.settle(0);
+    await f.settle(1);
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.status).toBe("complete");
+    expect(b.status).toBe("complete");
+    expect(f.waiter.isWaiting("flow", "parent")).toBe(false);
+    expect(f.waiter.isWaiting("flow")).toBe(false);
+    expect(f.waiter.wasDeliveredByWait("flow", "parent", a.run_id)).toBe(true);
+    expect(f.waiter.wasDeliveredByWait("flow", "other", a.run_id)).toBe(false);
+
+    await expect(f.waiter.wait({ graph_id: "flow" }, "other", new AbortController().signal))
+      .rejects.toThrow("Unknown graph in this session");
+    expect(f.waiter.isWaiting("flow", "other")).toBe(false);
+    await expect(f.wait({ run_id: "missing" })).rejects.toThrow("Unknown graph run");
+    expect(f.waiter.isWaiting("flow", "parent")).toBe(false);
+  });
+
+  it("does not mark an attention result as delivered for a later completion notice", async () => {
+    const f = await fixture();
+    const waiting = f.wait();
+    await f.call("graph_control", {
+      graph_id: "flow",
+      command: "timeout",
+      node_id: "work",
+      reason: "Node timed out",
+    });
+    const attention = await waiting;
+    expect(attention.status).toBe("attention");
+    expect(f.waiter.wasDeliveredByWait("flow", "parent", attention.run_id)).toBe(false);
+  });
+
+  it("clears active wait tracking on timeout, abort and close without marking delivery", async () => {
+    const timed = await fixture();
+    vi.useFakeTimers();
+    const timeoutWait = timed.wait({ timeout_ms: 50 });
+    expect(timed.waiter.isWaiting("flow", "parent")).toBe(true);
+    await vi.advanceTimersByTimeAsync(50);
+    const timeoutResult = await timeoutWait;
+    expect(timeoutResult.status).toBe("timeout");
+    expect(timed.waiter.isWaiting("flow", "parent")).toBe(false);
+    expect(timed.waiter.wasDeliveredByWait("flow", "parent", timeoutResult.run_id)).toBe(false);
+    vi.useRealTimers();
+
+    const aborted = await fixture();
+    const controller = new AbortController();
+    const abortWait = aborted.wait({}, controller.signal);
+    expect(aborted.waiter.isWaiting("flow", "parent")).toBe(true);
+    controller.abort();
+    const abortResult = await abortWait;
+    expect(abortResult.status).toBe("cancelled");
+    expect(aborted.waiter.isWaiting("flow", "parent")).toBe(false);
+    expect(aborted.waiter.wasDeliveredByWait("flow", "parent", abortResult.run_id)).toBe(false);
+
+    const closed = await fixture();
+    const closeWait = closed.wait();
+    expect(closed.waiter.isWaiting("flow", "parent")).toBe(true);
+    closed.waiter.close();
+    expect((await closeWait).status).toBe("cancelled");
+    expect(closed.waiter.isWaiting("flow", "parent")).toBe(false);
+  });
+
   it("does not swallow a cross-process commit racing the wait snapshot", async () => {
     const f = await fixture(); vi.useFakeTimers();
     const controller = new AbortController();

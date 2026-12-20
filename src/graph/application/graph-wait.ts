@@ -25,8 +25,52 @@ export interface GraphWaitResult {
 export class GraphWait {
   private closed = false;
   private readonly cancellations = new Set<() => void>();
+  /** Active waits keyed by graphId → sessionId → refcount. */
+  private readonly activeWaits = new Map<string, Map<string, number>>();
+  /** Terminal runs whose result a graph_wait already returned to a session. */
+  private readonly deliveredRuns = new Set<string>();
 
   constructor(private readonly storeRoot: string) {}
+
+  private waitKey(graphId: string, sessionId: string, runId: string): string {
+    return JSON.stringify([graphId, sessionId, runId]);
+  }
+
+  private addWaiting(graphId: string, sessionId: string): void {
+    let sessions = this.activeWaits.get(graphId);
+    if (sessions === undefined) {
+      sessions = new Map();
+      this.activeWaits.set(graphId, sessions);
+    }
+    sessions.set(sessionId, (sessions.get(sessionId) ?? 0) + 1);
+  }
+
+  private removeWaiting(graphId: string, sessionId: string): void {
+    const sessions = this.activeWaits.get(graphId);
+    if (sessions === undefined) return;
+    const next = (sessions.get(sessionId) ?? 0) - 1;
+    if (next > 0) sessions.set(sessionId, next);
+    else sessions.delete(sessionId);
+    if (sessions.size === 0) this.activeWaits.delete(graphId);
+  }
+
+  /** Whether a graph_wait for this graph (and optional session) is currently active. */
+  isWaiting(graphId: string, sessionId?: string): boolean {
+    const sessions = this.activeWaits.get(graphId);
+    if (sessions === undefined || sessions.size === 0) return false;
+    if (sessionId === undefined) return true;
+    return (sessions.get(sessionId) ?? 0) > 0;
+  }
+
+  /**
+   * Whether a graph_wait already returned this run's terminal (complete or
+   * stopped) result to the session. Used by the Pi notification sender to avoid
+   * a duplicate wake when delivery races the wait's resolution; non-terminal
+   * attention results are deliberately not recorded here.
+   */
+  wasDeliveredByWait(graphId: string, sessionId: string, runId: string): boolean {
+    return this.deliveredRuns.has(this.waitKey(graphId, sessionId, runId));
+  }
 
   async wait(args: GraphWaitArgs, sessionId: string, signal: AbortSignal): Promise<GraphWaitResult> {
     if (this.closed) throw new Error("Graph wait host closed");
@@ -37,6 +81,7 @@ export class GraphWait {
     }
     const store = GraphStore.openFile(this.storeRoot);
     let runId = args.run_id;
+    this.addWaiting(args.graph_id, sessionId);
 
     return new Promise<GraphWaitResult>((resolve, reject) => {
       let settled = false;
@@ -55,6 +100,7 @@ export class GraphWait {
         signal.removeEventListener("abort", cancel);
         this.cancellations.delete(cancel);
         store.close();
+        this.removeWaiting(args.graph_id, sessionId);
       };
       const check = (ending?: "timeout" | "cancelled") => {
         if (settled) return;
@@ -90,7 +136,18 @@ export class GraphWait {
               graph: graphSnapshot(graph, { run_id: run.runId, include_output: args.include_output ?? true }),
             };
           });
-          if (result !== undefined) { cleanup(); resolve(result); }
+          if (result !== undefined) {
+            // ONLY A TERMINAL RESULT IS RECORDED AS DELIVERED. An attention
+            // result is non-terminal (approval pause, node timeout, refused
+            // input, stopped attempt, unsettled completion): a later completion
+            // or stop notice for the same run is a new event and must wake the
+            // session instead of being suppressed as a duplicate.
+            if (result.status === "complete" || result.status === "stopped") {
+              this.deliveredRuns.add(this.waitKey(result.graph_id, sessionId, result.run_id));
+            }
+            cleanup();
+            resolve(result);
+          }
           else {
             executionIds = observed;
             externalVersion = versionBefore;
@@ -143,5 +200,7 @@ export class GraphWait {
   close(): void {
     this.closed = true;
     for (const cancel of this.cancellations) cancel();
+    this.activeWaits.clear();
+    this.deliveredRuns.clear();
   }
 }
