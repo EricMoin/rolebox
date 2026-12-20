@@ -3,12 +3,11 @@ import { getEventListeners } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { TuiPluginApi } from "@opencode-ai/plugin/tui";
 
-import { createEventBridge } from "../../src/tui/events.ts";
+import { createEventBridge, type TuiEventBridgeApi } from "../../src/tui/events.ts";
 
 interface MockBridgeHost {
-  api: TuiPluginApi;
+  api: TuiEventBridgeApi;
   notify: ReturnType<typeof vi.fn>;
   cleanups: Array<ReturnType<typeof vi.fn>>;
   lifecycleDispose: (() => void) | undefined;
@@ -39,7 +38,7 @@ function makeHost(options: {
       },
       signal: controller.signal,
     },
-  } as unknown as TuiPluginApi;
+  } as unknown as TuiEventBridgeApi;
   return {
     api,
     notify,

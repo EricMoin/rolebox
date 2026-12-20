@@ -30,7 +30,45 @@ import { parseGraphEventLine } from "../platform/state/graph.ts";
 import type { GraphEvent } from "../platform/state/types.ts";
 import { createLogger } from "../log/index.ts";
 import { stateDirFor } from "../utils/state-paths.ts";
-import type { TuiPluginApi } from "@opencode-ai/plugin/tui";
+
+/**
+ * Minimal structural view of the host TUI API fields this bridge uses.
+ *
+ * Kept local so the TUI module has no runtime or type dependency on a
+ * version-specific host plugin package. The OpenCode v2 adapter feeds events
+ * through `event.on` in the canonical `{ type, properties }` shape.
+ */
+export interface TuiEventBridgeEvent {
+  type: string;
+  properties: {
+    sessionID?: string;
+    status?: { type: string } | null;
+    error?: unknown;
+  };
+}
+
+export interface TuiEventBridgeAttentionOptions {
+  title: string;
+  message: string;
+  notification: { when: string };
+  sound: { name: string };
+}
+
+export interface TuiEventBridgeApi {
+  attention?: {
+    notify(options: TuiEventBridgeAttentionOptions): unknown;
+  };
+  tuiConfig?: {
+    attention?: { enabled?: boolean };
+  };
+  event: {
+    on(type: string, handler: (event: TuiEventBridgeEvent) => void): () => void | void;
+  };
+  lifecycle: {
+    signal: AbortSignal;
+    onDispose(callback: () => void): unknown;
+  };
+}
 
 // ── Diagnostics ────────────────────────────────────────────────────────────
 
@@ -535,7 +573,7 @@ export interface EventBridge {
  * available. Returns an EventBridge with the event buffer and dispose handle.
  */
 export function createEventBridge(
-  api: TuiPluginApi,
+  api: TuiEventBridgeApi,
   workspaceDir: string,
 ): EventBridge {
   const buffer = new EventBuffer();
@@ -543,8 +581,9 @@ export function createEventBridge(
   const graphEventsPoll = new GraphEventPoll(stateDir);
   const FAST_POLL_MS = 250;
   const ATTENTION_THROTTLE_MS = 1_000;
+  const notifyAttention = api.attention?.notify;
   const attentionEnabled =
-    typeof api.attention?.notify === "function" &&
+    typeof notifyAttention === "function" &&
     api.tuiConfig?.attention?.enabled !== false;
 
   // ── Delta tracking ──
@@ -762,10 +801,10 @@ export function createEventBridge(
   }
 
   async function handleErrorEvent(evt: DispatchErrorEvent): Promise<void> {
-    if (!attentionEnabled) return;
+    if (!attentionEnabled || typeof notifyAttention !== "function") return;
     if (shouldThrottleNotification(evt.agent)) return;
     try {
-      await api.attention.notify({
+      await notifyAttention.call(api.attention, {
         title: `Task ${evt.status}: ${evt.agent}`,
         message: evt.error.length > 120 ? evt.error.slice(0, 120) + "\u2026" : evt.error,
         notification: { when: "always" },
@@ -823,11 +862,11 @@ export function createEventBridge(
       buffer.push({
         type: "session_status",
         ts: new Date().toISOString(),
-        sessionId: event.properties.sessionID,
-        opencodeStatus: event.properties.status.type,
+        sessionId: event.properties.sessionID ?? "",
+        opencodeStatus: event.properties.status?.type ?? "unknown",
       });
     });
-    opencodeCleanups.push(unsubStatus);
+    if (typeof unsubStatus === "function") opencodeCleanups.push(unsubStatus);
   } catch (err) {
     // An api.event subscription is not available in every environment; the
     // bridge keeps polling, but live status updates are off.
@@ -844,13 +883,14 @@ export function createEventBridge(
         ts: new Date().toISOString(),
         sessionId: event.properties.sessionID,
         errorMessage: event.properties.error
-          ? "type" in event.properties.error
+          ? typeof event.properties.error === "object" && event.properties.error !== null &&
+              "type" in event.properties.error
             ? (event.properties.error as { type: string }).type
             : "unknown"
           : undefined,
       });
     });
-    opencodeCleanups.push(unsubError);
+    if (typeof unsubError === "function") opencodeCleanups.push(unsubError);
   } catch (err) {
     // As above: the bridge keeps polling, but live error events are off.
     log.warn("the TUI could not subscribe to session.error events, so live error events are off", {

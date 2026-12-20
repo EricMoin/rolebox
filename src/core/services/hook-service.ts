@@ -39,6 +39,8 @@ export class HookService implements PluginService {
   private deps?: HookDeps;
   /** The context of the last init(), read by the event handler (normalizer). */
   private ctx?: PluginContext;
+  /** True after dispose(), until a later init() starts a fresh generation. */
+  private disposed = false;
   /** One-time warning flag for a host that supplied no event normalizer. */
   private warnedMissingNormalizer = false;
   /**
@@ -65,6 +67,7 @@ export class HookService implements PluginService {
     // Start a fresh generation; never inherit the previous generation's
     // registry, memory connection, handlers or degraded verdict.
     await this.dispose();
+    this.disposed = false;
     this.ctx = ctx;
     this.degradedDetail = undefined;
 
@@ -153,6 +156,7 @@ export class HookService implements PluginService {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     const registry = this.customHookRegistry;
     this.customHookRegistry = undefined;
     try { await registry?.dispose(); } catch { /* best effort */ }
@@ -229,6 +233,11 @@ export class HookService implements PluginService {
   }
 
   private normalizeEventInput(raw: unknown): CanonicalEvent | undefined {
+    // A caught handler reference can outlive dispose(): the process-level
+    // shutdown coordinator disposes the core (and clears this.ctx) while a
+    // host event relay may still deliver a late event. After disposal the
+    // handler is a silent no-op, not a missing-normalizer warning.
+    if (this.disposed) return undefined;
     // The host owns the native→canonical event vocabulary and supplies it
     // through the context. Without it there is no truthful translation, so
     // skip the event instead of inventing one; one warning is enough for the

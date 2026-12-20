@@ -495,14 +495,12 @@ describe("registerLogsKeymap", () => {
     expect(new Set(mod.LOGS_COMMANDS).size).toBe(mod.LOGS_COMMANDS.length);
   });
 
-  it("registers one disposable layer and disposes it on demand", async () => {
+  it("registers one keymap layer and disables it on dispose", async () => {
     const mod = await import("../../src/tui/index.tsx");
-    let disposed = 0;
-    const seen: Array<{ bindings?: unknown[]; commands?: unknown[] }> = [];
+    const seen: Array<{ enabled?: () => boolean; commands?: unknown[] }> = [];
     const keymap = {
-      registerLayer(layer: { bindings?: unknown[]; commands?: unknown[] }) {
-        seen.push(layer);
-        return () => { disposed += 1; };
+      layer(factory: () => { enabled?: () => boolean; commands?: unknown[] }) {
+        seen.push(factory());
       },
     };
 
@@ -511,20 +509,20 @@ describe("registerLogsKeymap", () => {
     expect(seen).toHaveLength(1);
     // The layer carries EXACTLY the Logs keys and their commands: no bare host
     // key is claimed by this plugin, which registered no layer before.
-    expect(seen[0]?.bindings).toHaveLength(mod.LOGS_KEY_BINDINGS.length);
     expect(seen[0]?.commands).toHaveLength(mod.LOGS_COMMANDS.length);
+    expect(seen[0]?.enabled?.()).toBe(true);
     dispose();
-    expect(disposed).toBe(1);
+    expect(seen[0]?.enabled?.()).toBe(false);
   });
 
   it("refreshes the panel when Follow runs", async () => {
     const mod = await import("../../src/tui/index.tsx");
     let refreshed = 0;
-    let layer: { commands?: Array<{ name: string; run: () => void }> } | undefined;
-    const keymap = { registerLayer: (l: typeof layer) => { layer = l; return () => {}; } };
+    let layer: { commands?: Array<{ id: string; run: () => void }> } | undefined;
+    const keymap = { layer: (factory: () => typeof layer) => { layer = factory(); } };
 
     mod.registerLogsKeymap(keymap as never, () => { refreshed += 1; });
-    const follow = layer?.commands?.find((command) => command.name === "rolebox.logs.follow");
+    const follow = layer?.commands?.find((command) => command.id === "rolebox.logs.follow");
 
     expect(follow).toBeDefined();
     follow?.run();

@@ -38,58 +38,55 @@ function importSpecifiers(source: string, fileName: string): string[] {
 }
 
 describe("TUI plugin module (real module contract)", () => {
-  it("exports the TuiPluginModule shape without a server field", () => {
+  it("exports only the v2 { id, setup } module shape", () => {
     expect(mod.default).toBeDefined();
     expect(mod.default.id).toBe("rolebox-tui");
-    expect(typeof mod.default.tui).toBe("function");
+    expect(typeof mod.default.setup).toBe("function");
+    expect("tui" in mod.default).toBe(false);
     expect("server" in mod.default).toBe(false);
   });
 
-  it("registers its sidebar slot and one keymap layer, then disposes through lifecycle", async () => {
+  it("registers its sidebar slot and one keymap layer, then cleans up", async () => {
     workspaceDir = mkdtempSync(join(tmpdir(), "rolebox-tui-smoke-"));
     mkdirSync(join(workspaceDir, ".rolebox", "state"), { recursive: true });
 
-    const disposeCallbacks: Array<() => void> = [];
-    let layer: { bindings?: unknown[]; commands?: unknown[] } | undefined;
-    let slotRegistration: unknown;
-    const unregisterKeymap = vi.fn();
-    const eventCleanup = vi.fn();
+    const slotDisposer = vi.fn();
+    let layer: { enabled?: () => boolean; commands?: Array<{ id: string; bind: string; run: () => void }> } | undefined;
+    let slotClaim: { append?: string; render?: unknown } | undefined;
+    const unsubscribes = [vi.fn(), vi.fn()];
+    let unsubscribeIndex = 0;
     const api = {
-      state: { path: { directory: workspaceDir } },
+      location: { directory: workspaceDir },
       keymap: {
-        registerLayer: vi.fn((registered: { bindings?: unknown[]; commands?: unknown[] }) => {
-          layer = registered;
-          return unregisterKeymap;
+        layer: vi.fn((factory: () => typeof layer) => {
+          layer = factory();
         }),
       },
-      lifecycle: {
-        onDispose: vi.fn((callback: () => void) => {
-          disposeCallbacks.push(callback);
-        }),
-        signal: new AbortController().signal,
-      },
-      slots: {
-        register: vi.fn((options: unknown) => {
-          slotRegistration = options;
-          return () => {};
+      ui: {
+        slot: vi.fn((claim: { append?: string; render?: unknown }) => {
+          slotClaim = claim;
+          return slotDisposer;
         }),
       },
-      event: { on: vi.fn(() => eventCleanup) },
+      data: {
+        on: vi.fn(() => unsubscribes[unsubscribeIndex++] ?? vi.fn()),
+      },
+      theme: undefined,
       attention: { notify: vi.fn(async () => {}) },
-      tuiConfig: {},
     };
 
+    let cleanup: (() => Promise<void> | void) | undefined;
     try {
-      await mod.default.tui(api as never, undefined as never, undefined as never);
+      cleanup = await mod.default.setup(api as never);
 
-      expect(api.slots.register).toHaveBeenCalledTimes(1);
-      expect(slotRegistration).toMatchObject({
-        slots: { sidebar_content: expect.any(Function) },
-      });
-      expect(layer?.bindings).toHaveLength(mod.LOGS_KEY_BINDINGS.length);
+      expect(api.ui.slot).toHaveBeenCalledTimes(1);
+      expect(slotClaim?.append).toBe("sidebar.content");
+      expect(typeof slotClaim?.render).toBe("function");
+      expect(api.keymap.layer).toHaveBeenCalledTimes(1);
       expect(layer?.commands).toHaveLength(mod.LOGS_COMMANDS.length);
+      expect(layer?.commands?.map((command) => [command.bind, command.id])).toEqual(mod.LOGS_KEY_BINDINGS);
 
-      // Execute one registered command through its real handler targets.
+      // Execute one registered v2 command through its real handler targets.
       const calls: string[] = [];
       const targets = {
         toggle() { calls.push("toggle"); },
@@ -98,22 +95,24 @@ describe("TUI plugin module (real module contract)", () => {
         channel() { calls.push("channel"); },
         follow() { calls.push("follow"); },
       };
+      let registered: { enabled?: () => boolean; commands?: Array<{ id: string; run: () => void }> } | undefined;
       const keymap = {
-        registerLayer(registered: {
-          commands?: Array<{ name: string; run: () => void }>;
-        }) {
-          const command = registered.commands?.find((entry) => entry.name === "rolebox.logs.pause");
-          command?.run();
-          return () => {};
+        layer(factory: () => typeof registered) {
+          registered = factory();
         },
       };
-      mod.registerLogsKeymap(keymap as never, () => {}, targets);
+      const disable = mod.registerLogsKeymap(keymap as never, () => {}, targets);
+      const command = registered?.commands?.find((entry) => entry.id === "rolebox.logs.pause");
+      command?.run();
+      disable();
       expect(calls).toEqual(["pause"]);
+      expect(registered?.enabled?.()).toBe(false);
     } finally {
-      for (const callback of disposeCallbacks) callback();
+      await cleanup?.();
     }
-    expect(unregisterKeymap).toHaveBeenCalledTimes(1);
-    expect(eventCleanup).toHaveBeenCalledTimes(2);
+    expect(slotDisposer).toHaveBeenCalledTimes(1);
+    expect(layer?.enabled?.()).toBe(false);
+    for (const unsubscribe of unsubscribes) expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -12,7 +12,6 @@
 
 /** @jsxImportSource @opentui/solid */
 import { createSignal, createMemo, onCleanup, createRoot, Show, For, ErrorBoundary, type JSX } from "solid-js";
-import type { TuiSlotContext } from "@opencode-ai/plugin/tui";
 import { existsSync } from "node:fs";
 import { stateDirFor } from "../utils/state-paths";
 import { readMonitorSnapshot, readTaskDetail } from "../platform/state/reader.ts";
@@ -65,6 +64,11 @@ import { foldGraphSignals, pruneGraphSignals } from "./events";
 import { createTuiPanelHub, type TuiPanelHub } from "./controller.ts";
 const PACKAGE_VERSION = readPackageVersion();
 const log = createLogger("tui");
+
+/** Minimal structural view of the slot context the renderer reads. */
+export interface TuiSlotContext {
+  theme: { current: unknown };
+}
 
 // ── Detail panel constants ─────────────────────────────────────────────
 const DETAIL_SCROLL_STEP = 500;
