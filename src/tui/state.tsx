@@ -37,7 +37,6 @@ import {
 import { renderScopeHint } from "./components/Pulse";
 import type { SessionScopeProblem } from "../utils/session-scope";
 import {
-  collectLogChannels,
   cycleLogsChannel,
   createLogsStore,
   logsDropCounts,
@@ -142,6 +141,10 @@ export function createSidebarRenderer(
       const [logPending, setLogPending] = createSignal(false);
       const [logError, setLogError] = createSignal<string | null>(null);
       let logsStore: LogsStore = createLogsStore();
+      // Reactive mirrors of the store facts the tab line and Logs header both
+      // read, so each renderer path observes the same committed filter state.
+      const [logChannelCatalog, setLogChannelCatalog] = createSignal<readonly string[]>(logsStore.channels);
+      const [logMinLevel, setLogMinLevel] = createSignal(logsStore.filters.minLevel);
 
       /**
        * Publish a store's state to the signals the pane renders from.
@@ -163,6 +166,8 @@ export function createSidebarRenderer(
         setLogPending(next.pending);
         setLogError(next.error === null ? null : next.error.message);
         setLogChannels(next.filters.channels);
+        setLogChannelCatalog(next.channels);
+        setLogMinLevel(next.filters.minLevel);
         setLogRecords(next.buffer.records);
       }
 
@@ -209,7 +214,7 @@ export function createSidebarRenderer(
       }
 
       function channelLogs(): void {
-        const available = collectLogChannels(logRecords());
+        const available = logChannelCatalog();
         publishLogs(available.length === 0 ? setLogsChannel(logsStore, "") : cycleLogsChannel(logsStore, available));
       }
 
@@ -478,7 +483,7 @@ export function createSidebarRenderer(
             >{"logs"}</span>
             {active === "logs" && (
               <span style={{ fg: rgbaToCSS(c.textMuted), attributes: DIM }}>
-                {(logPaused() ? "  paused" : "  live") + "  " + logsStore.filters.minLevel}
+                {(logPaused() ? "  paused" : "  live") + "  " + logMinLevel()}
               </span>
             )}
           </text>
@@ -505,9 +510,9 @@ export function createSidebarRenderer(
           wide: true,
           open: isLogsViewLive(view(), false),
           paused: logPaused(),
-          minLevel: logsStore.filters.minLevel,
+          minLevel: logMinLevel(),
           channels: logChannels(),
-          availableChannels: collectLogChannels(logRecords()),
+          availableChannels: logChannelCatalog(),
           source: logSource(),
           records: records.slice(-LOGS_PANE_ROWS),
           skippedLines: logSkipped(),

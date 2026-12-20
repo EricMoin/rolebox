@@ -615,8 +615,10 @@ the level threshold in force.
 | `ctrl+p` | pause the stream, and resume it |
 | `ctrl+up` | raise the level threshold by one rank (towards `fatal`) |
 | `ctrl+down` | lower it by one rank (towards `debug`) |
-| `ctrl+n` | cycle the channel filter: each channel the buffer holds, then every channel again |
-| `ctrl+g` | follow: clear the pane's free-text filter, unpause the stream, and read the newest records now — the level and channel filters stay in force |
+| `ctrl+n` | cycle the channel filter: each channel observed in the current view, then every channel again |
+| `ctrl+y` | follow: clear the pane's free-text filter, unpause the stream, and read the newest records now — the level and channel filters stay in force |
+
+OpenCode v2's default keymap reserves `ctrl+g` for `session.first` (navigate to first message), so follow uses `ctrl+y` — a key the host's default keybind table does not claim (its line-up binding is `ctrl+alt+y`).
 
 Every Logs control is a `ctrl`-modified key, registered as one disposable keymap
 layer by the plugin (`src/tui/index.tsx`), so the host's bare keys (`r` refresh,

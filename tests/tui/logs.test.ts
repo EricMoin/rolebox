@@ -37,6 +37,7 @@ import {
   logsModeText,
   logsQuery,
   logsStatusText,
+  mergeLogChannels,
   normalizeLogsFilters,
   pollLogsStore,
   setLogsChannel,
@@ -725,6 +726,89 @@ describe("collectLogChannels", () => {
   it("answers an empty list for an empty buffer and drops blank channel names", () => {
     expect(collectLogChannels([])).toEqual([]);
     expect(collectLogChannels([rec(1, "", "no channel")])).toEqual([]);
+  });
+
+  it("merges observed channels with incoming records without dropping either side", () => {
+    expect(mergeLogChannels(
+      ["beta", "alpha"],
+      [rec(1, "gamma", "g"), rec(2, "alpha", "a2"), rec(3, "", "blank")],
+    )).toEqual(["alpha", "beta", "gamma"]);
+  });
+});
+
+describe("the channel catalog on a store", () => {
+  it("builds a sorted, de-duplicated catalog from poll outcomes and keeps it cumulative", () => {
+    writeRecords([rec(1_000, "beta", "b"), rec(2_000, "alpha", "a")]);
+    let store = realStore();
+    ({ store } = pollLogsStore(store));
+    expect(store.channels).toEqual(["alpha", "beta"]);
+
+    writeRecords([rec(3_000, "gamma", "g"), rec(4_000, "alpha", "a2")]);
+    ({ store } = pollLogsStore(store));
+    expect(store.channels).toEqual(["alpha", "beta", "gamma"]);
+  });
+
+  it("survives channel and level filter resets, so ctrl+n reaches every observed channel", () => {
+    writeRecords([
+      rec(1_000, "alpha", "a"),
+      rec(2_000, "beta", "b"),
+      rec(3_000, "gamma", "g"),
+    ]);
+    let store = createLogsStore({ reader: { read: readLogView, now: () => 1 } });
+    ({ store } = pollLogsStore(store));
+    expect(store.channels).toEqual(["alpha", "beta", "gamma"]);
+
+    // A level step resets the view/buffer; the catalog of what this view has
+    // observed must survive or the channel cycle loses its choices.
+    store = stepLogsLevel(store, 1);
+    expect(store.filters.minLevel).toBe("warn");
+    expect(store.buffer.records).toEqual([]);
+    expect(store.channels).toEqual(["alpha", "beta", "gamma"]);
+    store = stepLogsLevel(store, -1);
+
+    const seen: string[][] = [];
+    for (let i = 0; i < 4; i += 1) {
+      // The state layer's ctrl+n action cycles using `store.channels`.
+      store = cycleLogsChannel(store, store.channels);
+      seen.push([...store.filters.channels]);
+      expect(store.channels).toEqual(["alpha", "beta", "gamma"]);
+
+      // Each filtered poll returns only that channel's records; the catalog
+      // must stay the union instead of collapsing to the active filter.
+      ({ store } = pollLogsStore(store));
+      expect(store.channels).toEqual(["alpha", "beta", "gamma"]);
+    }
+
+    expect(seen).toEqual([["alpha"], ["beta"], ["gamma"], []]);
+    expect(store.buffer.records.map((record) => record.channel)).toEqual(["alpha", "beta", "gamma"]);
+  });
+
+  it("keeps the catalog while paused, frozen or facing a read failure", () => {
+    writeRecords([rec(1_000, "alpha", "a"), rec(2_000, "beta", "b")]);
+    let store = createLogsStore({ reader: { read: readLogView, now: () => 1 } });
+    ({ store } = pollLogsStore(store));
+    expect(store.channels).toEqual(["alpha", "beta"]);
+
+    const paused = setLogsPaused(store, true);
+    expect(paused.channels).toEqual(["alpha", "beta"]);
+    const held = pollLogsStore(paused);
+    expect(held.result.skipped).toBe(true);
+    expect(held.store.channels).toEqual(["alpha", "beta"]);
+
+    const hidden = pollLogsStore(store, { hostPaused: true });
+    expect(hidden.result.skipped).toBe(true);
+    expect(hidden.store.channels).toEqual(["alpha", "beta"]);
+
+    const failed = pollLogsStore(store, {
+      reader: {
+        read: () => {
+          throw new Error("disk unreadable");
+        },
+        now: () => 2,
+      },
+    });
+    expect(failed.result.error?.message).toBe("disk unreadable");
+    expect(failed.store.channels).toEqual(["alpha", "beta"]);
   });
 });
 

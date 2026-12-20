@@ -186,6 +186,17 @@ export interface LogsStore {
   readonly identity: string;
   readonly cursor: string;
   readonly buffer: LogsBuffer;
+  /**
+   * Every channel observed in this view's poll outcomes, sorted and
+   * de-duplicated.
+   *
+   * The channel cycle is built from this cumulative catalog rather than from
+   * the records still in the buffer: selecting a channel resets the buffer, so
+   * deriving the available list from the buffer would collapse the cycle to the
+   * selected channel. The catalog is a union across polls and survives filter
+   * resets, pauses and failed reads.
+   */
+  readonly channels: readonly string[];
   /** Records the last successful answer could not deliver yet (`truncated`). */
   readonly pending: boolean;
   /** Malformed lines counted by the last answer. */
@@ -380,6 +391,7 @@ export function createLogsStore(options?: LogsStoreOptions): LogsStore {
     identity: logsIdentity(filters),
     cursor: "",
     buffer: EMPTY_LOGS_BUFFER,
+    channels: [],
     pending: false,
     skippedLines: 0,
     source: null,
@@ -542,6 +554,7 @@ export function pollLogsStore(
     ...resumed,
     cursor: outcome.cursor,
     buffer: outcome.buffer,
+    channels: mergeLogChannels(resumed.channels, result.records),
     pending: result.truncated,
     skippedLines: result.skippedLines,
     source: result.source,
@@ -653,6 +666,10 @@ export function cycleLogsChannel(store: LogsStore, channels: readonly string[]):
  * `setLogsPaused(store, false)` restores exactly what the pause froze, so the
  * new filter would inherit rows it excludes. A reset starts a new stream, so the
  * old stream's frozen position is dropped here as well.
+ *
+ * THE CHANNEL CATALOG SURVIVES THE RESET. It records every channel observed in
+ * this view's polls, so narrowing the view must not empty the list the channel
+ * cycle walks (see {@link LogsStore.channels}).
  */
 export function resetLogsStore(store: LogsStore): LogsStore {
   return {
@@ -672,21 +689,37 @@ export function resetLogsStore(store: LogsStore): LogsStore {
 }
 
 /**
- * Every channel present in `records`, sorted and de-duplicated.
+ * Union `records`' channels into an existing catalog, sorted and de-duplicated.
  *
- * The pane's channel cycle is built from what is actually IN the buffer rather
- * than from a configured list: the TUI reads whichever directory the writer
- * chain resolves, so the honest answer to "what can I filter on" is the set the
- * records themselves carry. An empty answer is a real answer — it means the
- * buffer has nothing to narrow — and the caller clears the filter instead of
- * cycling through nothing.
+ * The channel cycle is built from what has actually been observed in the view
+ * rather than from a configured list: the TUI reads whichever directory the
+ * writer chain resolves, so the honest answer to "what can I filter on" is the
+ * set the polled records carry. It is cumulative because each poll narrows to
+ * the selected filters and would otherwise forget every channel not matching
+ * them.
  */
-export function collectLogChannels(records: readonly LogRecord[]): string[] {
+export function mergeLogChannels(
+  observed: readonly string[],
+  records: readonly LogRecord[],
+): string[] {
   const channels = new Set<string>();
+  for (const channel of observed) {
+    if (typeof channel === "string" && channel.length > 0) channels.add(channel);
+  }
   for (const record of records) {
     if (typeof record.channel === "string" && record.channel.length > 0) channels.add(record.channel);
   }
   return [...channels].sort((left, right) => left.localeCompare(right));
+}
+
+/**
+ * Every channel present in `records`, sorted and de-duplicated.
+ *
+ * An empty answer is a real answer — it means the records carry no channels to
+ * narrow — and the caller clears the filter instead of cycling through nothing.
+ */
+export function collectLogChannels(records: readonly LogRecord[]): string[] {
+  return mergeLogChannels([], records);
 }
 
 /**

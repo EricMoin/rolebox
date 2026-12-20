@@ -38,7 +38,7 @@
  * removes them cleanly.
  * The layer claims the Logs keys and NOTHING else — `ctrl+l` (view toggle),
  * `ctrl+p` (pause), `ctrl+up` / `ctrl+down` (level), `ctrl+n` (channel),
- * `ctrl+g` (follow) — so the host's own navigation and bare-key bindings stay
+ * `ctrl+y` (follow) — so the host's own navigation and bare-key bindings stay
  * exactly as they are: this plugin registers no other key layer, and every Logs
  * key is inert in the Activity view. `logic.ts` owns their spelling, and the
  * pane's own copy names the same constants.

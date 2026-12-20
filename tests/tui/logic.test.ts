@@ -16,6 +16,7 @@ import {
   TUI_VIEWS,
   LOGS_TOGGLE_KEY,
   LOGS_PAUSE_KEY,
+  LOGS_FOLLOW_KEY,
 } from "../../src/tui/logic.ts";
 import { SIDEBAR_WIDTH } from "../../src/tui/layout.ts";
 import type { SessionScopeProblem } from "../../src/utils/session-scope.ts";
@@ -1060,6 +1061,9 @@ describe("TUI view tabs", () => {
     // build from. The bare keys are deliberately NOT claimed.
     expect(LOGS_TOGGLE_KEY).toBe("ctrl+l");
     expect(LOGS_PAUSE_KEY).toBe("ctrl+p");
+    // OpenCode v2's host keymap claims ctrl+g for session.first; follow uses a
+    // key the host default keybind table leaves free.
+    expect(LOGS_FOLLOW_KEY).toBe("ctrl+y");
   });
 });
 

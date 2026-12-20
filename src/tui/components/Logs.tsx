@@ -289,7 +289,7 @@ export interface LogsProps {
   readonly minLevel: string;
   /** The active channel filters; empty means every channel. */
   readonly channels: readonly string[];
-  /** Every channel the source currently holds, for the `+N` count and the cycle. */
+  /** Every channel observed in the current view, for the `+N` count and the cycle. */
   readonly availableChannels: readonly string[];
   /** The resolved location the last answer was read from, or `null` before the first. */
   readonly source: string | null;

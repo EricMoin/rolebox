@@ -482,7 +482,7 @@ describe("registerLogsKeymap", () => {
     const mod = await import("../../src/tui/index.tsx");
 
     expect(mod.LOGS_KEY_BINDINGS.map(([key]) => key)).toEqual([
-      "ctrl+l", "ctrl+p", "ctrl+up", "ctrl+down", "ctrl+n", "ctrl+g",
+      "ctrl+l", "ctrl+p", "ctrl+up", "ctrl+down", "ctrl+n", "ctrl+y",
     ]);
     // Every claimed key is ctrl-modified: the bare keys a reader expects the
     // HOST to own (`?`, `r`, `m`, `f`, the arrows) are left untouched.

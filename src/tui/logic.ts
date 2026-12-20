@@ -90,8 +90,15 @@ export const LOGS_LEVEL_LOOSER_KEY = "ctrl+down";
 /** The key that advances the channel filter, then clears it. */
 export const LOGS_CHANNEL_KEY = "ctrl+n";
 
-/** The key that follows the newest records again. */
-export const LOGS_FOLLOW_KEY = "ctrl+g";
+/**
+ * The key that follows the newest records again.
+ *
+ * `ctrl+y` rather than `ctrl+g`: OpenCode v2's default keymap binds `ctrl+g` to
+ * `session.first` (navigate to first message) and consumes it before the plugin
+ * layer, while the host's default keybind table does not claim plain `ctrl+y`
+ * (its line-up binding is `ctrl+alt+y`).
+ */
+export const LOGS_FOLLOW_KEY = "ctrl+y";
 
 
 // ── Types ────────────────────────────────────────────────────────────────
