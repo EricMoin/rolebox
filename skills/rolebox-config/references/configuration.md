@@ -21,8 +21,11 @@ Each harness home has the same rolebox layout:
 | Antigravity | Non-blank `$ANTIGRAVITY_CONFIG_DIR`, otherwise `~/.gemini/config` |
 
 Leading/trailing whitespace in these home-directory environment variables is
-trimmed before use. Pi session reads resolve `<harness-home>/sessions`
-(so `$PI_CODING_AGENT_DIR/sessions` when set, otherwise `~/.pi/agent/sessions`).
+trimmed before use. Pi session reads resolve the active host session directory
+dynamically from the captured handler context (`ctx.sessionManager.getSessionDir()`,
+including a custom `--session-dir` or a directory whose JSONL files sit directly
+inside it), with legacy `ctx.sessionDir`/`pi.sessionDir` fallbacks and
+`<harness-home>/sessions` when the host exposes none.
 
 Pi also enforces these host-side limits:
 
@@ -37,10 +40,15 @@ Pi also enforces these host-side limits:
   skips them); a later role whose skill name collides with an earlier role's
   skill may not receive that directory while active. A role with two distinct
   skill names exposes both directories; each unique skill directory is returned
-  once. Pi emits `resources_discover` only on startup and reload, so `/role` or
-  `Ctrl+Shift+R` switching needs `/rolebox-reload` (top-level Pi only; uses the
-  host command-context `reload()` and reports an error through `ui.notify` when
-  unavailable or failed) or Pi's `/reload` to refresh role-scoped skills.
+  once. Pi emits `resources_discover` only on startup and reload; after a
+  successful user-initiated `/role` switch or clear (argument, selector, or
+  shortcut when the host context exposes `reload()`), rolebox invokes the host
+  command-context `reload()` last so role-scoped skills and prompts refresh
+  automatically. When `reload()` is unavailable or rejects, the switch still
+  succeeds and a concise `ui.notify`/log reminder says to run `/rolebox-reload`
+  or `/reload`; session-start restore and `defaultRole` activation never
+  auto-reload. `/rolebox-reload` remains the manual top-level command and
+  reports a missing or failed `reload()` through `ui.notify` without throwing.
   Reload emits `session_shutdown`/`session_start`/`resources_discover`; rolebox
   disposes its old runtime, reinitializes and restores the session's persisted
   role (including a persisted `defaultRole` activation) before rediscovery.
@@ -58,9 +66,26 @@ Pi also enforces these host-side limits:
   session directories.
 - Pi registers the shared six `loop_*` tools backed by its live LoopCoordinator;
   `|loop|` starts a loop through the shared chat-message logic and `/stop-loop`
-  cancels the active loop. `graph_wait` is registered from the Pi outcome
-  capability layer and observes the same outcome store as the other graph
-  tools. `dispatch_*` and `task_retry` stay withheld. Pi graph workers support
+  cancels the active loop. Top-level Pi roots its loop state at the workspace
+  (`<workspace>/.rolebox/state/loops-<hash>.json`); child and team-worker
+  processes use an isolated per-pid store and skip loading workspace loop state,
+  and loop listeners resubscribe only the current session on `session_start` and
+  `agent_settled`. `graph_wait` is registered from the Pi outcome capability
+  layer and observes the same outcome store as the other graph tools; an active
+  `graph_wait` or one that already returned a terminal (`complete`/`stopped`)
+  result suppresses the duplicate durable graph notification wake, while
+  non-terminal attention results, timed-out waits and aborted waits do not.
+  Declared-graph boot
+  recovery runs only on the first top-level `session_start` (not during
+  extension initialization), is skipped in child/team-worker/graph-worker
+  processes, and filters the shared workspace graph store to Pi-owned session
+  origins; graph notifications use the same ownership filter. `dispatch_*` and
+  `task_retry` stay withheld. Pi child model configs resolve configured models
+  against the captured host model registry (keeping resolvable `provider/id`
+  values unchanged), qualify bare ids with the host/default provider, and
+  otherwise fall back to the captured host model or `pi.getSettings()`
+  `defaultProvider`/`defaultModel` as a qualified `provider/id`, refreshing
+  configs on `session_start` and `model_select`. Pi graph workers support
   native, discover and code tool presentation: discovery activates described
   tools and brokers `graph_worker_tools(action: "call")`; code exposes
   `graph_worker_tools` and `graph_worker_code` and keeps granted native/proxy
@@ -128,7 +153,7 @@ Pi also enforces these host-side limits:
   mismatched active role are refused, and per-message model overrides are
   unsupported on Pi. See
   [Role teams](orchestration.md#role-teams-dsh-and-pi).
-- Pi active-role state is session-scoped (`sessionManager.getSessionId()`): `/role`, `Ctrl+Shift+R`, persisted `rolebox-active-role` restore, base-model snapshots, fork inheritance from `previousSessionFile`/previous entries and project `defaultRole` for `new`/`startup` sessions with no selection all operate per session. Explicit clears persist as the base agent and are never replaced by `defaultRole`. A `defaultRole` activation or fork-inherited selection is persisted as that session's own `rolebox-active-role` entry without announcing the switch, so reload/resume and later forks keep the role; restoring a session's own persisted entry does not re-persist. Fork inheritance requires the host-exposed parent file (with a persisted entry, or a header naming a live parent session with an in-memory selection) or explicit previous entries; an in-memory parent with no file or entries cannot be inherited. Child/graph-worker Pi processes (`ROLEBOX_ACTIVE_AGENT`) do not register the role switcher or `/rolebox-reload` and keep their seeded role fixed; their `resources_discover` resolves that seeded role/subagent id. Top-level Pi sessions register `/rolebox-reload` to run Pi's reload flow (dispose/reinitialize rolebox, restore the persisted role before `resources_discover`, refresh role-scoped skill paths); it notifies an error when the host lacks command-context `reload()` or the reload fails. Model-switch and base-model restore failures warn through `ui.notify` when UI exists and `log.warn` always, keep the current model, and remain non-throwing in non-UI/print/JSON modes. An explicit event/context `agent` field still overrides the session-scoped role in agent extraction, tool policies, memory/context identity and worker-channel calls.
+- Pi active-role state is session-scoped (`sessionManager.getSessionId()`): `/role`, `Ctrl+Shift+R`, persisted `rolebox-active-role` restore, base-model snapshots, fork inheritance from `previousSessionFile`/previous entries and project `defaultRole` for `new`/`startup` sessions with no selection all operate per session. Explicit clears persist as the base agent and are never replaced by `defaultRole`. A `defaultRole` activation or fork-inherited selection is persisted as that session's own `rolebox-active-role` entry without announcing the switch, so reload/resume and later forks keep the role; restoring a session's own persisted entry does not re-persist. Fork inheritance requires the host-exposed parent file (with a persisted entry, or a header naming a live parent session with an in-memory selection) or explicit previous entries; an in-memory parent with no file or entries cannot be inherited. Child/graph-worker Pi processes (`ROLEBOX_ACTIVE_AGENT`) do not register the role switcher or `/rolebox-reload` and keep their seeded role fixed; their `resources_discover` resolves that seeded role/subagent id. Top-level Pi sessions register `/rolebox-reload` to run Pi's reload flow (dispose/reinitialize rolebox, restore the persisted role before `resources_discover`, refresh role-scoped skill paths) and also invoke the host command-context `reload()` after a successful user-initiated role switch/clear when available (otherwise reminding the user to run `/rolebox-reload` or `/reload`; session-start restore and `defaultRole` activation never auto-reload). `/rolebox-reload` notifies an error when the host lacks command-context `reload()` or the reload fails. Model-switch and base-model restore failures warn through `ui.notify` when UI exists and `log.warn` always, keep the current model, and remain non-throwing in non-UI/print/JSON modes. An explicit event/context `agent` field still overrides the session-scoped role in agent extraction, tool policies, memory/context identity and worker-channel calls.
 
 The workspace's `rolebox/`, when present, replaces `<harness-home>/rolebox/` as
 the role discovery root. It does not relocate global skills, functions or
@@ -1171,7 +1196,7 @@ values fall back to the stated default unless noted.
 | `ROLEBOX_TERMINAL_BACKEND` | `auto` | Default backend preference for `interactive_terminal` sessions when an open request does not set `backend`: `auto` prefers node-pty and falls back to pipes if unavailable/spawn fails; `pty` requires node-pty and errors if unavailable/failing; `pipe` forces the pipe backend. Unrecognized values behave like `auto`. Read when a session opens. |
 | `ROLEBOX_HASHLINE_WIDTH` | auto (`2` for ≤1000 lines, `3` for ≤10000, `4` above) | `hashline_read`/`hashline_edit` anchor hash width; integer `2`–`8`. Invalid or out-of-range values are ignored in favor of auto width. Read process-wide at each width computation; re-read files after changing so anchors match. |
 | `ROLEBOX_CLIENT_TIMEOUT_MS` | `30000` | Shared default timeout (positive integer ms) for external client/session calls that use the timeout guard, including notification prompt delivery, copilot transcript reads, notification content and hook context. Invalid/non-positive falls back to 30000. Read once at module load; restart the host to change. |
-| `ROLEBOX_ENGINE_RECOVERY` | enabled | Pi extension boot sweep for declared graphs. Trimmed lowercase `off`, `0`, or `false` skips `recoverDeclaredGraphs`; any other value or unset keeps boot recovery enabled. Other hosts do not read this variable (DSH boot recovery is unconditional). |
+| `ROLEBOX_ENGINE_RECOVERY` | enabled | Pi declared-graph boot sweep, deferred to the first top-level `session_start` and filtered to Pi-owned session origins (skipped in child/team-worker/graph-worker processes). Trimmed lowercase `off`, `0`, or `false` skips `recoverDeclaredGraphs`; any other value or unset keeps boot recovery enabled. Other hosts do not read this variable (DSH boot recovery is unconditional). |
 | `ROLEBOX_DEBUG` | unset/off | A truthy value lowers the dispatch subsystem compatibility logger's own gate to debug (the platform level gate still applies, so set `ROLEBOX_LOG_LEVEL=debug` or `ROLEBOX_LOG_LEVEL_DISPATCH=debug` to actually write those debug records), and enables one-line stderr diagnostics from postinstall catch paths (also enabled by npm lifecycle `verbose`/`silly` log level). Read at process/module initialization. |
 | `ROLEBOX_REGISTRY_LIVE` | unset (skip) | Test-only opt-in, not runtime configuration: `ROLEBOX_REGISTRY_LIVE=1 npm test -- tests/cli/registry-client.test.ts` runs the live-network registry manifest test; any other value keeps it skipped. |
 

@@ -500,7 +500,13 @@ previous-turn transcript); synthetic user injections clear the captured prompt.
 Recall caches renders per session/prompt/role, excludes focus-owned entries,
 does not repeat an existing block heading, and honors role `memory.recall`,
 `recall_mode`, `max_inject` (0 hides recall) and `min_relevance`, plus the role
-`tools` map and registered-tool availability. Session focus reads the one
+`tools` map and registered-tool availability. Prompt extraction first honours
+the last labelled line, then a long prompt's final question paragraph, and
+otherwise (for prompts up to 400 characters) uses the last question-bearing
+sentence/clause (newlines and sentence/clause punctuation such as `。`, `！`,
+`；`, `:`, `：`, `?`, `？`), falling back to the whole prompt when the clause
+yields fewer than two usable terms; this keeps short Chinese instruction-plus-question prompts from spending
+the 24-term budget on instruction bigrams. Session focus reads the one
 agent-curated focus entry and detects a newer compaction from Pi `compaction`
 session entries or the `session_compact` event marker using timestamps only —
 compaction summary text is never copied, stored or rendered. Both blocks are
@@ -518,8 +524,24 @@ connection when available and still work when summary injection is disabled.
 
 Pi runtime notes: Pi registers the shared six-tool `loop_*` surface backed by
 its live LoopCoordinator and starts loops from `|loop|` through the shared
-chat-message logic; `/stop-loop` cancels the active loop, and `graph_wait`
-waits against the same outcome store as the other Pi graph tools. The Pi host
+chat-message logic; `/stop-loop` cancels the active loop. Top-level Pi roots its
+`LoopStore` at the workspace (`<workspace>/.rolebox/state/loops-<hash>.json`),
+child/team-worker processes use an isolated per-pid store and never load
+workspace loop state, and listeners are re-subscribed only for the current
+session on `session_start` and `agent_settled` instead of touching every stale
+loop. `graph_wait` waits against the same outcome store as the other Pi graph
+tools; an active `graph_wait` or one that already returned a terminal
+(`complete`/`stopped`) result suppresses the duplicate durable graph
+notification wake, while non-terminal attention results, timed-out waits and
+aborted waits do not, and a
+worker's subprocess failure diagnostics include the exit code/signal plus a
+bounded, sanitized stderr tail. Top-level Pi defers declared-graph boot
+recovery to the first top-level `session_start` (non-session CLI invocations do
+no recovery), skips recovery in child/team-worker/graph-worker processes, and
+filters recovery and graph notification capture/delivery to Pi-owned session
+ids collected from the active Pi session directory, workspace
+sidecars/native transcripts, team peer descriptors and the current session;
+DSH behavior is unchanged when no ownership filter is passed. The Pi host
 `tool_call` hook and tool interceptor enforce the acting top-level role's
 `tools:` map for every tool call, including Pi's built-in tools (`bash`,
 `read`, `write`, `edit`, `grep`, `find`, `ls`, ...) and rolebox-registered
@@ -562,8 +584,10 @@ assistant `message_start` events do not read/parse the transcript. Live and
 fallback paths share a timestamp + content-hash deduplication fingerprint, and
 `unsubscribe()` calls the host `pi.on` disposer. Pi subprocess failures, signal
 exits, cancellation and timeouts end with an error (`session.error` with raw
-type `process.exit`) instead of an empty successful completion; graph workers
-treat a truncated (`length`) response as failed. Pi continuation reuses the
+type `process.exit`, including the exit code/signal and a bounded sanitized
+stderr tail) instead of an empty successful completion; process failure logs
+and graph-worker observations include the same bounded stderr/exit diagnostics;
+graph workers treat a truncated (`length`) response as failed. Pi continuation reuses the
 native session file without re-embedding prior history. Sidecar state under
 `.rolebox/pi-sessions` lives in private directories/files (`0700`/`0600`),
 rejects symlinked or non-regular sidecar files along with symlinked sidecar
@@ -598,12 +622,24 @@ skills, and falls back to the deduplicated union of every registered
 role/subagent skill directory when no active role resolves (unrecorded session
 or explicit base-agent clear). Global skill-name deduplication keeps the first
 role/subagent occurrence, so a later role exposing the same skill name does not
-receive that directory while active. Pi discovers resources only at startup
-and reload, so after `/role` run `/rolebox-reload` (or Pi's `/reload`) to
-refresh role-scoped skills; reload emits `session_shutdown`/`session_start`/
+receive that directory while active. Pi discovers resources only at startup and
+reload. After a successful user-initiated `/role` switch or clear (command
+argument, selector, or shortcut when the host context exposes `reload()`),
+rolebox invokes the host command-context `reload()` last so role-scoped skills
+and prompts refresh automatically; when `reload()` is unavailable or rejects,
+the switch still succeeds and a concise `ui.notify`/log reminder says to run
+`/rolebox-reload` or `/reload`. Session-start restore and `defaultRole`
+activation never auto-reload. `/rolebox-reload` remains the manual top-level
+command and reports a missing or failed `reload()` through `ui.notify` without
+throwing into Pi. Reload emits `session_shutdown`/`session_start`/
 `resources_discover`, rolebox disposes and reinitializes its runtime, and the
 session's persisted role (including a persisted `defaultRole` activation) is
-restored before rediscovery. Clearing restores that session's pre-role base
+restored before rediscovery. Child model configs resolve configured models
+against the captured host model registry (keeping resolvable `provider/id`
+models unchanged) and otherwise fall back to the captured host model or
+`pi.getSettings()` `defaultProvider`/`defaultModel` as a qualified
+`provider/id`, re-registering configs on `session_start` and `model_select`.
+Clearing restores that session's pre-role base
 model, whose
 reference is kept across role switches and persisted with the active-role entry
 so it survives `/resume`; if a role model cannot be parsed/resolved, is absent

@@ -606,7 +606,7 @@ full scope notes):
 | `ROLEBOX_TERMINAL_BACKEND` | `auto` | Default interactive-terminal backend: `auto`, `pty`, or `pipe` (auto prefers node-pty and falls back to pipes). |
 | `ROLEBOX_HASHLINE_WIDTH` | auto (2/3/4) | Hash width 2–8 for hashline read/edit anchors; invalid values use automatic width by line count. |
 | `ROLEBOX_CLIENT_TIMEOUT_MS` | `30000` | Shared default deadline for guarded external client/session calls (read once at module load). |
-| `ROLEBOX_ENGINE_RECOVERY` | enabled | Pi boot sweep for declared graphs; trimmed lowercase `off`/`0`/`false` disables it. Other hosts do not read it. |
+| `ROLEBOX_ENGINE_RECOVERY` | enabled | Pi declared-graph boot sweep (deferred to the first top-level `session_start`, scoped to Pi-owned session origins, skipped in child processes); trimmed lowercase `off`/`0`/`false` disables it. Other hosts do not read it. |
 | `ROLEBOX_DEBUG` | unset | Lowers the dispatch compatibility logger's own gate to debug (the global/channel log-level gate still applies) and enables one-line postinstall stderr diagnostics (also npm verbose/silly level). |
 | `ROLEBOX_REGISTRY_LIVE` | unset | Test-only opt-in: `ROLEBOX_REGISTRY_LIVE=1 npm test -- tests/cli/registry-client.test.ts` runs the live-network registry test. |
 
