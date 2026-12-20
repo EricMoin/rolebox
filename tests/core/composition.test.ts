@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { hookState } from "../../src/hooks/state.ts";
-import { minimalCapabilities } from "../../src/platform/capabilities.ts";
+import { flushRoleboxStateSync } from "../../src/core/composition.ts";
+import { LoopStore } from "../../src/loop/loop-store.ts";
+import { normalizeWorkspaceDir } from "../../src/utils/state-paths.ts";
+import { fullCapabilities, minimalCapabilities } from "../../src/platform/capabilities.ts";
 import { createCompositionFixture } from "./composition-fixture.ts";
 
 interface PluginHandlerMap {
@@ -75,6 +78,53 @@ describe("createPluginHooks degraded capability composition", () => {
       expect(hookState.activeLoopManager).toBeUndefined();
       expect(hookState.loopManagerMap.has(fixture.dir)).toBe(false);
       expect(hookState.managerMap.has(fixture.dir)).toBe(false);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("keeps the flushed loop snapshot when the core disposes after the signal flush", async () => {
+    const fixture = await createCompositionFixture({
+      prefix: "rolebox-composition-loop-flush-",
+      config: { capabilities: fullCapabilities("test-host") },
+    });
+    try {
+      const hooks = fixture.hooks as unknown as PluginHandlerMap;
+      const manager = hookState.loopManagerMap.get(fixture.dir);
+      expect(manager).toBeDefined();
+      manager!.restoreState({
+        originSessionId: "ses_shutdown_active",
+        agent: "lead",
+        basePrompt: "keep this active loop",
+        mode: "inherit",
+        total: 5,
+        current: 1,
+        phase: "awaiting_worker",
+        activeWorkerTaskId: "bg_shutdown_active",
+        activeWorkerSessionId: "ses_shutdown_worker",
+        cancelRequested: false,
+        startedAt: 1000,
+        updatedAt: 2000,
+        roundStartedAt: 1500,
+        schemaVersion: 3,
+      });
+
+      // ProcessShutdownCoordinator.shutdown() ordering: flush first, then the
+      // registered PluginCore.dispose() -> LoopService.dispose() path.
+      flushRoleboxStateSync();
+      expect(hookState.loopManagerMap.has(fixture.dir)).toBe(false);
+      expect(hookState.loopStoreMap.has(fixture.dir)).toBe(false);
+      expect(hookState.activeLoopManager).toBeUndefined();
+      await hooks.dispose();
+
+      const loaded = new LoopStore(normalizeWorkspaceDir(fixture.dir)).load();
+      expect(loaded).not.toBeNull();
+      const preserved = loaded!.get("ses_shutdown_active");
+      expect(preserved).toBeDefined();
+      expect(preserved!.phase).toBe("awaiting_worker");
+      expect(preserved!.activeWorkerTaskId).toBe("bg_shutdown_active");
+      expect(preserved!.current).toBe(1);
+      expect(preserved!.total).toBe(5);
     } finally {
       await fixture.dispose();
     }

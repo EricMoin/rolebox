@@ -84,9 +84,11 @@ export let activeLoopManager = hookState.activeLoopManager;
  * on (opencode v2). It owns the store maps instead of exposing them.
  */
 export function flushRoleboxStateSync(): void {
-  for (const [dir, manager] of hookState.loopManagerMap) {
+  // Snapshot the entries because releasing each flushed pair mutates the maps.
+  for (const [dir, manager] of [...hookState.loopManagerMap]) {
+    const store = hookState.loopStoreMap.get(dir);
     try {
-      hookState.loopStoreMap.get(dir)?.saveSync(manager.getAllLoopStates());
+      store?.saveSync(manager.getAllLoopStates());
     } catch (err) {
       log.warn("flushRoleboxStateSync saveSync failed for directory", dir, err);
     }
@@ -94,6 +96,24 @@ export function flushRoleboxStateSync(): void {
       manager.dispose();
     } catch (err) {
       log.warn("flushRoleboxStateSync loop manager dispose failed", err);
+    }
+    try {
+      store?.dispose();
+    } catch (err) {
+      log.warn("flushRoleboxStateSync loop store dispose failed", err);
+    }
+    // Release ownership after saving and disposing the pair. A later
+    // LoopService.dispose must not save the cleared coordinator over this
+    // snapshot, and a re-init must build a fresh coordinator from disk.
+    if (hookState.loopManagerMap.get(dir) === manager) {
+      hookState.loopManagerMap.delete(dir);
+    }
+    if (store !== undefined && hookState.loopStoreMap.get(dir) === store) {
+      hookState.loopStoreMap.delete(dir);
+    }
+    if (hookState.activeLoopManager === manager) {
+      hookState.activeLoopManager = undefined;
+      activeLoopManager = undefined;
     }
   }
   for (const manager of hookState.managerMap.values()) {

@@ -198,8 +198,18 @@ export class LoopService implements PluginService {
   async dispose(): Promise<void> {
     const manager = this.loopManager;
     const store = this.loopStore;
+    // The published pair is owned only while hookState still points at it.
+    // flushRoleboxStateSync() saves the live snapshot, disposes the coordinator
+    // and releases that ownership; saving the now-empty coordinator afterwards
+    // would overwrite the flushed state.
+    const ownsPublishedPair =
+      this.rawDirectory !== undefined &&
+      manager !== undefined &&
+      store !== undefined &&
+      hookState.loopManagerMap.get(this.rawDirectory) === manager &&
+      hookState.loopStoreMap.get(this.rawDirectory) === store;
     try {
-      if (manager && store) {
+      if (manager && store && ownsPublishedPair) {
         store.saveSync(manager.getAllLoopStates());
       }
     } catch {

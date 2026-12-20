@@ -118,4 +118,4 @@ disable_functions:
 | `inherit` (default) | Round N+1 gets round N's summary prepended as seed context |
 | `fresh` | Each round starts with only the base task, no prior context |
 
-**Cancellation:** Any user message sent while a round is running cancels the loop immediately. System re-prompts (dispatch completion notifications, auto-continue signals) never cancel.
+**Cancellation:** Only an explicit `/stop-loop` command cancels a running loop. Ordinary user messages do not cancel it, and system re-prompts (dispatch completion notifications, auto-continue signals) never cancel.
