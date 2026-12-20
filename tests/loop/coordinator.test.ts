@@ -1096,6 +1096,38 @@ describe("LoopCoordinator", () => {
       expect(state.activeWorkerTaskId).toBe("task-1");
     });
 
+    it("reSubscribeListeners(sessionId) ignores other sessions' stale loops", async () => {
+      const { adapter, calls } = createFakeAdapter();
+      const c = new LoopCoordinator(adapter);
+      const template = {
+        agent: "test-agent",
+        basePrompt: "recover",
+        mode: "inherit" as const,
+        total: 3,
+        current: 1,
+        phase: "activating" as const,
+        cancelRequested: false,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+        roundStartedAt: Date.now(),
+        schemaVersion: 1,
+      };
+      c.restoreState({ ...template, originSessionId: "session-a" });
+      c.restoreState({ ...template, originSessionId: "session-b" });
+
+      await c.reSubscribeListeners("session-a");
+      expect(c.getLoopState("session-a")!.phase).toBe("awaiting_worker");
+      expect(c.getLoopState("session-b")!.phase).toBe("activating");
+      const dispatched = calls.filter((call) => call.method === "dispatchRound");
+      expect(dispatched).toHaveLength(1);
+      expect(
+        (dispatched[0]!.args[0] as { originSessionId: string }).originSessionId,
+      ).toBe("session-a");
+
+      await c.reSubscribeListeners();
+      expect(c.getLoopState("session-b")!.phase).toBe("awaiting_worker");
+    });
+
     it("reSubscribeListeners keeps an awaiting_approval worker subscribed instead of failing the round", async () => {
       const { adapter, calls } = createFakeAdapter();
       (adapter.getTaskStatus as any).mockResolvedValue("awaiting_approval");

@@ -720,10 +720,14 @@ export class LoopCoordinator {
    * Each transition runs inside the _advancing re-entrancy guard to stay
    * serialised with normal push-chain operations.
    */
-  async reSubscribeListeners(): Promise<void> {
+  async reSubscribeListeners(sessionId?: string): Promise<void> {
     const nonTerminal = this.getNonTerminalLoops();
+    const matching =
+      sessionId === undefined
+        ? nonTerminal
+        : nonTerminal.filter((loop) => loop.originSessionId === sessionId);
 
-    for (const loop of nonTerminal) {
+    for (const loop of matching) {
       const originSessionId = loop.originSessionId;
 
       // ── summarizing: advance the push chain ─────────────────────
