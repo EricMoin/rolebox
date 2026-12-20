@@ -66,7 +66,11 @@ import {
   terminateChildProcess,
 } from "./child-process-control.ts";
 export type { PiProcessAgentConfig } from "./process-session-types.ts";
-import { DEFAULT_PI_PROCESS_TIMEOUT_MS } from "./process-runner.ts";
+import {
+  DEFAULT_PI_PROCESS_TIMEOUT_MS,
+  appendPiProcessFailureDetail,
+  sanitizePiDiagnosticText,
+} from "./process-runner.ts";
 import { ACTIVITY_HEARTBEAT_INTERVAL_MS, handlePiJsonEvent } from "./process-events.ts";
 import {
   applyPiReplayTranscriptEvent,
@@ -424,11 +428,21 @@ export class PiProcessSessionAdapter implements ISessionClient {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log.error("prompt() — spawn failed", { id, error: msg });
+      const rawStderr = record.stderr;
+      const stderrTail = sanitizePiDiagnosticText(rawStderr);
       record.exitCode = 1;
+      record.signal = null;
       record.exited = true;
+      record.failure = { message: msg, exitCode: 1, signal: null, stderr: stderrTail };
       record.proc = null;
       record.resolve = null;
       record.reject = null;
+      record.stderr += `${record.stderr.length > 0 ? "\n" : ""}Spawn error: ${msg}`;
+      const diagnostic = appendPiProcessFailureDetail(msg, {
+        exitCode: 1,
+        signal: null,
+        stderr: rawStderr,
+      });
 
       // Emit a session.error so dispatchManager transitions to error state
       // immediately instead of waiting for the watchdog timeout.
@@ -436,7 +450,7 @@ export class PiProcessSessionAdapter implements ISessionClient {
         void this.eventBridge.emit({
           type: "session.error",
           rawType: "process.spawn_error",
-          properties: { sessionID: id, error: msg },
+          properties: { sessionID: id, error: diagnostic },
         }).catch((emitErr: unknown) => {
           this.log.debug("Failed to emit session.error for spawn failure", {
             id,
@@ -551,11 +565,20 @@ export class PiProcessSessionAdapter implements ISessionClient {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.log.error("promptSync() — failed", { id, error: msg });
+        const rawStderr = record.stderr;
         record.exitCode = 1;
+        record.signal = null;
         record.exited = true;
+        record.failure = {
+          message: msg,
+          exitCode: 1,
+          signal: null,
+          stderr: sanitizePiDiagnosticText(rawStderr),
+        };
         record.proc = null;
         record.resolve = null;
         record.reject = null;
+        record.stderr += `${record.stderr.length > 0 ? "\n" : ""}Spawn error: ${msg}`;
         return null;
       }
 
@@ -691,15 +714,29 @@ export class PiProcessSessionAdapter implements ISessionClient {
   observeGraphWorker(id: string): HostExecutionObservation {
     const record = this.processes.get(id);
     if (!record?.proc) return readPiGraphObservation(process.cwd(), id);
+    const failureReason = (base: string): string =>
+      appendPiProcessFailureDetail(base, {
+        exitCode: record.failure?.exitCode ?? record.exitCode,
+        signal: record.failure?.signal ?? record.signal ?? null,
+        stderr: record.failure?.stderr ?? record.stderr,
+      });
     const last = record.messages[record.messages.length - 1];
     const terminal = classifyPiGraphStopReason(last?.info.finish);
     if (last?.info.error || terminal?.kind === "failed") {
       return terminal?.kind === "failed"
-        ? terminal
-        : { kind: "failed", reason: "Pi reported an unsuccessful terminal response" };
+        ? { kind: "failed", reason: failureReason(terminal.reason) }
+        : {
+            kind: "failed",
+            reason: failureReason("Pi reported an unsuccessful terminal response"),
+          };
     }
     if (isFinalTurn(record.messages)) return { kind: "completed" };
-    if (record.exited) return { kind: "failed", reason: "Pi process exited without a successful final response" };
+    if (record.exited) {
+      return {
+        kind: "failed",
+        reason: failureReason("Pi process exited without a successful final response"),
+      };
+    }
     return { kind: "running" };
   }
 
@@ -832,11 +869,19 @@ export class PiProcessSessionAdapter implements ISessionClient {
         id,
         error: msg,
       });
+      const rawStderr = record.stderr;
       record.exitCode = 1;
+      record.signal = null;
       record.exited = true;
       record.proc = null;
       record.resolve = null;
       record.reject = null;
+      record.failure = {
+        message: msg,
+        exitCode: 1,
+        signal: null,
+        stderr: sanitizePiDiagnosticText(rawStderr),
+      };
       record.stderr += `\nSpawn error: ${msg}`;
       return null;
     }

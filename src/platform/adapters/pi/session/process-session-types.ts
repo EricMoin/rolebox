@@ -59,6 +59,13 @@ export interface ProcessRecord {
    * `exited` rather than `exitCode === null` to test whether the run finished.
    */
   exitCode: number | null;
+  /** Terminating signal when the process was signalled, else null/undefined. */
+  signal?: NodeJS.Signals | null;
+  /**
+   * Structured failure diagnostics captured by the runner before any failure
+   * text was appended to `stderr` (used by graph-worker observations).
+   */
+  failure?: PiProcessFailureInfo;
   /** True once the terminal exit/error path has finalized the run. Omitted on recovered records. */
   exited?: boolean;
   /** Bounded stderr output from the child process. */
@@ -93,6 +100,15 @@ export interface ProcessRecord {
    * their persisted shape.
    */
   abortRequested?: boolean;
+}
+
+/** Structured terminal-failure facts retained on a process record. */
+export interface PiProcessFailureInfo {
+  readonly message: string;
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  /** Bounded, sanitized tail of the child's raw stderr (without failure text). */
+  readonly stderr: string;
 }
 
 /**

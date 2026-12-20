@@ -504,6 +504,197 @@ describe("PiProcessSessionAdapter P2 lifecycle", () => {
     finishProc(second.proc, 0, null);
     expect(record.exited).toBe(true);
   });
+
+  it("includes bounded sanitized stderr and exit code in graph-worker observation, failure logs and session.error", async () => {
+    const events: Array<{
+      type: string;
+      rawType?: string;
+      properties?: Record<string, unknown>;
+    }> = [];
+    const adapter = new PiProcessSessionAdapter();
+    adapter.setEventBridge({
+      emit: (event: (typeof events)[number]) => {
+        events.push(event);
+        return Promise.resolve();
+      },
+    } as never);
+    const log = (adapter as unknown as {
+      log: { error: (...args: unknown[]) => void };
+    }).log;
+    const errorSpy = vi.spyOn(log, "error");
+    const info = await adapter.create({ directory: workspace });
+    const id = info!.id;
+    const run = adapter.promptSync(id, { parts: [{ type: "text", text: "fail" }] });
+    await waitForSpawned(1);
+    const proc = spawnedAt(0).proc;
+    proc.stderr.emit(
+      "data",
+      Buffer.from(
+        'Error: Model "missing-provider/absent-model" not found\nsecond line \u001b[31mcolored\u001b[0m\n',
+        "utf8",
+      ),
+    );
+    finishProc(proc, 7, null);
+    expect(await run).toBeNull();
+
+    const observation = adapter.observeGraphWorker(id);
+    expect(observation.kind).toBe("failed");
+    if (observation.kind === "failed") {
+      expect(observation.reason).toContain(
+        "Pi process exited without a successful final response",
+      );
+      expect(observation.reason).toContain("exit code 7");
+      expect(observation.reason).toContain(
+        'stderr: Error: Model "missing-provider/absent-model" not found second line colored',
+      );
+      expect(observation.reason).not.toContain("\n");
+      expect(observation.reason.match(/exit code 7/g)).toHaveLength(1);
+    }
+
+    const failureLog = errorSpy.mock.calls.find(([message]) => message === "Pi process failed");
+    expect(failureLog?.[1]).toMatchObject({
+      id,
+      exitCode: 7,
+      stderr: expect.stringContaining('Model "missing-provider/absent-model" not found'),
+      detail: expect.stringContaining("exit code 7"),
+    });
+    const errorEvent = events.find(
+      (event) => event.type === "session.error" && event.rawType === "process.exit",
+    );
+    expect(errorEvent?.properties?.error).toContain(
+      'Model "missing-provider/absent-model" not found',
+    );
+    expect(errorEvent?.properties?.error).toContain("code 7");
+
+    const record = (adapter as unknown as {
+      processes: Map<string, { stderr: string; failure?: { stderr: string } }>;
+    }).processes.get(id)!;
+    expect(record.stderr).toContain("exited with code 7");
+    expect(record.stderr.match(/exited with code 7/g)).toHaveLength(1);
+    expect(record.failure?.stderr).toContain('Model "missing-provider/absent-model" not found');
+    errorSpy.mockRestore();
+  });
+
+  it("caps long stderr tails in failure diagnostics and session.error", async () => {
+    const events: Array<{ type: string; properties?: Record<string, unknown> }> = [];
+    const adapter = new PiProcessSessionAdapter();
+    adapter.setEventBridge({
+      emit: (event: { type: string; properties?: Record<string, unknown> }) => {
+        events.push(event);
+        return Promise.resolve();
+      },
+    } as never);
+    const info = await adapter.create({ directory: workspace });
+    const id = info!.id;
+    const run = adapter.promptSync(id, { parts: [{ type: "text", text: "long" }] });
+    await waitForSpawned(1);
+    const proc = spawnedAt(0).proc;
+    proc.stderr.emit("data", Buffer.from(`${"X".repeat(4000)} TAIL_MARKER\n`, "utf8"));
+    finishProc(proc, 2, null);
+    expect(await run).toBeNull();
+    const observation = adapter.observeGraphWorker(id);
+    expect(observation.kind).toBe("failed");
+    if (observation.kind === "failed") {
+      expect(observation.reason).toContain("TAIL_MARKER");
+      expect(observation.reason).toContain("...");
+      expect(observation.reason.length).toBeLessThan(1_000);
+    }
+    const errorEvent = events.find((event) => event.type === "session.error");
+    expect(String(errorEvent?.properties?.error)).toContain("TAIL_MARKER");
+    expect(String(errorEvent?.properties?.error).length).toBeLessThan(1_100);
+  });
+
+  it("includes final exit signal and sanitized stderr in timeout diagnostics", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const events: Array<{
+      type: string;
+      rawType?: string;
+      properties?: Record<string, unknown>;
+    }> = [];
+    const adapter = new PiProcessSessionAdapter(undefined, undefined, {
+      processTimeoutMs: 25,
+      sigkillGraceMs: 10,
+    });
+    adapter.setEventBridge({
+      emit: (event: (typeof events)[number]) => {
+        events.push(event);
+        return Promise.resolve();
+      },
+    } as never);
+    const log = (adapter as unknown as {
+      log: { error: (...args: unknown[]) => void };
+    }).log;
+    const errorSpy = vi.spyOn(log, "error");
+    const info = await adapter.create({ directory: workspace });
+    const id = info!.id;
+    const run = adapter.promptSync(id, { parts: [{ type: "text", text: "slow" }] });
+    await waitForSpawned(1);
+    const proc = spawnedAt(0).proc;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    proc.stderr.emit(
+      "data",
+      Buffer.from(
+        'Error: Model "missing-provider/absent-model" not found\n',
+        "utf8",
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(25);
+    expect(await run).toBeNull();
+    await vi.advanceTimersByTimeAsync(10);
+    procClose(proc, null, "SIGKILL");
+
+    const observation = adapter.observeGraphWorker(id);
+    expect(observation.kind).toBe("failed");
+    if (observation.kind === "failed") {
+      expect(observation.reason).toContain("signal SIGKILL");
+      expect(observation.reason).toContain(
+        'Model "missing-provider/absent-model" not found',
+      );
+      expect(observation.reason.match(/signal SIGKILL/g)).toHaveLength(1);
+    }
+    const failureLog = errorSpy.mock.calls.find(([message]) => message === "Pi process failed");
+    expect(failureLog?.[1]).toMatchObject({
+      id,
+      reason: "timeout",
+      signal: "SIGKILL",
+      stderr: expect.stringContaining('Model "missing-provider/absent-model" not found'),
+      detail: expect.stringContaining("signal SIGKILL"),
+    });
+    const errorEvent = events.find(
+      (event) => event.type === "session.error" && event.rawType === "process.exit",
+    );
+    expect(errorEvent?.properties?.error).toContain("timed out after 25ms");
+    expect(errorEvent?.properties?.error).toContain("signal SIGKILL");
+    expect(errorEvent?.properties?.error).toContain(
+      'Model "missing-provider/absent-model" not found',
+    );
+    errorSpy.mockRestore();
+    vi.useRealTimers();
+  });
+
+  it("includes exit-code diagnostics in session.error for spawn failures", async () => {
+    const events: Array<{ type: string; rawType?: string; properties?: Record<string, unknown> }> = [];
+    const adapter = new PiProcessSessionAdapter();
+    adapter.setEventBridge({
+      emit: (event: (typeof events)[number]) => {
+        events.push(event);
+        return Promise.resolve();
+      },
+    } as never);
+    adapter.setGraphWorkerChannel(() => {
+      throw new Error("grant failed before spawn");
+    });
+    const info = await adapter.create({ directory: workspace });
+    const result = await adapter.runGraphWorker(() =>
+      adapter.prompt(info!.id, { parts: [{ type: "text", text: "never" }] }),
+    );
+    expect(result).toBeNull();
+    const spawnError = events.find(
+      (event) => event.type === "session.error" && event.rawType === "process.spawn_error",
+    );
+    expect(spawnError?.properties?.error).toContain("grant failed before spawn");
+    expect(spawnError?.properties?.error).toContain("exit code 1");
+  });
 });
 
 function procClose(

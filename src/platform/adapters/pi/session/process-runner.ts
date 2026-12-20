@@ -28,6 +28,71 @@ export const DEFAULT_PI_PROCESS_TIMEOUT_MS = 600_000;
 export const MAX_PI_STDERR_CHARS = 64 * 1024;
 /** Upper bound on one unterminated stdout line before it is discarded. */
 export const MAX_PI_STDOUT_LINE_CHARS = 8 * 1024 * 1024;
+/** Upper bound on one sanitized failure diagnostic tail. */
+export const MAX_PI_FAILURE_DETAIL_CHARS = 800;
+
+/**
+ * Sanitize and bound a failure detail snippet: strip ANSI escapes, collapse
+ * newlines/whitespace to single spaces and keep the tail when too long (child
+ * errors such as model-not-found appear at the end of stderr).
+ */
+export function sanitizePiDiagnosticText(
+  text: string,
+  maxChars: number = MAX_PI_FAILURE_DETAIL_CHARS,
+): string {
+  if (maxChars <= 0) return "";
+  const withoutAnsi = text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+  const collapsed = withoutAnsi.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxChars) return collapsed;
+  if (maxChars <= 3) return collapsed.slice(-maxChars);
+  return "..." + collapsed.slice(-(maxChars - 3));
+}
+
+export interface PiProcessFailureDetailOptions {
+  readonly exitCode?: number | null;
+  readonly signal?: NodeJS.Signals | string | null;
+  readonly stderr?: string;
+  readonly maxChars?: number;
+  /** Base failure message; exit-code/signal that it already names are not repeated. */
+  readonly message?: string;
+}
+
+/** Build a bounded `exit code/signal; stderr: ...` diagnostic suffix. */
+export function formatPiProcessFailureDetail(
+  options: PiProcessFailureDetailOptions,
+): string {
+  const message = options.message ?? "";
+  const parts: string[] = [];
+  if (
+    typeof options.exitCode === "number" &&
+    options.exitCode !== 0
+  ) {
+    parts.push(`exit code ${options.exitCode}`);
+  }
+  if (
+    typeof options.signal === "string" &&
+    options.signal.length > 0 &&
+    !message.includes(options.signal)
+  ) {
+    parts.push(`signal ${options.signal}`);
+  }
+  const stderr = sanitizePiDiagnosticText(
+    options.stderr ?? "",
+    options.maxChars ?? MAX_PI_FAILURE_DETAIL_CHARS,
+  );
+  if (stderr.length > 0) parts.push(`stderr: ${stderr}`);
+  return parts.join("; ");
+}
+
+/** Append bounded diagnostics to a failure message without repeating it. */
+export function appendPiProcessFailureDetail(
+  message: string,
+  options: Omit<PiProcessFailureDetailOptions, "message">,
+): string {
+  const detail = formatPiProcessFailureDetail({ ...options, message });
+  if (detail.length === 0) return message;
+  return `${message} (${detail})`;
+}
 
 export type PiProcessFailureReason =
   | "nonzero-exit"
@@ -84,7 +149,16 @@ function classifyExitFailure(
   signal: NodeJS.Signals | null,
   abortRequested: boolean,
 ): PiProcessFailureError | null {
-  if (timedOut) return timedOut;
+  if (timedOut) {
+    // The timeout was detected while the child was still alive, so its failure
+    // carried null exit code/signal. Rebuild it with the FINAL close values so
+    // record.failure, the failure log and session.error name how the child
+    // actually ended while keeping the timeout message.
+    return new PiProcessFailureError(timedOut.reason, timedOut.message, {
+      exitCode: code ?? timedOut.exitCode,
+      signal: signal ?? timedOut.signal,
+    });
+  }
   if (abortRequested) {
     return new PiProcessFailureError("aborted", "Pi process was aborted", {
       exitCode: code,
@@ -405,6 +479,7 @@ export async function launchPiProcess(input: LaunchPiProcessInput): Promise<void
     const exitCode = code ?? proc.exitCode ?? null;
     const exitSignal = signal ?? proc.signalCode ?? null;
     record.exitCode = exitCode;
+    record.signal = exitSignal;
     record.exited = true;
     log.debug("Pi process exited", { id, runId, code: exitCode, signal: exitSignal });
 
@@ -438,7 +513,20 @@ export async function launchPiProcess(input: LaunchPiProcessInput): Promise<void
     const bridge = eventBridgeOf();
 
     if (failure) {
+      const rawStderr = record.stderr;
+      const stderrTail = sanitizePiDiagnosticText(rawStderr);
+      record.failure = {
+        message: failure.message,
+        exitCode: failure.exitCode,
+        signal: failure.signal,
+        stderr: stderrTail,
+      };
       record.stderr += `${record.stderr.length > 0 ? "\n" : ""}${failure.message}`;
+      const diagnostic = appendPiProcessFailureDetail(failure.message, {
+        exitCode: failure.exitCode,
+        signal: failure.signal,
+        stderr: rawStderr,
+      });
       log.error("Pi process failed", {
         id,
         runId,
@@ -446,6 +534,8 @@ export async function launchPiProcess(input: LaunchPiProcessInput): Promise<void
         exitCode: failure.exitCode,
         signal: failure.signal,
         error: failure.message,
+        detail: diagnostic,
+        stderr: stderrTail,
       });
       settlePendingFailure(failure);
       record.idleEmitted = true;
@@ -453,7 +543,7 @@ export async function launchPiProcess(input: LaunchPiProcessInput): Promise<void
         void bridge.emit({
           type: "session.error",
           rawType: "process.exit",
-          properties: { sessionID: id, error: failure.message },
+          properties: { sessionID: id, error: diagnostic },
         }).catch((err: unknown) => {
           log.debug("Failed to emit session.error for process failure", {
             id,
@@ -498,10 +588,31 @@ export async function launchPiProcess(input: LaunchPiProcessInput): Promise<void
     }
     flushStdout();
     // A spawn/stream error is terminal even when Node does not emit `exit`.
+    const rawStderr = record.stderr;
+    const stderrTail = sanitizePiDiagnosticText(rawStderr);
     record.exitCode = 1;
+    record.signal = null;
     record.exited = true;
+    record.failure = {
+      message: err.message,
+      exitCode: 1,
+      signal: null,
+      stderr: stderrTail,
+    };
     record.stderr += `\nProcess error: ${err.message}`;
-    log.error("Pi process error", { id, runId, error: err.message });
+    const diagnostic = appendPiProcessFailureDetail(err.message, {
+      exitCode: 1,
+      signal: null,
+      stderr: rawStderr,
+    });
+    log.error("Pi process error", {
+      id,
+      runId,
+      error: err.message,
+      exitCode: 1,
+      detail: diagnostic,
+      stderr: stderrTail,
+    });
 
     // Drop the temp directory: no exit handler will run for a failed spawn.
     void cleanupTempDir(tmpDir);
@@ -519,7 +630,7 @@ export async function launchPiProcess(input: LaunchPiProcessInput): Promise<void
       void bridge.emit({
         type: "session.error",
         rawType: "process.error",
-        properties: { sessionID: id, error: err.message },
+        properties: { sessionID: id, error: diagnostic },
       }).catch((emitErr: unknown) => {
         log.debug("Failed to emit session.error for process error", {
           id,
