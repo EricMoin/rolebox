@@ -74,13 +74,50 @@ export class GraphNotifications {
     return this.store.transaction(work, "immediate");
   }
 
+  private isOwnedSession(sessionId: string): boolean {
+    if (this.options.isOwnedSession !== undefined) {
+      try {
+        return this.options.isOwnedSession(sessionId);
+      } catch {
+        return false;
+      }
+    }
+    const owned = this.options.ownedSessionIds ?? this.options.sessionIds;
+    if (owned === undefined) return true;
+    try {
+      const set = typeof owned === "function" ? owned() : owned;
+      return set.has(sessionId);
+    } catch {
+      return false;
+    }
+  }
+
+  private hasOwnershipFilter(): boolean {
+    return this.options.isOwnedSession !== undefined ||
+      this.options.ownedSessionIds !== undefined ||
+      this.options.sessionIds !== undefined;
+  }
+
+  /** Whether an effect's graph belongs to this host's configured session scope. */
+  private isOwnedGraph(graphId: string): boolean {
+    if (!this.hasOwnershipFilter()) return true;
+    const origin = this.store.readInvocationOrigin(graphId);
+    return origin !== undefined && this.isOwnedSession(origin.sessionId);
+  }
+
   private capture(graphIds: readonly string[], listedOrigins = false): boolean {
     let captured = false;
     for (const graphId of graphIds) {
-      if (this.store.readDefinition(graphId) === undefined) continue;
+      // OWNERSHIP IS DECIDED BEFORE READING THE DEFINITION OR THE RUN VIEW:
+      // a foreign graph is not this host's to inspect, capture or wake for.
       const origin = this.store.readInvocationOrigin(graphId);
       if (origin === undefined) {
-        if (!listedOrigins) continue;
+        if (this.hasOwnershipFilter() || !listedOrigins) continue;
+      } else if (!this.isOwnedSession(origin.sessionId)) {
+        continue;
+      }
+      if (this.store.readDefinition(graphId) === undefined) continue;
+      if (origin === undefined) {
         // BOTH READS RUN ON ONE SYNCHRONOUS CONNECTION, so a listed graph id with
         // no origin row means the store answered inconsistently. `{ ...origin }`
         // would spread `undefined` — legal JavaScript — and persist a durable
@@ -139,6 +176,8 @@ export class GraphNotifications {
     if (version === this.capturedExternalVersion) return;
     for (const graphId of this.store.invocationOriginGraphIds()) {
       if (this.closed) return;
+      // Skip foreign graph ids before opening a write transaction for capture.
+      if (!this.isOwnedGraph(graphId)) continue;
       this.write(() => this.capture([graphId], true));
       await new Promise<void>(resolve => setImmediate(resolve));
     }
@@ -188,6 +227,10 @@ export class GraphNotifications {
       if (this.closed) return;
       for (const effect of this.store.readPendingNotificationEffects(EFFECT_KIND)) {
         if (this.closed) return;
+        // OWNERSHIP IS CHECKED FROM THE EFFECT'S GRAPH ORIGIN BEFORE READING,
+        // DECODING OR REFUSING ITS PAYLOAD: a foreign malformed row must stay
+        // untouched and pending, not be completed by this host.
+        if (!this.isOwnedGraph(effect.graphId)) continue;
         const previous = effect.payload;
         if (previous === undefined) {
           this.refuseEffect(effect, "the payload column is not the TEXT this format writes");
@@ -198,6 +241,7 @@ export class GraphNotifications {
           this.refuseEffect(effect, "the payload is not the delivery envelope this build writes");
           continue;
         }
+        if (!this.isOwnedSession(delivery.notification.sessionId)) continue;
         if (delivery.retryAt > this.now() || (delivery.leaseUntil ?? 0) > this.now()) continue;
         const claimed: Delivery = { ...delivery, owner: this.owner, leaseUntil: this.now() + LEASE_MS };
         let payload = JSON.stringify(claimed);
@@ -304,5 +348,12 @@ export class GraphNotifications {
     for (const renew of this.renewTimers) clearInterval(renew);
     this.renewTimers.clear();
     this.store.close();
+  }
+
+  /** Re-scan the store (e.g. after an ownership scope refresh on session_start). */
+  refresh(): void {
+    if (this.closed) return;
+    this.capturedExternalVersion = undefined;
+    this.schedule();
   }
 }

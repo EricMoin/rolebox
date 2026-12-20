@@ -273,6 +273,15 @@ export interface OutcomeHostOptions {
   readonly cancelExecution?: OutcomeExecutionCancellation;
 }
 
+/** Optional filters for the boot recovery sweep. */
+export interface OutcomeHostRecoveryOptions {
+  /**
+   * When provided, only graphs whose recorded invocation origin belongs to
+   * this session-id set are recovered. Omitted keeps the unfiltered sweep.
+   */
+  readonly sessionIds?: ReadonlySet<string>;
+}
+
 /**
  * What the platform can say about one CONFIRMED execution.
  *
@@ -744,4 +753,3 @@ export type PreparedCancelDelivery =
     readonly step: OutcomeCancelRequestStep;
     readonly port: OutcomeExecutionCancellation;
   };
-

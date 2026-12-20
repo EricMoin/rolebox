@@ -122,6 +122,7 @@ import type {
   OutcomeHostExpiredApproval,
   OutcomeHostInvocation,
   OutcomeHostOptions,
+  OutcomeHostRecoveryOptions,
   OutcomeHostRecoveryReport,
   OutcomeHostUnwatchedExecution,
   OutcomeHostWatchOptions,
@@ -148,6 +149,7 @@ export type {
   OutcomeCancelDeliveryOptions,
   OutcomeHostExpiredApproval,
   OutcomeHostRecoveryReport,
+  OutcomeHostRecoveryOptions,
 } from "./outcome-host-types.ts";
 
 import {
@@ -907,13 +909,21 @@ export class OutcomeHost {
    */
   sweepApprovalDeadlines(
     at: number = this.clock(),
+    options?: OutcomeHostRecoveryOptions,
   ): readonly OutcomeHostExpiredApproval[] {
     this.assertOpen();
     return sweepApprovalDeadlinesOf({
       storeRoot: this.storeRoot,
       sharedStore: this.sharedStore,
       at,
-      inventory: () => this.declaredGraphInventory(),
+      inventory: () => {
+        const inventory = this.declaredGraphInventory();
+        if (options?.sessionIds === undefined) return inventory;
+        return {
+          ...inventory,
+          graphIds: this.filterRecoveryInventory(inventory.graphIds, options),
+        };
+      },
     });
   }
 
@@ -926,7 +936,9 @@ export class OutcomeHost {
    * A graph this host cannot open is reported, never rewritten; the
    * sweep never throws.
    */
-  async recoverDeclaredGraphs(): Promise<OutcomeHostRecoveryReport> {
+  async recoverDeclaredGraphs(
+    options?: OutcomeHostRecoveryOptions,
+  ): Promise<OutcomeHostRecoveryReport> {
     this.assertOpen();
     // THE APPROVAL DEADLINES ARE DRIVEN BEFORE ANY GRAPH IS TOUCHED.
     // A request whose deadline passed while this process was not running is a
@@ -936,10 +948,11 @@ export class OutcomeHost {
     // untouched, so a boot that finds nothing to do writes nothing. BOTH the
     // deadline sweep and the inventory read are failure-isolated before the
     // per-graph loop: a local store error must not abort the boot sweep.
-    const expiredReports = this.readApprovalDeadlinesBeforeRecovery();
+    const expiredReports = this.readApprovalDeadlinesBeforeRecovery(options);
     const inventory = this.readRecoveryInventory();
     const accumulator = createRecoveryReportAccumulator();
-    for (const graphId of inventory.graphIds) {
+    const graphIds = this.filterRecoveryInventory(inventory.graphIds, options);
+    for (const graphId of graphIds) {
       await new Promise<void>(resolve => setImmediate(resolve));
       await this.recoverOneDeclaredGraph(graphId, accumulator);
     }
@@ -951,10 +964,28 @@ export class OutcomeHost {
     return accumulator.report(expiredReports, inventory.blocked);
   }
 
-  private readApprovalDeadlinesBeforeRecovery(): readonly string[] {
+  private filterRecoveryInventory(
+    graphIds: readonly string[],
+    options: OutcomeHostRecoveryOptions | undefined,
+  ): readonly string[] {
+    const sessionIds = options?.sessionIds;
+    if (sessionIds === undefined) return graphIds;
+    return graphIds.filter((graphId) => {
+      try {
+        const origin = this.origins.get(graphId);
+        return origin !== undefined && sessionIds.has(origin.sessionId);
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  private readApprovalDeadlinesBeforeRecovery(
+    options?: OutcomeHostRecoveryOptions,
+  ): readonly string[] {
     let expiredApprovals: readonly OutcomeHostExpiredApproval[] = [];
     try {
-      expiredApprovals = this.sweepApprovalDeadlines();
+      expiredApprovals = this.sweepApprovalDeadlines(this.clock(), options);
     } catch (error) {
       log.warn("outcome-host: approval deadline sweep failed before recovery", {
         failure: errorText(error),

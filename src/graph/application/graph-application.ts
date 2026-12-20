@@ -31,6 +31,10 @@ function installGraphApplicationLogging(): void {
 export interface GraphApplicationOptions extends Omit<OutcomeHostOptions, "validators" | "completionPolicies"> {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly notifications?: GraphNotificationOptions;
+  /** Optional graph ownership filter forwarded to GraphNotifications. */
+  readonly ownedSessionIds?: ReadonlySet<string> | (() => ReadonlySet<string>);
+  readonly sessionIds?: ReadonlySet<string> | (() => ReadonlySet<string>);
+  readonly isOwnedSession?: (sessionId: string) => boolean;
 }
 
 /** Owns the capabilities and storage boundary shared by all graph entry points. */
@@ -72,7 +76,18 @@ export class GraphApplication {
       notifications =
         options.notifications === undefined
           ? undefined
-          : new GraphNotifications(options.storeRoot, options.notifications);
+          : new GraphNotifications(options.storeRoot, {
+              ...options.notifications,
+              ...(options.notifications.ownedSessionIds === undefined && options.ownedSessionIds !== undefined
+                ? { ownedSessionIds: options.ownedSessionIds }
+                : {}),
+              ...(options.notifications.ownedSessionIds === undefined && options.notifications.sessionIds === undefined && options.sessionIds !== undefined
+                ? { sessionIds: options.sessionIds }
+                : {}),
+              ...(options.notifications.isOwnedSession === undefined && options.isOwnedSession !== undefined
+                ? { isOwnedSession: options.isOwnedSession }
+                : {}),
+            });
       this.notifications = notifications;
     } catch (error) {
       // HALF-BUILT APPLICATIONS MUST NOT LEAK THE OPENED HOST (TC-P2-3): close
