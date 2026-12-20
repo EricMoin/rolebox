@@ -490,4 +490,21 @@ describe("Pi turn recall", () => {
     expect(beforeEntry?.updated_at).toBe(afterEntry?.updated_at);
     expect(beforeEntry?.access_count).toBe(afterEntry?.access_count);
   });
+
+  it("recalls a Chinese entity from a short multi-line instruction ending with a question", () => {
+    const f = fixture();
+    f.setActive(SESSION, "role-a");
+    const id = seed({
+      title: "项目代号记录",
+      content: "项目代号是 BlueFin-7，用于部署核对。",
+    });
+    f.runtime.noteEvent(
+      SESSION,
+      userMessageStart("不要调用任何工具，也不要读取任何文件。\n项目代号是什么？", 321),
+    );
+    const rendered = f.render();
+    expect(rendered).toContain("## Relevant memory");
+    expect(rendered).toContain(id);
+    expect(rendered).toContain("BlueFin-7");
+  });
 });

@@ -193,6 +193,35 @@ describe("memoryPromptQueryText", () => {
     expect(memoryPromptQueryText("  deployment migration  ")).toBe("deployment migration");
     expect(memoryPromptQueryText("   ")).toBe("");
   });
+
+  it("extracts the last question-bearing sentence/clause from a short Chinese prompt", () => {
+    const prompt = "不要调用任何工具，也不要读取任何文件。\n项目代号是什么？";
+    expect(memoryPromptQueryText(prompt)).toBe("项目代号是什么？");
+    const terms = memoryPromptTerms(prompt);
+    expect(terms).toEqual(expect.arrayContaining(["项目", "目代", "代号"]));
+    expect(terms).not.toContain("调用");
+  });
+
+  it("extracts a Chinese question clause after sentence/colon punctuation", () => {
+    expect(memoryPromptQueryText("先阅读上下文。项目代号是什么？请只回答代号。")).toBe(
+      "项目代号是什么？",
+    );
+    expect(memoryPromptQueryText("要求如下：不要调用工具：项目代号是什么？")).toBe(
+      "项目代号是什么？",
+    );
+    expect(memoryPromptQueryText("说明：项目代号是什么？")).toBe("项目代号是什么？");
+  });
+
+  it("extracts a short English question sentence after an instruction line", () => {
+    expect(
+      memoryPromptQueryText("Do not use any tools.\nWhat is the deployment code?"),
+    ).toBe("What is the deployment code?");
+  });
+
+  it("falls back to the whole prompt when the extracted clause yields fewer than two terms", () => {
+    expect(memoryPromptQueryText("Explain please: why?")).toBe("Explain please: why?");
+    expect(memoryPromptQueryText("Please answer: ok?")).toBe("Please answer: ok?");
+  });
 });
 
 describe("memoryPromptTerms", () => {

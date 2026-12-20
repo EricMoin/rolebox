@@ -45,6 +45,9 @@ const LONG_PROMPT_CHARS = 400;
 /** A question mark marking the prompt's final paragraph as the task. */
 const QUESTION_MARK = /[?？]/;
 
+/** Sentence/clause boundaries used to isolate the last question-bearing unit. */
+const PROMPT_SEGMENT_BOUNDARY = /(?<=[\n。！？；：!?;，,:])|(?<=\.)(?=\s|$)/u;
+
 /**
  * English function words that carry no retrieval signal in a prompt.
  *
@@ -124,7 +127,12 @@ export function memorySearchQuery(query: string): string {
  * 2. Otherwise, for a long prompt (more than 400 characters) whose last
  *    non-empty blank-line-separated paragraph contains `?` or `？`, that
  *    final paragraph wins.
- * 3. Otherwise the whole prompt is used.
+ * 3. Otherwise, for a short prompt (at most 400 characters), the last
+ *    question-bearing sentence/clause (split on newlines and sentence/clause
+ *    punctuation such as `。`, `！`, `；`, `:`, `：`, `?`, `？`) wins when it
+ *    yields at least two usable terms; a weaker candidate falls back to the
+ *    whole prompt.
+ * 4. Otherwise the whole prompt is used.
  *
  * The result is trimmed, so a whitespace-only prompt yields `''`.
  *
@@ -144,7 +152,26 @@ export function memoryPromptQueryText(text: string): string {
     const last = paragraphs[paragraphs.length - 1];
     if (last !== undefined && QUESTION_MARK.test(last)) return last.trim();
   }
+  if (trimmed.length <= LONG_PROMPT_CHARS) {
+    const questionClause = lastQuestionClause(trimmed);
+    if (questionClause !== undefined && questionClause !== trimmed) {
+      if (promptUsableTerms(questionClause).length >= 2) return questionClause;
+      return trimmed;
+    }
+  }
   return trimmed;
+}
+
+/** The last sentence/clause containing `?` or `？`, or undefined. */
+function lastQuestionClause(text: string): string | undefined {
+  const segments = text
+    .split(PROMPT_SEGMENT_BOUNDARY)
+    .map(segment => segment.trim())
+    .filter(segment => segment.length > 0);
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    if (QUESTION_MARK.test(segments[index]!)) return segments[index];
+  }
+  return undefined;
 }
 
 /**
@@ -163,7 +190,12 @@ export function memoryPromptQueryText(text: string): string {
  * @returns The deduped terms, Han terms first.
  */
 export function memoryPromptTerms(text: string): string[] {
-  const { han, latin } = tokenTerms(memoryPromptQueryText(text));
+  return promptUsableTerms(memoryPromptQueryText(text));
+}
+
+/** Tokenize prompt text into usable retrieval terms (Han terms first). */
+function promptUsableTerms(text: string): string[] {
+  const { han, latin } = tokenTerms(text);
   const terms = [...han];
   for (const token of latin) {
     if (token.length < 2) continue;
