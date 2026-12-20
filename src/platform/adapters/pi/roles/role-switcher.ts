@@ -388,6 +388,73 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
     }
   }
 
+  /** Capture UI notify targets before any async host reload. */
+  function captureNotifyTargets(
+    ctx: unknown,
+  ): Array<(message: string, type?: "info" | "warning" | "error") => void> {
+    const targets: Array<{
+      context: PiExtensionContext;
+      notify: (message: string, type?: "info" | "warning" | "error") => void;
+    }> = [];
+    try {
+      for (const context of uiContexts(ctx)) {
+        if (context.hasUI === false) continue;
+        const notify = context.ui?.notify;
+        if (typeof notify === "function" && context.ui !== undefined) {
+          targets.push({ context, notify: notify.bind(context.ui) });
+        }
+      }
+    } catch (err) {
+      log.debug("role switch reminder notification lookup failed", {
+        error: formatError(err),
+      });
+    }
+    return targets.map(({ notify }) => (message, type) => {
+      try {
+        notify(message, type ?? "info");
+      } catch (err) {
+        log.debug("role switch reminder notification failed", {
+          error: formatError(err),
+        });
+      }
+    });
+  }
+
+  /**
+   * Refresh Pi's role-scoped resources after a user-initiated role switch.
+   *
+   * The host command-context `reload()` is invoked last and nothing after the
+   * await touches `ctx` or `pi` (reload disposes this runtime). When the host
+   * lacks `reload()` (or it rejects), the switch still succeeds and a concise
+   * manual-reload reminder is logged/notified.
+   */
+  async function requestResourceRefresh(ctx: unknown): Promise<void> {
+    const notifiers = captureNotifyTargets(ctx);
+    const notify = (message: string, type: "info" | "warning" = "info"): void => {
+      for (const target of notifiers) target(message, type);
+    };
+    const reload = extensionField(ctx, "reload");
+    if (typeof reload === "function") {
+      log.info("Role switch: requesting Pi host reload to refresh role-scoped resources");
+      try {
+        await (reload as (this: unknown) => Promise<void> | void).call(ctx);
+      } catch (err) {
+        log.warn("Role switch: Pi host reload failed", { error: formatError(err) });
+        notify(
+          "Rolebox: automatic reload failed — run /rolebox-reload or /reload to refresh role-scoped skills.",
+          "warning",
+        );
+      }
+      return;
+    }
+    log.info(
+      "Role switch: host command context has no reload() — run /rolebox-reload or /reload to refresh role-scoped skills",
+    );
+    notify(
+      "Rolebox: run /rolebox-reload or /reload to refresh role-scoped skills for the new role.",
+    );
+  }
+
   /** Remember the base model before the first role switch in a session. */
   function captureBaseModel(ctx: unknown, key: string): void {
     if (baseModels.has(key)) return;
@@ -534,12 +601,15 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
       persist?: boolean;
       announce?: boolean;
       captureBase?: boolean;
+      /** Invoke host reload/reminder after a user-initiated switch (default true). */
+      refresh?: boolean;
     } = {},
   ): Promise<boolean> {
     const sessionId = opts.sessionId;
     const key = keyOf(sessionId);
     const doPersist = opts.persist ?? true;
     const announce = opts.announce ?? true;
+    const doRefresh = opts.refresh ?? true;
 
     if (id === null) {
       await restoreBaseModel(ctx, key);
@@ -550,6 +620,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
       if (announce && context?.hasUI) {
         context.ui?.notify?.("Role cleared — using base agent", "info");
       }
+      if (doRefresh) await requestResourceRefresh(ctx);
       return true;
     }
 
@@ -572,6 +643,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
       context.ui?.notify?.(`Switched to ${role.name} (${role.id})`, "info");
     }
     log.info("Active role switched", { role: role.id, model: role.model, ...(sessionId ? { sessionId } : {}) });
+    if (doRefresh) await requestResourceRefresh(ctx);
     return true;
   }
 
@@ -627,6 +699,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
       persist: shouldPersist,
       announce: false,
       captureBase: false,
+      refresh: false,
     });
     if (restored) {
       log.info(
@@ -824,6 +897,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
           persist: true,
           announce: false,
           captureBase: true,
+          refresh: false,
         });
         if (applied) {
           log.info("Activated default role for new session", {
