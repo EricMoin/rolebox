@@ -3,7 +3,8 @@
  * Fixtures and lifecycle are shared from `./graph-host-fixtures.ts`.
  */
 
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
 import { getDataDir } from "../../../../src/cli/paths.ts";
 import { GraphStore } from "../../../../src/graph/store/graph-store.ts";
 import { GRAPH_STORE_TABLES, graphStoreRoot } from "../../../../src/graph/store/schema.ts";
@@ -11,15 +12,20 @@ import type { ISessionClient } from "../../../../src/platform/ports/session-clie
 import {
   callTool,
   declareAndDeliver,
+  executionObservation,
   installGraphHostFixture,
   makeContext,
   makeSession,
+  NATURAL,
+  NATURAL_ENV,
   nodeOf,
   openHost,
   readStatus,
+  readStoreRows,
   settleWindow,
   submitDone,
   waitFor,
+  waitForStatus,
 } from "./graph-host-fixtures.ts";
 
 installGraphHostFixture();
@@ -266,5 +272,287 @@ describe("opencode graph host — the declaring session's wake-up channel", () =
     expect(notify.prompts.map((prompt) => prompt.sessionID)).not.toContain("session-observer");
     expect(notify.prompts.map((prompt) => prompt.sessionID)).not.toContain(delivery.workerSession);
     expect(notify.prompts[0]!.text).toContain("[GRAPH COMPLETE]");
+  });
+});
+
+// ── Unsettled completions and failed ends ───────────────────────────────────
+
+function notificationIdOf(graphId: string, runId: string, key: string): string {
+  return `notify:${createHash("sha256")
+    .update(JSON.stringify([graphId, runId, key]))
+    .digest("hex")}`;
+}
+
+describe("opencode graph host — unsettled-completion attention notices", () => {
+  it("records the terminal completed observation and wakes the declaring session with an attention notice when an explicit worker ends normally", async () => {
+    const session = makeSession({
+      status: () => Promise.resolve({ state: "idle", outcome: "succeeded" }),
+    });
+    const notify = makeNotifyClient();
+    const { host, workspace } = openHost(session, {
+      sessionEndFeed: true,
+      sessionOutcomeRead: true,
+      notifyClient: notify.client,
+    });
+    const tools = host.createTools();
+    const parent = makeContext("session-parent", "agent.parent", workspace);
+    const delivery = await declareAndDeliver(host, session, workspace);
+    expect(notify.prompts).toEqual([]);
+
+    host.noteSessionEnded(delivery.workerSession, "ended");
+
+    // THE DURABLE TERMINAL OBSERVATION: the platform's own reading of the
+    // ended session is cached before the completion decision, which is what
+    // makes the still-open attempt visible to notification derivation.
+    await waitFor(
+      () => executionObservation(workspace, delivery.workerSession)?.outcome === "completed",
+      "the cached completed execution observation",
+    );
+    expect(executionObservation(workspace, delivery.workerSession)).toMatchObject({
+      outcome: "completed",
+      reason: "",
+    });
+
+    await waitFor(
+      () => notify.prompts.length === 1,
+      "the unsettled-completion attention push",
+    );
+    await waitFor(
+      () => notificationEffects(workspace).some((effect) => effect.status === "done"),
+      "the delivered attention notification effect",
+    );
+    const push = notify.prompts[0]!;
+    expect(push.sessionID).toBe("session-parent");
+    expect(push.noReply).toBe(false);
+    expect(push.text).toContain("[GRAPH BLOCKED]");
+    expect(push.text).not.toContain("[GRAPH COMPLETE]");
+    expect(push.text).toContain(delivery.graphId);
+    expect(push.text).toContain('"node_id":"solo"');
+    expect(push.text).toContain("no outcome was settled");
+    expect(push.text).toContain("the attempt stays open");
+
+    // ONE ATTENTION EFFECT with the documented key identity
+    // (`unsettled-completion:<attemptId>`), and a repeat flush neither
+    // duplicates nor re-sends it.
+    const effect = notificationEffect(workspace);
+    expect(effect.status).toBe("done");
+    const payload = JSON.parse(effect.payload) as {
+      attempts: number;
+      notification: {
+        kind: string;
+        sessionId: string;
+        nodeId: string;
+        attemptId: string;
+        reason: string;
+        runId: string;
+      };
+    };
+    expect(payload.notification.kind).toBe("attention");
+    expect(payload.notification.sessionId).toBe("session-parent");
+    expect(payload.notification.nodeId).toBe("solo");
+    expect(payload.notification.attemptId).toBe("solo#1");
+    expect(payload.notification.reason).toContain("no outcome was settled");
+    expect(payload.notification.reason).toContain("the attempt stays open");
+    expect(effect.effect_id).toBe(
+      notificationIdOf(delivery.graphId, payload.notification.runId, "unsettled-completion:solo#1"),
+    );
+    await host.application.notifications!.flush();
+    expect(notify.prompts).toHaveLength(1);
+    expect(notificationEffects(workspace)).toEqual([effect]);
+
+    // NO FABRICATED SETTLEMENT: the run stays executing, the attempt is open,
+    // the dispatch effect stays started, the reservation stays held and no
+    // accepted event was written.
+    const status = await readStatus(tools, delivery.graphId, parent);
+    expect(status.phase).toBe("executing");
+    const solo = nodeOf(status, "solo");
+    expect(solo.status).toBe("dispatched");
+    expect(solo.attemptId).toBe("solo#1");
+    expect(solo.outcomeId).toBeUndefined();
+    expect(status.decisions ?? []).toEqual([]);
+    expect((status.unsettled_effects ?? []).map((item) => item.effectId)).toContain(
+      "dispatch:solo#1",
+    );
+    expect(
+      readStoreRows<{ status: string }>(
+        workspace,
+        `SELECT status FROM ${GRAPH_STORE_TABLES.pendingEffects} WHERE graph_id = ? AND effect_id = ? AND kind = 'dispatch'`,
+        delivery.graphId,
+        "dispatch:solo#1",
+      )[0]?.status,
+    ).toBe("started");
+    expect(
+      readStoreRows<{ status: string }>(
+        workspace,
+        `SELECT status FROM ${GRAPH_STORE_TABLES.budgetReservations} WHERE graph_id = ? AND attempt_id = ?`,
+        delivery.graphId,
+        "solo#1",
+      )[0]?.status,
+    ).toBe("reserved");
+    expect(
+      readStoreRows<Record<string, unknown>>(
+        workspace,
+        `SELECT * FROM ${GRAPH_STORE_TABLES.acceptedEvents} WHERE graph_id = ?`,
+        delivery.graphId,
+      ),
+    ).toEqual([]);
+  });
+
+  it("keeps natural completion on the completion notice and discards any transient attention reminder", async () => {
+    const session = makeSession({
+      status: () => Promise.resolve({ state: "idle", outcome: "succeeded" }),
+    });
+    const notify = makeNotifyClient();
+    const { host, workspace } = openHost(session, {
+      sessionEndFeed: true,
+      sessionOutcomeRead: true,
+      notifyClient: notify.client,
+      env: NATURAL_ENV,
+    });
+    const tools = host.createTools();
+    const parent = makeContext("session-parent", "agent.parent", workspace);
+    const delivery = await declareAndDeliver(host, session, workspace, NATURAL);
+
+    host.noteSessionEnded(delivery.workerSession, "ended");
+
+    const status = await waitForStatus(
+      (reading) => reading.phase === "complete",
+      tools,
+      delivery.graphId,
+      parent,
+      "the natural completion",
+    );
+    expect(nodeOf(status, "solo").outcomeId).toBe("done");
+    await waitFor(
+      () => executionObservation(workspace, delivery.workerSession)?.outcome === "completed",
+      "the natural completion's terminal observation",
+    );
+    await waitFor(
+      () => notify.prompts.some((prompt) => prompt.text.includes("[GRAPH COMPLETE]")),
+      "the graph-complete push",
+    );
+    await host.application.notifications!.flush();
+    await settleWindow();
+
+    // ONLY the completion reminder reached the declaring session: the
+    // transient `unsettled-completion:solo#1` attention effect created by the
+    // observation write is obsolete once the run completes and is discarded.
+    expect(notify.prompts).toHaveLength(1);
+    expect(notify.prompts[0]!.sessionID).toBe("session-parent");
+    expect(notify.prompts[0]!.text).toContain("[GRAPH COMPLETE]");
+    expect(notify.prompts[0]!.text).not.toContain("[GRAPH BLOCKED]");
+    expect(notificationEffects(workspace).every((effect) => effect.status === "done")).toBe(true);
+    expect(
+      readStoreRows<Record<string, unknown>>(
+        workspace,
+        `SELECT * FROM ${GRAPH_STORE_TABLES.acceptedEvents} WHERE graph_id = ?`,
+        delivery.graphId,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("contains a throwing observation write, logs a warning and still settles a natural completion", async () => {
+    const session = makeSession({
+      status: () => Promise.resolve({ state: "idle", outcome: "succeeded" }),
+    });
+    const notify = makeNotifyClient();
+    const { host, workspace } = openHost(session, {
+      sessionEndFeed: true,
+      sessionOutcomeRead: true,
+      notifyClient: notify.client,
+      env: NATURAL_ENV,
+    });
+    const tools = host.createTools();
+    const parent = makeContext("session-parent", "agent.parent", workspace);
+    const delivery = await declareAndDeliver(host, session, workspace, NATURAL);
+    vi.spyOn(host.host, "recordExecutionObservation").mockImplementation(() => {
+      throw new Error("observation cache unavailable");
+    });
+    const warn = vi.spyOn(
+      (host as unknown as { log: { warn: (...args: unknown[]) => void } }).log,
+      "warn",
+    );
+
+    host.noteSessionEnded(delivery.workerSession, "ended");
+
+    const status = await waitForStatus(
+      (reading) => reading.phase === "complete",
+      tools,
+      delivery.graphId,
+      parent,
+      "the natural completion despite the observation-cache failure",
+    );
+    expect(nodeOf(status, "solo").outcomeId).toBe("done");
+    await waitFor(
+      () => notify.prompts.some((prompt) => prompt.text.includes("[GRAPH COMPLETE]")),
+      "the graph-complete push despite the observation-cache failure",
+    );
+    expect(warn).toHaveBeenCalledWith(
+      "opencode graph host: recording the ended session's execution observation failed",
+      expect.objectContaining({
+        graphId: delivery.graphId,
+        attemptId: "solo#1",
+        sessionId: delivery.workerSession,
+        error: "observation cache unavailable",
+      }),
+    );
+    expect(notify.prompts).toHaveLength(1);
+    expect(notify.prompts[0]!.text).toContain("[GRAPH COMPLETE]");
+    expect(notify.prompts[0]!.text).not.toContain("[GRAPH BLOCKED]");
+  });
+
+  it("keeps a failed end on the failed-execution path without an unsettled-completion notice", async () => {
+    const session = makeSession({
+      status: () => Promise.resolve({ state: "idle", outcome: "failed" }),
+    });
+    const notify = makeNotifyClient();
+    const { host, workspace } = openHost(session, {
+      sessionEndFeed: true,
+      sessionOutcomeRead: true,
+      notifyClient: notify.client,
+    });
+    const complete = vi.spyOn(host.host, "complete");
+    const tools = host.createTools();
+    const parent = makeContext("session-parent", "agent.parent", workspace);
+    const delivery = await declareAndDeliver(host, session, workspace);
+
+    host.noteSessionEnded(delivery.workerSession, "ended");
+
+    const status = await waitForStatus(
+      (reading) => (reading.decisions ?? []).some((decision) => decision.command === "failure"),
+      tools,
+      delivery.graphId,
+      parent,
+      "the failure decision for the failed end",
+    );
+    expect(complete).not.toHaveBeenCalled();
+    await waitFor(
+      () => executionObservation(workspace, delivery.workerSession)?.outcome === "failed",
+      "the cached failed execution observation",
+    );
+    const observation = executionObservation(workspace, delivery.workerSession);
+    expect(observation?.reason).toContain("failed");
+
+    await waitFor(() => notify.prompts.length === 1, "the failed-attempt attention push");
+    await host.application.notifications!.flush();
+    await settleWindow();
+    const push = notify.prompts[0]!;
+    expect(push.sessionID).toBe("session-parent");
+    expect(push.text).toContain("[GRAPH BLOCKED]");
+    expect(push.text).not.toContain("no outcome was settled");
+    expect(push.text).toContain("failure");
+    expect(push.text).toContain("The run continues");
+    const effect = notificationEffect(workspace);
+    const payload = JSON.parse(effect.payload) as {
+      notification: { kind: string; runId: string; nodeId: string; attemptId: string; reason: string };
+    };
+    expect(payload.notification.kind).toBe("attention");
+    expect(payload.notification.nodeId).toBe("solo");
+    expect(payload.notification.attemptId).toBe("solo#1");
+    expect(effect.effect_id).toBe(
+      notificationIdOf(delivery.graphId, payload.notification.runId, "stopped:solo#1:failure"),
+    );
+    expect(nodeOf(status, "solo").status).toBe("dispatched");
+    expect(status.phase).toBe("executing");
   });
 });

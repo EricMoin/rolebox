@@ -153,6 +153,29 @@ export class OpencodeEndSettlement {
         sessionId: sessionID,
         error: errorText(error),
       });
+    } finally {
+      // RECORD THE TERMINAL OBSERVATION FOR THE ENDED EXECUTION. The host's
+      // observation cache (`host_execution_observations`) is what makes a
+      // completed execution with no settled outcome visible to notification
+      // derivation; without this write an explicit-completion node whose
+      // worker ended in prose stays silently executing. Recording happens
+      // AFTER the completion decision settles so a natural completion has
+      // already committed its terminal state: notification capture then sees
+      // the completed run instead of a transient unsettled-completion notice
+      // racing the [GRAPH COMPLETE] push, while an explicit-completion
+      // refusal leaves the run executing and the write records the reading
+      // that produces the attention notice. The cache write is contained: a
+      // failing read or cache must never suppress the completion path.
+      try {
+        this.deps.outcomeHost().recordExecutionObservation(binding.graphId, binding.attemptId);
+      } catch (error) {
+        this.deps.log.warn("opencode graph host: recording the ended session's execution observation failed", {
+          graphId: binding.graphId,
+          attemptId: binding.attemptId,
+          sessionId: sessionID,
+          error: errorText(error),
+        });
+      }
     }
   }
 

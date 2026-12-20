@@ -86,6 +86,40 @@ export const OTHER: GraphDeclarationV3 = {
   edges: [],
 };
 
+/** The natural-completion graph and the operator policy that authorizes it. */
+export const NATURAL_NAME = "opencode.host.natural";
+const NATURAL_POLICY_ID = "opencode.host.natural-policy";
+const NATURAL_POLICY_REVISION = "1";
+const NATURAL_POLICY_BODY = {
+  version: 1 as const,
+  default: "ungranted" as const,
+  rules: [{ graphId: NATURAL_NAME, nodeId: "solo", outcome: "done", decision: "allow" as const }],
+};
+
+export const NATURAL: GraphDeclarationV3 = {
+  version: 3,
+  name: NATURAL_NAME,
+  nodes: [
+    {
+      id: "solo",
+      agent: "agent.worker",
+      prompt: "Do the natural thing.",
+      outcomes: [{ id: "done" }],
+      completion: { mode: "natural", outcome: "done" },
+      budget: { timeout_ms: 60_000 },
+    },
+  ],
+  edges: [],
+  completion_policy: { id: NATURAL_POLICY_ID, revision: NATURAL_POLICY_REVISION },
+};
+
+export const NATURAL_ENV: Readonly<Record<string, string>> = {
+  ROLEBOX_GRAPH_COMPLETION_POLICIES: JSON.stringify({
+    declare: [{ id: NATURAL_POLICY_ID, revision: NATURAL_POLICY_REVISION, body: NATURAL_POLICY_BODY }],
+    authorize: [NATURAL_POLICY_ID + "@" + NATURAL_POLICY_REVISION],
+  }),
+};
+
 // ── Temp dirs and lifecycle ─────────────────────────────────────────────────
 
 const tmpDirs: string[] = [];
@@ -382,6 +416,32 @@ export function executionRow(
   }
 }
 
+/** Rows from the host-owned graph store, for the durable facts these cases read. */
+export function readStoreRows<T>(
+  workspace: string,
+  sql: string,
+  ...params: unknown[]
+): T[] {
+  const store = GraphStore.openFile(graphStoreRoot(getDataDir(), workspace));
+  try {
+    return store.all(sql, ...params) as T[];
+  } finally {
+    store.close();
+  }
+}
+
+/** The cached terminal observation row for one execution, when it was recorded. */
+export function executionObservation(
+  workspace: string,
+  executionId: string,
+): { outcome: string; reason: string; observed_at: number } | undefined {
+  return readStoreRows<{ outcome: string; reason: string; observed_at: number }>(
+    workspace,
+    `SELECT outcome, reason, observed_at FROM ${GRAPH_STORE_TABLES.executionObservations} WHERE execution_id = ?`,
+    executionId,
+  )[0];
+}
+
 // ── Host fixtures ───────────────────────────────────────────────────────────
 
 export function track(host: OpencodeGraphHost): OpencodeGraphHost {
@@ -401,6 +461,8 @@ export function openHost(
     sessionOutcomeRead?: boolean;
     maxTrackedSessions?: number;
     workerTools?: OpencodeGraphHostOptions["workerTools"];
+    /** The capability-set environment the host reads at open. */
+    env?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): { readonly host: OpencodeGraphHost; readonly workspace: string } {
   const workspace = options.workspace ?? makeTmpDir("opencode-graph-ws-");
@@ -409,7 +471,7 @@ export function openHost(
       workspaceDir: workspace,
       storeRoot: graphStoreRoot(getDataDir(), workspace),
       session: session.port,
-      env: {},
+      env: options.env ?? {},
       ...(options.sessionEndFeed === true ? { sessionEndFeed: true } : {}),
       ...(options.notifyClient === undefined ? {} : { notifyClient: options.notifyClient }),
       ...(options.sessionOutcomeRead === true ? { sessionOutcomeRead: true } : {}),
