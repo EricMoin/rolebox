@@ -102,8 +102,14 @@ available authorized tool without first discovering or describing it. Select
 schema set. Code invocation is available only on hosts that support it.
 
 Explicit presentation settings are part of the compiled plan revision and are
-restored after a restart. The host checks authorization again. Pi and OpenCode
-retain `bash` and `graph_submit_outcome` as worker entry points. In Pi's
+restored after a restart. The host checks authorization again. Pi retains `bash`
+and `graph_submit_outcome` as worker entry points. OpenCode v2 retains `shell`
+(the v2 model-facing shell tool), `graph_submit_outcome` and the host's Code Mode
+`execute` envelope (which carries plugin tools including `graph_submit_outcome`
+and `graph_worker_tools`) as worker entry points; in `discover` mode those
+baseline entry points stay callable while other native tools (`read`, `write`,
+`edit`, `glob`, `grep`, …) stay hidden until described through
+`graph_worker_tools` and activated for the next turn. In Pi's
 `code` mode the granted native and proxy tools stay active and callable through
 `ctx.executeTool` while `prepareLoadout` hides their declarations from the
 model; `graph_worker_tools`, `graph_worker_code`, `graph_submit_outcome` and
@@ -140,7 +146,7 @@ a provider identifier.
 | --- | --- | --- | --- |
 | dsh | Registered built-in, custom and MCP tools | Native schema activation in Standard and Workbench. Other presets with explicit discovery also support broker invocation. | Granted host tools through the host registry in presets that allow code mode |
 | Pi | Tools actually loaded in the worker process | Native schema activation and broker `call` through `ctx.executeTool` | Granted host/native/proxy tools through `ctx.executeTool`; granted tools stay callable while hidden from model declarations via `prepareLoadout` |
-| OpenCode v2 | Tools in the worker's actual session context | Native schema activation | Explicitly unsupported |
+| OpenCode v2 | Tools in the worker's actual session context; `shell` and the Code Mode `execute` envelope stay callable as discover baseline | Native schema activation (described tools activate for the next turn) | Explicitly unsupported |
 | Codex | Native Codex task tools plus scoped rolebox resource reads and outcome submission in managed graph workers | Explicitly unsupported | Explicitly unsupported |
 
 Pi exposes `ctx.executeTool` on its tool execution context (Pi 1.9), so both
@@ -156,7 +162,10 @@ pipeline, including other plugins' permission hooks; its adapters reject code
 mode before starting the worker and reject broker call operations.
 OpenCode v2 reads its catalog from the tools assembled for the worker's model
 request, so custom and MCP tools are checked before the first model call and
-the discovery catalog updates with subsequent turns.
+the discovery catalog updates with subsequent turns. Plugin tools are exposed
+through the Code Mode `execute` envelope rather than as direct keys of that
+request tool map; the discover filter keeps `execute` and `shell` and hides the
+other native tools until their describe call activates them.
 Codex owns only the graph workers it creates through its app-server adapter. It
 supports native presentation for those workers and rejects `discover` and `code`
 before launch. Native Codex tools perform task/file/shell operations inside the

@@ -234,6 +234,16 @@ function isPermissionEffect(value: string): value is Opencode2PermissionEffect {
 }
 
 /**
+ * OpenCode v2's model-facing shell tool and permission action is `shell`,
+ * while role configurations commonly use the cross-host name `bash`. Alias
+ * that name case-insensitively so the same role rule reaches the v2 action;
+ * `shell` stays `shell` and every other name stays literal.
+ */
+function v2ActionName(action: string): string {
+  return action.toLowerCase() === "bash" ? "shell" : action;
+}
+
+/**
  * Map rolebox's permission block onto a v2 `Permission.Ruleset`.
  *
  * `transformPermission` (src/prompt/agent-config.ts) already normalizes the
@@ -246,7 +256,8 @@ function isPermissionEffect(value: string): value is Opencode2PermissionEffect {
  * pattern, and v2's rule is `{ action, resource, effect }` — the v1 ruleset's
  * `{ permission, pattern, action }` renamed one-for-one
  * (…/schema/dist/v1/permission.d.ts:8-14), i.e. tool name → `action`, pattern →
- * `resource`, allow/deny/ask → `effect`.
+ * `resource`, allow/deny/ask → `effect`. A `bash` action (any case) maps to
+ * the v2 `shell` action.
  */
 export function mapPermissionRuleset(
   permission: PermissionConfig | undefined,
@@ -261,7 +272,7 @@ export function mapPermissionRuleset(
       log.debug("skipping permission rule with unknown effect", { action, effect });
       continue;
     }
-    rules.push({ action, resource: "*", effect });
+    rules.push({ action: v2ActionName(action), resource: "*", effect });
   }
   return rules;
 }
@@ -273,14 +284,15 @@ export function mapPermissionRuleset(
  * only v2 expression of "this agent may not call tool X" is a deny rule.
  * `false` therefore becomes `{ action: <tool>, resource: "*", effect: "deny" }`
  * and `true` an explicit allow. Written after the permission rules, so an
- * explicit per-tool entry is the last word on that tool.
+ * explicit per-tool entry is the last word on that tool. A `bash` tool name
+ * (any case) maps to the v2 `shell` action.
  */
 export function mapToolRuleset(
   tools: Record<string, boolean> | undefined,
 ): Opencode2PermissionRule[] {
   const rules: Opencode2PermissionRule[] = [];
   for (const [action, enabled] of Object.entries(tools ?? {})) {
-    rules.push({ action, resource: "*", effect: enabled ? "allow" : "deny" });
+    rules.push({ action: v2ActionName(action), resource: "*", effect: enabled ? "allow" : "deny" });
   }
   return rules;
 }
@@ -601,7 +613,14 @@ export function applyOpencode2AgentPatch(
       };
       state.permissionsWritten = true;
     }
-    target.permissions = [...patch.permissions];
+    // Merge, never replace: v2 resolves permissions last-match-wins, so the
+    // host's original ruleset (its catch-all allow and read asks) stays first
+    // and rolebox's rules append after it. Recompute from the captured
+    // original on every update so repeated patches never accumulate old rules.
+    const hostRules = state.permissions !== undefined && state.permissions.present
+      ? (state.permissions.value as Opencode2PermissionRule[])
+      : [];
+    target.permissions = [...hostRules, ...patch.permissions];
   } else if (state.permissionsWritten) {
     if (state.permissions !== undefined && state.permissions.present) {
       target.permissions = [...(state.permissions.value as Opencode2PermissionRule[])];

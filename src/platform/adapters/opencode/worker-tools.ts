@@ -5,7 +5,11 @@ import { workerPresentationTools } from "../../../graph/domain/worker-tools.ts";
 import type { CanonicalToolDef } from "../../types.ts";
 import { createWorkerCapabilityTools, createWorkerToolSession, type WorkerToolDescriptor } from "../../worker-tools/index.ts";
 
-const BASELINE = ["bash", "graph_submit_outcome"];
+// Entry points a graph worker may always call: legacy `bash` (kept for
+// existing fixtures and other OpenCode-family callers), OpenCode v2's `shell`
+// tool, v2's Code Mode `execute` envelope (which carries plugin tools such as
+// graph_worker_tools and graph_submit_outcome), and graph_submit_outcome.
+const BASELINE = ["bash", "shell", "execute", "graph_submit_outcome"];
 type WorkerRequest = Pick<OutcomeDispatchRequest, "declaredTools" | "inheritedTools" | "toolPresentation">;
 
 export interface OpencodeWorkerToolOptions {

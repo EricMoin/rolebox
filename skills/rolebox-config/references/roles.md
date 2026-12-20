@@ -151,9 +151,17 @@ tools:
 
 Replace these names with exact tools registered by the host. Host permissions,
 approval handling, plugin feature gates and adapter support still apply. A YAML
-entry does not create a tool or grant OS access. Codex maps supported feature denials
-to native-agent settings and enforces attributed-role restrictions on rolebox MCP
-calls; arbitrary native per-tool policies remain unsupported. See the mapping below.
+entry does not create a tool or grant OS access. On OpenCode v2 the model-facing
+shell tool and permission action is `shell`: rolebox maps `bash`
+(case-insensitively, including `Bash`) to `shell` in both `permission` allow/deny
+and `tools` maps, leaves `shell` as `shell`, and keeps other names literal.
+Rolebox's v2 rules are appended after the host's original permission ruleset, so
+the host catch-all allow and host asks still govern unmentioned tools while an
+explicit role rule overrides the same action (last-match-wins); a role with no
+`permission` or `tools` rules leaves the host ruleset untouched. Codex maps
+supported feature denials to native-agent settings and enforces attributed-role
+restrictions on rolebox MCP calls; arbitrary native per-tool policies remain
+unsupported. See the mapping below.
 
 In a DSH session with an active top-level role, an explicit denial in `tools`
 blocks that role's own calls, even if the host still lists the tool. A graph

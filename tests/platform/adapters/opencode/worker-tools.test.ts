@@ -84,6 +84,60 @@ describe("OpenCode graph tool presentation", () => {
     expect(() => controller.assertAllowed("worker", "graph_control")).toThrow("not granted");
   });
 
+  it("keeps the OpenCode v2 shell and execute baseline and activates described native tools", async () => {
+    const v2Names = ["edit", "execute", "glob", "grep", "question", "read", "shell", "skill", "subagent", "webfetch", "websearch", "write"];
+    const controller = new OpencodeWorkerTools({ host: () => undefined, nativeActivation: true,
+      contextCatalogOnly: true, catalog: async () => [] });
+    const { declaredTools: _restriction, ...inherited } = request("discover");
+    controller.bind("worker", { ...inherited, inheritedTools: v2Names });
+    const fresh = () => Object.fromEntries(v2Names.map(name => [name, { description: name, input: {} }]));
+
+    const first = fresh(); controller.filterContext("worker", first);
+    expect(Object.keys(first).sort()).toEqual(["execute", "shell"]);
+
+    const tools = controller.createTools();
+    const listed = await tools.graph_worker_tools!.execute({ action: "list" }, context);
+    expect(JSON.stringify(listed)).toContain("write");
+    const described = await tools.graph_worker_tools!.execute({ action: "describe", name: "write" }, context);
+    expect(JSON.stringify(described)).toContain("write");
+
+    const next = fresh(); controller.filterContext("worker", next);
+    expect(Object.keys(next).sort()).toEqual(["execute", "shell", "write"]);
+    for (const name of ["execute", "shell", "write"]) {
+      expect(() => controller.assertAllowed("worker", name)).not.toThrow();
+    }
+    expect(() => controller.assertAllowed("worker", "graph_control")).toThrow("not granted");
+    expect(() => controller.assertAllowed("worker", "unrelated")).toThrow("not granted");
+  });
+
+  it("keeps v2 shell and execute callable even when other native tools are not inherited", () => {
+    const controller = new OpencodeWorkerTools({ host: () => undefined, nativeActivation: true,
+      contextCatalogOnly: true, catalog: async () => [] });
+    controller.bind("worker", request("discover"));
+    const tools = Object.fromEntries(
+      ["edit", "execute", "glob", "grep", "question", "read", "shell", "skill", "subagent", "webfetch", "websearch", "write"]
+        .map(name => [name, { description: name, input: {} }]),
+    );
+    controller.filterContext("worker", tools);
+    expect(Object.keys(tools).sort()).toEqual(["execute", "shell"]);
+    expect(() => controller.assertAllowed("worker", "execute")).not.toThrow();
+    expect(() => controller.assertAllowed("worker", "shell")).not.toThrow();
+    expect(() => controller.assertAllowed("worker", "write")).toThrow("not granted");
+  });
+
+  it("keeps authorized v2 native tools visible in native presentation", () => {
+    const v2Names = ["edit", "execute", "glob", "grep", "question", "read", "shell", "skill", "subagent", "webfetch", "websearch", "write"];
+    const controller = new OpencodeWorkerTools({ host: () => undefined, nativeActivation: true,
+      contextCatalogOnly: true, catalog: async () => [] });
+    const req = { ...request("discover"), toolPresentation: { mode: "native" as const }, inheritedTools: v2Names };
+    controller.bind("worker", req);
+    const tools = Object.fromEntries(
+      [...v2Names, "graph_control"].map(name => [name, { description: name, input: {} }]),
+    );
+    controller.filterContext("worker", tools);
+    expect(Object.keys(tools).sort()).toEqual([...v2Names].sort());
+  });
+
   it("refuses unsupported code grants before a worker starts", async () => {
     const controller = new OpencodeWorkerTools({ host: () => undefined, nativeActivation: true,
       catalog: async () => [{ name: "mcp_lookup", description: "MCP", inputSchema: {} }] });

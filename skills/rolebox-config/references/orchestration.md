@@ -422,7 +422,11 @@ validation, `tool_call`/`tool_result` hooks, permissions and nested-call
 semantics. Code presentation and the broker require a Pi host exposing
 `ExtensionToolContext.executeTool` and `exposure`/`prepareLoadout` (verified
 against Pi 1.9); older hosts report broker unavailability. OpenCode v2 supports
-native and discovery but rejects code invocation. Codex supports native presentation only and refuses
+native and discovery but rejects code invocation. A v2 discover worker keeps the
+`shell` tool and the Code Mode `execute` envelope callable (the envelope carries
+`graph_worker_tools` and `graph_submit_outcome`); other native tools stay hidden
+until `graph_worker_tools` describes them, which activates them for the next
+turn. Codex supports native presentation only and refuses
 `discover` and `code`.
 Worker instructions should use available native tools and the dedicated outcome
 submission instead of inventing shell or file wrapper APIs.

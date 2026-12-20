@@ -133,7 +133,8 @@ describe("opencode graph host — the declared-graph tool face", () => {
     expect(delivery.text).toContain(
       "Use the task tools authorized for this worker. Call them directly when exposed.",
     );
-    expect(delivery.text).toContain("Worker entry points are bash, graph_submit_outcome.");
+    expect(delivery.text).toContain("Worker entry points are shell, execute, graph_submit_outcome.");
+    expect(delivery.text).not.toContain("Worker entry points are bash");
     expect(
       delivery.text.match(/Graph control tools and recursive agent dispatch remain unavailable\./g),
     ).toHaveLength(1);

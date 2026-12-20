@@ -45,4 +45,16 @@ describe("graph worker tool guidance", () => {
     expect(block).toContain("Worker entry points are bash, graph_submit_outcome, graph_worker_tools, graph_worker_code");
     expect(block).not.toContain("graph_worker_exec");
   });
+
+  it("renders the OpenCode v2 shell, execute and graph_submit_outcome baseline", () => {
+    const block = buildGraphWorkerToolGrantBlock(
+      [],
+      { mode: "discover" },
+      ["shell", "execute", "graph_submit_outcome"],
+    );
+    expect(block).toContain(
+      "Worker entry points are shell, execute, graph_submit_outcome, graph_worker_tools.",
+    );
+    expect(block).not.toContain("bash");
+  });
 });

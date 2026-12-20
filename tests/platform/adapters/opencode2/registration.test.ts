@@ -295,16 +295,17 @@ describe("opencode2 agent mapping — ResolvedRole → Agent.Info patch", () => 
     expect(patch.requestBody).toEqual({ temperature: 0.3, top_p: 0.9 });
   });
 
-  it("maps rolebox allow/deny permissions onto a v2 ruleset", () => {
+  it("maps rolebox allow/deny permissions onto a v2 ruleset and aliases bash to shell", () => {
     const { patch } = mapResolvedRoleToAgent(
       roleFixture({ permission: { allow: ["Read", "Grep"], deny: ["Bash"] } }),
     );
 
-    // transformPermission lowercases the tool names (src/prompt/agent-config.ts:39-62).
+    // transformPermission lowercases the tool names (src/prompt/agent-config.ts:39-62);
+    // v2's model-facing shell action is `shell`, not `bash`.
     expect(patch.permissions).toEqual([
       { action: "read", resource: "*", effect: "allow" },
       { action: "grep", resource: "*", effect: "allow" },
-      { action: "bash", resource: "*", effect: "deny" },
+      { action: "shell", resource: "*", effect: "deny" },
     ]);
   });
 
@@ -315,7 +316,7 @@ describe("opencode2 agent mapping — ResolvedRole → Agent.Info patch", () => 
 
     expect(patch.permissions).toEqual([
       { action: "webfetch", resource: "*", effect: "deny" },
-      { action: "bash", resource: "*", effect: "deny" },
+      { action: "shell", resource: "*", effect: "deny" },
       { action: "write", resource: "*", effect: "allow" },
     ]);
   });
@@ -328,9 +329,28 @@ describe("opencode2 agent mapping — ResolvedRole → Agent.Info patch", () => 
     expect(mapPermissionRuleset(permission)).toEqual([]);
     expect(mapPermissionRuleset({ allow: ["read"], deny: ["bash"] })).toEqual([
       { action: "read", resource: "*", effect: "allow" },
-      { action: "bash", resource: "*", effect: "deny" },
+      { action: "shell", resource: "*", effect: "deny" },
     ] as Opencode2PermissionRule[]);
     expect(mapToolRuleset(undefined)).toEqual([]);
+  });
+
+  it("aliases bash case-insensitively in both mappings without renaming other actions", () => {
+    expect(mapPermissionRuleset({ allow: ["Bash"], deny: ["shell"] })).toEqual([
+      { action: "shell", resource: "*", effect: "allow" },
+      { action: "shell", resource: "*", effect: "deny" },
+    ]);
+    expect(mapPermissionRuleset({ Bash: "deny", Shell: "allow", Read: "deny" } as unknown as PermissionConfig)).toEqual([
+      { action: "shell", resource: "*", effect: "deny" },
+      { action: "Shell", resource: "*", effect: "allow" },
+      { action: "Read", resource: "*", effect: "deny" },
+    ]);
+    expect(mapToolRuleset({ bash: false, shell: true, Bash: true, Read: false, BashTool: false })).toEqual([
+      { action: "shell", resource: "*", effect: "deny" },
+      { action: "shell", resource: "*", effect: "allow" },
+      { action: "shell", resource: "*", effect: "allow" },
+      { action: "Read", resource: "*", effect: "deny" },
+      { action: "BashTool", resource: "*", effect: "deny" },
+    ]);
   });
 
   it("names a role by its id when the config name is empty", () => {
@@ -375,7 +395,7 @@ describe("opencode2 agent mapping — ResolvedSubAgent → Agent.Info patch", ()
     expect(patch.requestBody).toEqual({ temperature: 0.1, top_p: 0.2 });
     expect(patch.permissions).toEqual([
       { action: "write", resource: "*", effect: "deny" },
-      { action: "bash", resource: "*", effect: "deny" },
+      { action: "shell", resource: "*", effect: "deny" },
     ]);
   });
 
@@ -518,15 +538,20 @@ describe("opencode2 agent registration", () => {
     expect(view(hiddenHost.agents.get("emperor"))?.hidden).toBe(true);
   });
 
-  it("owns the permission ruleset only when rolebox resolved rules", () => {
-    // rolebox resolved rules: the resolved ruleset is written (the `permissions`
-    // field is rolebox's when it has something to say), everything else the role
-    // does not name is left to the host.
+  it("merges rolebox rules after the host ruleset and leaves it untouched with no rules", () => {
+    // rolebox resolved rules: they append AFTER the host's original ruleset so
+    // last-match-wins keeps the host catch-all and asks for unmentioned tools
+    // while rolebox rules override the same action.
     const host = makeAgentEditor();
     applyOpencode2Agents(host.editor, [roleFixture({ permission: { deny: ["bash"] } })]);
 
     expect(view(host.agents.get("emperor"))?.permissions).toEqual([
-      { action: "bash", resource: "*", effect: "deny" },
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "external_directory", resource: "*", effect: "ask" },
+      { action: "read", resource: "*.env", effect: "ask" },
+      { action: "read", resource: "*.env.*", effect: "ask" },
+      { action: "read", resource: "*.env.example", effect: "allow" },
+      { action: "shell", resource: "*", effect: "deny" },
     ]);
 
     // No resolved rules: the host's own default ruleset is untouched — proven
@@ -541,6 +566,54 @@ describe("opencode2 agent registration", () => {
       { action: "read", resource: "*.env.*", effect: "ask" },
       { action: "read", resource: "*.env.example", effect: "allow" },
     ]);
+  });
+
+  it("recomputes the merged ruleset from the original host rules without accumulating rules", () => {
+    const agent = hostDefaultAgent("emperor");
+    const hostPermissions = [...(view(agent)?.permissions ?? [])];
+    const basePatch = { name: "Emperor", mode: "primary" as const, system: "prompt" };
+
+    applyOpencode2AgentPatch(agent, {
+      ...basePatch,
+      permissions: [{ action: "read", resource: "*", effect: "allow" }],
+    });
+    expect(view(agent)?.permissions).toEqual([
+      ...hostPermissions,
+      { action: "read", resource: "*", effect: "allow" },
+    ]);
+
+    applyOpencode2AgentPatch(agent, {
+      ...basePatch,
+      permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+    });
+    expect(view(agent)?.permissions).toEqual([
+      ...hostPermissions,
+      { action: "shell", resource: "*", effect: "deny" },
+    ]);
+
+    applyOpencode2AgentPatch(agent, basePatch);
+    expect(view(agent)?.permissions).toEqual(hostPermissions);
+  });
+
+  it("adds merged rules to a host without permissions and removes them on restore", () => {
+    const agent = { id: "minimal" } as unknown as Opencode2HostMutableAgentInfo;
+
+    applyOpencode2AgentPatch(agent, {
+      name: "Minimal",
+      mode: "primary",
+      system: "prompt",
+      permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+    });
+    expect(view(agent)?.permissions).toEqual([
+      { action: "shell", resource: "*", effect: "deny" },
+    ]);
+
+    applyOpencode2AgentPatch(agent, {
+      name: "Minimal",
+      mode: "primary",
+      system: "prompt",
+    });
+    expect(view(agent)?.permissions).toBeUndefined();
   });
 
   it("returns the registration the host transform handed back", async () => {
@@ -570,7 +643,14 @@ describe("opencode2 agent registration", () => {
     expect(agent).toBe(identity);
     expect(view(agent)?.system).toBe("prompt");
     expect(view(agent)?.request.body).toEqual({ top_p: 0.5 });
-    expect(view(agent)?.permissions).toEqual([{ action: "read", resource: "*", effect: "allow" }]);
+    expect(view(agent)?.permissions).toEqual([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "external_directory", resource: "*", effect: "ask" },
+      { action: "read", resource: "*.env", effect: "ask" },
+      { action: "read", resource: "*.env.*", effect: "ask" },
+      { action: "read", resource: "*.env.example", effect: "allow" },
+      { action: "read", resource: "*", effect: "allow" },
+    ]);
   });
 
   it("applies onto a minimal host agent without request or permissions fields", () => {
@@ -606,7 +686,7 @@ describe("opencode2 agent registration", () => {
       color: "#ffffff",
       model: { id: "role-model", providerID: "role-provider", variant: "fast" },
       requestBody: { temperature: 0.4, top_p: 0.8 },
-      permissions: [{ action: "bash", resource: "*", effect: "deny" }],
+      permissions: [{ action: "shell", resource: "*", effect: "deny" }],
     });
     expect(view(agent)?.model).toEqual({
       id: "role-model",
@@ -618,6 +698,10 @@ describe("opencode2 agent registration", () => {
       temperature: 0.4,
       top_p: 0.8,
     });
+    expect(view(agent)?.permissions).toEqual([
+      ...hostPermissions,
+      { action: "shell", resource: "*", effect: "deny" },
+    ]);
 
     applyOpencode2AgentPatch(agent, {
       name: "Emperor",
