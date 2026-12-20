@@ -7,9 +7,9 @@
  * {@link PiAgentRegistrar}. This module turns that registry into an
  * opencode-style role switcher, implemented purely through Pi's extension API:
  *
- *   - `/role [name]`      — pick a primary role via arg or interactive selector
+ *   - `/role [name]`      — pick a top-level switchable role via arg or interactive selector
  *   - `/role none|off`    — clear the active role (back to the base agent)
- *   - `Ctrl+Shift+R`      — cycle to the next primary role
+ *   - `Ctrl+Shift+R`      — cycle to the next top-level switchable role
  *
  * Relation to Pi sessions: a Pi extension can observe multiple sessions
  * (session switches, resume, fork). The active role and the pre-role base
@@ -35,10 +35,11 @@
  * host-exposed `previousSessionFile` (or explicit previous entries). A
  * `new`/`startup` session with no persisted selection, no in-memory selection
  * and no env-seeded child role activates the configured `defaultRole` when it
- * names a registered primary role. Restores apply model, status and prompt
- * state without re-persisting or announcing the switch; a default-role
- * activation or fork-inherited selection is persisted as that session's own
- * entry (without announcing it) so reload/resume and later forks inherit it.
+ * names a registered top-level switchable role (`primary` or `all`). Restores
+ * apply model, status and prompt state without re-persisting or announcing the
+ * switch; a default-role activation or fork-inherited selection is persisted as
+ * that session's own entry (without announcing it) so reload/resume and later
+ * forks inherit it.
  *
  * A model that cannot be resolved or applied no longer fails silently: the
  * role still switches (or keeps the current model on restore) and the user is
@@ -88,7 +89,7 @@ const ACTIVE_ROLE_ENTRY = "rolebox-active-role";
 /** Status bar / widget key used for the active-role indicator. */
 const STATUS_KEY = "rolebox-role";
 
-/** Default shortcut for cycling through primary roles. */
+/** Default shortcut for cycling through top-level switchable roles. */
 const CYCLE_SHORTCUT = "ctrl+shift+r";
 
 /** A persisted selection read from a session entry (role id or explicit clear). */
@@ -119,17 +120,22 @@ export interface RoleSwitcherOptions {
    */
   activeAgent?: ActiveAgentRef;
   /**
-   * Default primary role for `new`/`startup` sessions that have no persisted
-   * selection, no in-memory selection and no env-seeded child role. Must name
-   * a registered primary role; an invalid value is logged and ignored rather
-   * than overriding a selection.
+   * Default top-level switchable role (`primary` or `all`) for `new`/`startup`
+   * sessions that have no persisted selection, no in-memory selection and no
+   * env-seeded child role. Must name a registered switchable role; an invalid
+   * value is logged and ignored rather than overriding a selection.
    */
   defaultRoleId?: string;
 }
 
-/** True when an agent definition is a top-level switchable role. */
-function isPrimaryRole(role: AgentDefinition): boolean {
-  return (role.mode ?? RoleMode.Primary) === RoleMode.Primary;
+/**
+ * True when an agent definition is a top-level switchable role: mode `primary`
+ * or `all`, with undefined mode defaulting to `primary`. `subagent`-mode roles
+ * are excluded.
+ */
+function isSwitchableRole(role: AgentDefinition): boolean {
+  const mode = role.mode ?? RoleMode.Primary;
+  return mode === RoleMode.Primary || mode === RoleMode.All;
 }
 
 /**
@@ -279,17 +285,17 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
     return extensionEventSessionId(eventRecord, ctx) ?? extensionSessionId(pi.ctx);
   }
 
-  /** List primary (top-level) roles — the only switchable targets. */
-  function primaryRoles(): AgentDefinition[] {
+  /** List top-level switchable roles (`primary` or `all`) — excludes subagents. */
+  function switchableRoles(): AgentDefinition[] {
     return registrar
       .getRegisteredAgents()
-      .filter(isPrimaryRole)
+      .filter(isSwitchableRole)
       .sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  /** Look up a primary role by exact id, then by case-insensitive name. */
+  /** Look up a switchable role by exact id, then by case-insensitive name. */
   function findRole(query: string): AgentDefinition | undefined {
-    const roles = primaryRoles();
+    const roles = switchableRoles();
     const q = query.trim();
     return (
       roles.find((r) => r.id === q) ??
@@ -302,10 +308,10 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
     return registrar.getRegisteredAgents().find((a) => a.id === id);
   }
 
-  /** Look up a switchable primary role for defaultRole. */
+  /** Look up a switchable top-level role for defaultRole. */
   function findDefaultRole(id: string): AgentDefinition | undefined {
     const role = findRegisteredRole(id);
-    return role !== undefined && isPrimaryRole(role) ? role : undefined;
+    return role !== undefined && isSwitchableRole(role) ? role : undefined;
   }
 
   /** Handler context first, then the attached host context when distinct. */
@@ -777,7 +783,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
         }
 
         // No arg — interactive selector.
-        const roles = primaryRoles();
+        const roles = switchableRoles();
         if (roles.length === 0) {
           context?.ui?.notify?.("No roles available", "warning");
           return;
@@ -814,7 +820,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
     registerShortcut.call(pi, cycleShortcut, {
       description: "Cycle to the next rolebox role",
       handler: async (ctx: unknown) => {
-        const roles = primaryRoles();
+        const roles = switchableRoles();
         if (roles.length === 0) return;
         const sessionId = resolveSessionId(undefined, ctx);
         const currentId = activeAgent.get(sessionId);
@@ -886,7 +892,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
         if (defaultRoleId === undefined) return;
         const role = findDefaultRole(defaultRoleId);
         if (role === undefined) {
-          log.warn("Configured defaultRole is not a registered primary role — ignoring", {
+          log.warn("Configured defaultRole is not a registered switchable role — ignoring", {
             defaultRole: defaultRoleId,
             ...(sessionId ? { sessionId } : {}),
           });
@@ -929,7 +935,7 @@ export function wireRoleSwitcher(options: RoleSwitcherOptions): RoleSwitcherWire
   }
 
   log.info("Role switcher wired", {
-    roles: primaryRoles().length,
+    roles: switchableRoles().length,
     cycleShortcut,
   });
 

@@ -585,13 +585,14 @@ export default async function(pi: PiExtensionApi): Promise<void> {
             return;
           }
           if (!roles.some((role) => role.id === requested)) {
-            log.warn("Project config defaultRole is not a registered primary role — ignoring", {
+            log.warn("Project config defaultRole is not a registered role — ignoring", {
               defaultRole: requested,
             });
             return;
           }
-          // Promote the target to primary and demote the other primaries
-          // before syncAllAgents registers the resolved definitions.
+          // Promote the target to primary and demote other primary or
+          // undefined-mode roles to `all` before syncAllAgents registers the
+          // resolved definitions.
           applyProjectConfig(roles, { defaultRole: requested });
           configuredDefaultRole = requested;
         },
@@ -1818,9 +1819,10 @@ export default async function(pi: PiExtensionApi): Promise<void> {
 
     // ── 4a. In-session role switching (Pi-only capability) ──────────────
     //
-    // Pi has no native agent picker. Surface rolebox roles as switchable
-    // primary agents via `/role`, a selector, and Ctrl+Shift+R — driven by
-    // the AgentDefinition registry. Gated by the `hasRoleSwitch` capability
+    // Pi has no native agent picker. Surface rolebox top-level roles (mode
+    // `primary` or `all`, undefined defaulting to `primary`) as switchable
+    // via `/role`, a selector, and Ctrl+Shift+R — driven by the
+    // AgentDefinition registry. Gated by the `hasRoleSwitch` capability
     // so other platforms (opencode has its own picker) are unaffected.
     //
     // Wired BEFORE chat activation: both subscribe to `session_start`, and

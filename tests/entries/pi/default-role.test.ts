@@ -76,12 +76,17 @@ function sessionCtx(
   sessionID: string,
   entries: unknown[] = [],
   notify: (message: string, level?: string) => void = () => {},
+  onStatus: (key: string, label: string) => void = () => {},
 ) {
   return {
     cwd: workspace,
     directory: workspace,
     hasUI: true,
-    ui: { notify, setStatus: () => {}, select: async () => undefined },
+    ui: {
+      notify,
+      setStatus: (key: string, label: string) => onStatus(key, label),
+      select: async () => undefined,
+    },
     sessionManager: {
       getSessionId: () => sessionID,
       getEntries: () => entries,
@@ -186,17 +191,31 @@ describe("Pi entry — project defaultRole", () => {
       { customType: "rolebox-active-role", data: { id: "role-b" } },
     ]);
 
-    // Other primaries were demoted before registration: role-a is no longer a
-    // switchable primary role.
+    // Other primaries were demoted to "all" before registration; top-level
+    // "all" roles remain switchable on Pi.
     const notifications: Array<{ message: string; level?: string }> = [];
+    const statuses: Array<{ key: string; label: string }> = [];
     const command = mockPi.commands.get("role");
     expect(command).toBeFunction();
     await command!(
       "role-a",
-      sessionCtx("sess-command", [], (message, level) => notifications.push({ message, level })),
+      sessionCtx(
+        "sess-command",
+        [],
+        (message, level) => notifications.push({ message, level }),
+        (key, label) => statuses.push({ key, label }),
+      ),
     );
-    expect(notifications).toContainEqual({ message: "Unknown role: role-a", level: "warning" });
-    expect(await runBeforeAgentStart("sess-command")).not.toContain("You are role A.");
+    expect(notifications).toContainEqual({
+      message: "Switched to Role A (role-a)",
+      level: "info",
+    });
+    expect(statuses).toContainEqual({ key: "rolebox-role", label: "role: Role A" });
+    expect(await runBeforeAgentStart("sess-command")).toContain("You are role A.");
+    expect(mockPi.appended.at(-1)).toEqual({
+      customType: "rolebox-active-role",
+      data: { id: "role-a" },
+    });
   });
 
   it("does not override an explicit persisted clear or persisted role", async () => {
