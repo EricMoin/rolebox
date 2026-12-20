@@ -68,7 +68,7 @@ export interface PiLightweightServiceStackOptions {
   /** Resolved roles whose functions/assets tools are assembled. */
   resolvedRoles: ResolvedRole[];
   /** Optional Pi session root override (passed to PiSessionAdapter). */
-  sessionDir?: string;
+  sessionDir?: string | (() => string | undefined);
   /** Real dispatch tools merged into the canonical surface when non-empty. */
   dispatchTools?: Record<string, CanonicalToolDef>;
   /** Loop tool overrides merged when non-empty. */

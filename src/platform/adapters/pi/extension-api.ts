@@ -12,6 +12,8 @@ export interface PiExtensionModelRegistry {
 
 export interface PiExtensionSessionManager {
   getSessionId?(): string | undefined;
+  /** Root/current session directory, when the host exposes it. */
+  getSessionDir?(): string | undefined;
   /** Session file path for the current session, when the host exposes it. */
   getSessionFile?(): string | undefined;
   /** Session entries used to restore persisted extension state. */
@@ -28,6 +30,7 @@ export interface PiExtensionUi {
 
 export interface PiExtensionContext {
   sessionDir?: string;
+  cwd?: string;
   modelRegistry?: PiExtensionModelRegistry;
   model?: string | { id?: string; modelID?: string; provider?: string };
   sessionManager?: PiExtensionSessionManager;
@@ -94,6 +97,8 @@ export type PiExtensionApi = Pick<
 > & {
   ctx?: PiExtensionContext;
   sessionDir?: string;
+  /** Effective Pi settings (defaultProvider/defaultModel), when exposed. */
+  getSettings?: () => unknown;
 };
 
 /** True only for a non-null, non-array object bag. */
@@ -140,6 +145,28 @@ export function extensionSessionFile(ctx: unknown): string | undefined {
   try {
     const file = (getSessionFile as () => unknown).call(sessionManager);
     return typeof file === "string" && file.length > 0 ? file : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve the Pi session directory from a handler/extension context:
+ * an explicit non-empty `ctx.sessionDir` wins, otherwise
+ * `ctx.sessionManager.getSessionDir()` is consulted (guarded, non-empty
+ * string only). Real Pi 1.10 exposes the directory only through the session
+ * manager; older hosts/mocks may still carry `ctx.sessionDir`.
+ */
+export function extensionSessionDir(ctx: unknown): string | undefined {
+  const direct = extensionNonEmptyString(ctx, "sessionDir");
+  if (direct !== undefined) return direct;
+  const sessionManager = extensionField(ctx, "sessionManager");
+  if (!isExtensionRecord(sessionManager)) return undefined;
+  const getSessionDir = sessionManager.getSessionDir;
+  if (typeof getSessionDir !== "function") return undefined;
+  try {
+    const dir = (getSessionDir as () => unknown).call(sessionManager);
+    return typeof dir === "string" && dir.length > 0 ? dir : undefined;
   } catch {
     return undefined;
   }

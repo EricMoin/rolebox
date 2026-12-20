@@ -50,16 +50,25 @@ export function expandPiSessionPath(p: string): string {
  * Logs and refusal messages match the previous adapter-private helpers.
  */
 export class PiSessionCatalog {
-  private readonly resolvedOverride?: string;
+  private readonly sessionDirInput?: string | (() => string | undefined);
   private readonly headerCache = new SessionHeaderCache();
 
-  constructor(sessionDir: string | undefined, private readonly log: Logger<ILogObj>) {
-    this.resolvedOverride = sessionDir;
+  constructor(
+    sessionDir: string | (() => string | undefined) | undefined,
+    private readonly log: Logger<ILogObj>,
+  ) {
+    this.sessionDirInput = sessionDir;
   }
 
   /** Resolve the session directory, expanding `~` if present. */
   resolvedDir(): string {
-    return expandPiSessionPath(this.resolvedOverride ?? defaultPiSessionDir());
+    const raw =
+      typeof this.sessionDirInput === "function"
+        ? this.sessionDirInput()
+        : this.sessionDirInput;
+    const override =
+      typeof raw === "string" && raw.trim().length > 0 ? raw : undefined;
+    return expandPiSessionPath(override ?? defaultPiSessionDir());
   }
 
   /**
@@ -72,6 +81,23 @@ export class PiSessionCatalog {
     if (!directory) return base;
     const normalized = resolve(expandPiSessionPath(directory));
     return join(base, encodePiWorkspaceDirName(normalized));
+  }
+
+  /**
+   * Candidate directories to scan for one workspace query.
+   *
+   * A default sessions root holds one encoded workspace subdirectory per
+   * workspace. A host-provided session root (`ctx.sessionManager.getSessionDir()`,
+   * including a custom `--session-dir`) may instead be the workspace's own
+   * session directory with files directly inside it, so the base directory is
+   * also a candidate. Callers still confine every returned file to the root.
+   */
+  candidateWorkspaceDirs(directory?: string): string[] {
+    const base = this.resolvedDir();
+    if (!directory) return [base];
+    const normalized = resolve(expandPiSessionPath(directory));
+    const encoded = join(base, encodePiWorkspaceDirName(normalized));
+    return encoded === base ? [base] : [encoded, base];
   }
 
   /**
@@ -158,16 +184,21 @@ export class PiSessionCatalog {
     };
 
     const files: string[] = [];
+    const seen = new Set<string>();
+    const pushFile = (filePath: string): void => {
+      if (seen.has(filePath)) return;
+      seen.add(filePath);
+      files.push(filePath);
+    };
     if (directory) {
-      for (const filePath of this.scanSessionFilePaths(
-        this.workspacePath(directory),
-        false,
-      )) {
-        files.push(filePath);
+      for (const scanDir of this.candidateWorkspaceDirs(directory)) {
+        for (const filePath of this.scanSessionFilePaths(scanDir, false)) {
+          pushFile(filePath);
+        }
       }
     } else {
       for (const filePath of this.scanSessionFilePaths(base, true)) {
-        files.push(filePath);
+        pushFile(filePath);
       }
     }
 

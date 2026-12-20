@@ -140,7 +140,7 @@ export class PiProcessSessionAdapter implements ISessionClient {
    */
   constructor(
     agentConfigs?: Map<string, PiProcessAgentConfig>,
-    sessionDir?: string,
+    sessionDir?: string | (() => string | undefined),
     options?: {
       activityHeartbeatIntervalMs?: number;
       maxRetainedProcessRecords?: number;

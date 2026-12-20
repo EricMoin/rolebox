@@ -75,6 +75,12 @@ export { hasInFlightToolPart };
 export class PiSessionAdapter implements ISessionClient {
   private _log: Logger<ILogObj>;
   private readonly _catalog: PiSessionCatalog;
+  /**
+   * Directory where Pi stores session JSONL files when a string override was
+   * supplied. A dynamic provider keeps this undefined and resolves at call
+   * time through the catalog.
+   */
+  public readonly sessionDir?: string;
 
   constructor(
     /**
@@ -83,8 +89,9 @@ export class PiSessionAdapter implements ISessionClient {
      * When omitted, resolved at call time from `PlatformPaths` so
      * `$PI_CODING_AGENT_DIR` is honored.
      */
-    public readonly sessionDir?: string,
+    sessionDir?: string | (() => string | undefined),
   ) {
+    this.sessionDir = typeof sessionDir === "string" ? sessionDir : undefined;
     this._log = createSubLogger("pi-session");
     this._catalog = new PiSessionCatalog(sessionDir, this._log);
   }
@@ -364,26 +371,27 @@ export class PiSessionAdapter implements ISessionClient {
    * subdirectories. Session ids come from the v3 header.
    */
   async list(directory?: string): Promise<SessionInfo[]> {
-    const scanDir = this._catalog.workspacePath(directory);
-    this._log.debug("list() scanning session directory", { scanDir });
-
-    if (!existsSync(scanDir)) {
-      this._log.debug("Session directory does not exist", { scanDir });
-      return [];
-    }
+    const scanDirs = this._catalog.candidateWorkspaceDirs(directory);
+    this._log.debug("list() scanning session directory", { scanDirs });
 
     const results: SessionInfo[] = [];
+    const seenFiles = new Set<string>();
     const shouldRecurse = !directory;
     const root = resolve(this._catalog.resolvedDir());
-    for (const filePath of this._catalog.scanSessionFilePaths(scanDir, shouldRecurse)) {
-      const confined = this._catalog.confineSessionPath(filePath, root);
-      if (!confined) {
-        this._log.warn("Skipping session file path outside session root", { filePath });
-        continue;
+    for (const scanDir of scanDirs) {
+      if (!existsSync(scanDir)) continue;
+      for (const filePath of this._catalog.scanSessionFilePaths(scanDir, shouldRecurse)) {
+        if (seenFiles.has(filePath)) continue;
+        seenFiles.add(filePath);
+        const confined = this._catalog.confineSessionPath(filePath, root);
+        if (!confined) {
+          this._log.warn("Skipping session file path outside session root", { filePath });
+          continue;
+        }
+        const data = await this._readSession(confined);
+        if (!data) continue;
+        results.push(this._sessionInfoFromData(data, directory));
       }
-      const data = await this._readSession(confined);
-      if (!data) continue;
-      results.push(this._sessionInfoFromData(data, directory));
     }
 
     // Sort by created time descending (newest first).

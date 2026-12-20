@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { PiSessionAdapter } from "../../../../../src/platform/adapters/pi/session/session.ts";
 import { encodePiWorkspaceDirName } from "../../../../../src/platform/adapters/pi/session/native-session.ts";
 
@@ -58,5 +58,53 @@ describe("PiSessionAdapter default session directory (M-14)", () => {
     const adapter = new PiSessionAdapter("~/custom-pi-sessions");
     const resolved = (adapter as any)._resolvedDir() as string;
     expect(resolved).toBe(join(homedir(), "custom-pi-sessions"));
+  });
+
+  it("resolves a dynamic provider at call time for list/get/read/fork", async () => {
+    const workspace = resolve(tempRoot, "workspace");
+    const dirA = join(tempRoot, "custom-a");
+    const dirB = join(tempRoot, "custom-b");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    const writeNative = (dir: string, id: string, text: string) => {
+      const header = {
+        type: "session",
+        version: 3,
+        id,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        cwd: workspace,
+      };
+      const message = {
+        type: "message",
+        id: "entry-1",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:01.000Z",
+        message: { role: "user", content: text, timestamp: 10 },
+      };
+      writeFileSync(
+        join(dir, `2026-01-01T00-00-00-000Z_${id}.jsonl`),
+        `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`,
+        "utf-8",
+      );
+    };
+    writeNative(dirA, "dynamic-session-a", "from a");
+    writeNative(dirB, "dynamic-session-b", "from b");
+
+    let current = dirA;
+    const adapter = new PiSessionAdapter(() => current);
+    const listedA = await adapter.list(workspace);
+    expect(listedA.map((session) => session.id)).toEqual(["dynamic-session-a"]);
+    expect(await adapter.get("dynamic-session-a", workspace)).not.toBeNull();
+    const messagesA = await adapter.messages("dynamic-session-a", { directory: workspace });
+    expect(messagesA).toHaveLength(1);
+
+    current = dirB;
+    const listedB = await adapter.list(workspace);
+    expect(listedB.map((session) => session.id)).toEqual(["dynamic-session-b"]);
+    expect(await adapter.get("dynamic-session-a", workspace)).toBeNull();
+    const forked = await adapter.fork("dynamic-session-b", { directory: workspace });
+    expect(forked).not.toBeNull();
+    expect(forked!.parentID).toBe("dynamic-session-b");
   });
 });

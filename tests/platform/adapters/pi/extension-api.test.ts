@@ -5,6 +5,7 @@ import {
   extensionEventSessionId,
   extensionField,
   extensionNonEmptyString,
+  extensionSessionDir,
   extensionSessionFile,
   extensionSessionId,
   extensionString,
@@ -62,6 +63,34 @@ describe("Pi extension-api safe field helpers", () => {
     expect(extensionSessionFile({ sessionManager: { getSessionFile: () => 42 } })).toBeUndefined();
     expect(extensionSessionFile({ sessionManager: {} })).toBeUndefined();
     expect(extensionSessionFile(undefined)).toBeUndefined();
+  });
+
+  it("reads the session directory from ctx.sessionDir or sessionManager.getSessionDir safely", () => {
+    expect(extensionSessionDir({ sessionDir: "/direct/sessions" })).toBe("/direct/sessions");
+    expect(
+      extensionSessionDir({
+        sessionManager: { getSessionDir: () => "/manager/sessions" },
+      }),
+    ).toBe("/manager/sessions");
+    expect(
+      extensionSessionDir({
+        sessionDir: "/direct/wins",
+        sessionManager: { getSessionDir: () => "/manager/loses" },
+      }),
+    ).toBe("/direct/wins");
+    expect(
+      extensionSessionDir({
+        sessionManager: {
+          getSessionDir: () => {
+            throw new Error("boom");
+          },
+        },
+      }),
+    ).toBeUndefined();
+    expect(extensionSessionDir({ sessionManager: { getSessionDir: () => "" } })).toBeUndefined();
+    expect(extensionSessionDir({ sessionManager: { getSessionDir: () => 42 } })).toBeUndefined();
+    expect(extensionSessionDir({ sessionDir: "" })).toBeUndefined();
+    expect(extensionSessionDir(undefined)).toBeUndefined();
   });
 });
 

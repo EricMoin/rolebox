@@ -82,7 +82,7 @@ export interface CreatePiTeamWiringDeps {
   /** Workspace used for boot recovery and member fallback. */
   readonly workspace?: string;
   /** Optional Pi session root for the default process adapter. */
-  readonly sessionDir?: string;
+  readonly sessionDir?: string | (() => string | undefined);
   /** Interactive top-level Pi session seam for creator auto-wake. */
   readonly interactive?: PiInteractiveSessionSeam;
   /** Test seam: replace the default PiProcessSessionAdapter. */

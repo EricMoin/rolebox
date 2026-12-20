@@ -1,4 +1,6 @@
 import { registerPiGraphWorker } from "../platform/adapters/pi/execution/graph-worker.ts";
+import { createPiHostState } from "../platform/adapters/pi/host-state.ts";
+import { resolvePiChildModel } from "../platform/adapters/pi/child-model.ts";
 import { buildGraphWorkerRolePrompt, findGraphWorkerRole } from "../prompt/graph-worker.ts";
 import { buildPublicAgentsBlock } from "../prompt/builder.ts";
 import { createGraphNotificationSender } from "../platform/graph-notifications.ts";
@@ -386,6 +388,8 @@ export interface PiStatusWireOptions {
   dispatchManager: {
     handleSessionStatus(sessionId: string, statusType: string): Promise<void> | void;
   };
+  /** Optional host-context observer invoked before event synthesis. */
+  observeContext?: (event: unknown, ctx: unknown) => void;
 }
 
 export interface PiStatusWireResult {
@@ -417,6 +421,7 @@ export function wirePiSessionStatusEvents(
 
     const onAgentStart = async (event: unknown, ctx: unknown): Promise<void> => {
       try {
+        options.observeContext?.(event, ctx);
         const canonical = eventBridge.normalize(event);
         const sessionID = resolveStatusSessionId(canonical, ctx);
         if (!sessionID) return;
@@ -437,6 +442,7 @@ export function wirePiSessionStatusEvents(
     // finishes with no retry/compaction pending — the turn is terminal.
     const onAgentSettled = async (event: unknown, ctx: unknown): Promise<void> => {
       try {
+        options.observeContext?.(event, ctx);
         const canonical = eventBridge.normalize(event);
         const sessionID = resolveStatusSessionId(canonical, ctx);
         if (!sessionID) return;
@@ -503,6 +509,47 @@ export default async function(pi: PiExtensionApi): Promise<void> {
   try {
     const isChildProcess = isPiChildProcess();
     const isTeamMemberProcess = isPiTeamMemberProcess();
+    // ── Host-state capture (real Pi has no pi.ctx / pi.sessionDir) ───────
+    const hostState = createPiHostState(pi);
+    let refreshRegisteredAgentConfigs = (): void => {};
+    let onSessionStartHandler: (event: unknown, ctx: unknown) => void = () => {};
+    const captureHostState = (
+      event: unknown,
+      ctx: unknown,
+      forceRefresh = false,
+    ): void => {
+      const previousModel = hostState.model();
+      const previousRegistry = hostState.modelRegistry();
+      const hadContext = hostState.context() !== undefined;
+      hostState.captureEvent(event, ctx);
+      const modelChanged =
+        hostState.model() !== previousModel ||
+        hostState.modelRegistry() !== previousRegistry;
+      if (
+        forceRefresh ||
+        (!hadContext && hostState.context() !== undefined) ||
+        modelChanged
+      ) {
+        refreshRegisteredAgentConfigs();
+      }
+    };
+    if (typeof pi.on === "function") {
+      pi.on("session_start" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
+        try {
+          captureHostState(event, ctx, true);
+          onSessionStartHandler(event, ctx);
+        } catch (err) {
+          log.debug("session_start host-state handler error", { error: formatError(err) });
+        }
+      });
+      pi.on("model_select" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
+        try {
+          captureHostState(event, ctx, true);
+        } catch (err) {
+          log.debug("model_select host-state handler error", { error: formatError(err) });
+        }
+      });
+    }
     // ── 1. Resolve directories (delegates to R5's PlatformPaths) ─────────
 
     const dirs = resolveRoleboxDirectories({
@@ -611,8 +658,10 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // ── 3. Create platform adapters ─────────────────────────────────────
 
     const eventBridge = new PiEventBridge();
-    // Pass sessionDir from Pi extension context if available.
-    const piSessionDir = pi.ctx?.sessionDir ?? pi.sessionDir;
+    // Dynamic session directory: real Pi 1.10 exposes it through the handler
+    // context's sessionManager.getSessionDir(); the legacy pi.ctx.sessionDir /
+    // pi.sessionDir fallbacks keep older hosts and mocks working.
+    const piSessionDir = (): string | undefined => hostState.sessionDir();
     const capabilities = piCapabilities();
 
     // ── Active-agent ref (Pi "current agent" bridge) ──────────────────────
@@ -680,7 +729,7 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     log.info("Platform adapters created", {
       events: "PiEventBridge",
       agents: "PiAgentRegistrar",
-      sessionDir: piSessionDir ?? "default",
+      sessionDir: piSessionDir() ?? "default",
       capabilities: capabilities.platformId,
     });
 
@@ -705,40 +754,32 @@ export default async function(pi: PiExtensionApi): Promise<void> {
 
     // Pi-specific: register agent configs on the process adapter.
     //
-    // Child model strings come from role.yaml (`provider/model-id`). pi
-    // 0.81.1 rejects ids whose provider is not in ITS model catalog
-    // (verified live: `Error: Model "openrouter-dev/anthropic/claude-haiku-4" not
-    // found`, exit 1, zero stdout events) — such a child previously
-    // produced an empty dispatch result and a completion gate that never
-    // fired. Resolve each id against pi's model registry first and fall
-    // back to the host session's currently active model, which is by
-    // construction a spawn-resolvable id.
+    // Child model strings come from role.yaml (`provider/model-id`). Pi
+    // rejects ids whose provider is not in its model catalog and bare ids that
+    // are ambiguous across providers. Resolve each id against the captured host
+    // model registry first (keeping resolvable configured models unchanged),
+    // otherwise fall back to the host's fully qualified provider/model, then to
+    // pi.getSettings() defaultProvider/defaultModel.
     function resolveChildModel(raw: string): string {
       try {
-        const slash = raw.indexOf("/");
-        const ctx = pi.ctx;
-        if (slash > 0 && slash < raw.length - 1) {
-          const provider = raw.slice(0, slash);
-          const id = raw.slice(slash + 1);
-          const found = ctx?.modelRegistry?.find?.(provider, id);
-          if (found) return raw; // resolvable as configured — keep it.
-        } else if (raw === "default") {
-          // `--model default` is also rejected by pi 0.81.1 ("Model
-          // \"default\" not found") — never pass it to a child.
-        } else {
-          return raw; // Non-provider-prefixed non-default id — pass through.
+        let settings: unknown;
+        try {
+          settings = typeof pi.getSettings === "function" ? pi.getSettings() : undefined;
+        } catch {
+          settings = undefined;
         }
-        // Fall back to the host session's active model id.
-        const host = ctx?.model;
-        const hostId =
-          typeof host === "string" ? host : (host?.id ?? host?.modelID);
-        if (typeof hostId === "string" && hostId.length > 0) {
-          log.debug("Child model not in pi registry — using host model", {
+        const resolved = resolvePiChildModel(raw, {
+          modelRegistry: hostState.modelRegistry(),
+          model: hostState.model(),
+          settings,
+        });
+        if (resolved !== raw) {
+          log.debug("Child model resolved via host/default fallback", {
             configured: raw,
-            host: hostId,
+            resolved,
           });
-          return hostId;
         }
+        return resolved;
       } catch (err) {
         log.debug("Child model resolution failed — passing through as-is", {
           model: raw,
@@ -771,9 +812,12 @@ export default async function(pi: PiExtensionApi): Promise<void> {
         }
       }
     }
-    for (const role of resolvedRoles) {
-      registerPiAgentConfigs([role], role.config.model);
-    }
+    refreshRegisteredAgentConfigs = () => {
+      for (const role of resolvedRoles) {
+        registerPiAgentConfigs([role], role.config.model);
+      }
+    };
+    refreshRegisteredAgentConfigs();
 
     log.info("Subagent lineage registered", {
       subagents: resolvedSubagents.size,
@@ -1402,6 +1446,7 @@ export default async function(pi: PiExtensionApi): Promise<void> {
       pi,
       eventBridge,
       dispatchManager,
+      observeContext: (event, ctx) => captureHostState(event, ctx),
     });
     bridgeUnsubscribers.push(statusWiring.unsubscribe);
 
@@ -1798,9 +1843,10 @@ export default async function(pi: PiExtensionApi): Promise<void> {
       if (typeof pi.on !== "function") return;
       subscribePiEvent(pi, piEventName, async (event: unknown, ctx: unknown) => {
         try {
+          captureHostState(event, ctx);
           const context = extensionContext(ctx) ?? extensionContext(pi.ctx);
-          if (context?.sessionManager?.getSessionId) {
-            graphSessionId = () => extensionSessionId(context);
+          if (context?.sessionManager?.getSessionId || hostState.sessionId()) {
+            graphSessionId = () => hostState.sessionId();
           }
           const canonical = eventBridge.normalize(event);
           await eventBridge.emit(canonical);
@@ -1970,6 +2016,7 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     if (typeof pi.on === "function") {
       pi.on("before_agent_start" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
         try {
+          captureHostState(event, ctx);
           interactiveSession?.observe("before_agent_start", event, ctx);
           const eventRecord: Record<string, unknown> =
             typeof event === "object" && event !== null ? event as Record<string, unknown> : {};
@@ -2094,7 +2141,7 @@ export default async function(pi: PiExtensionApi): Promise<void> {
             return { skillPaths: registrar.getSkillPathsForAgent(explicitAgent) };
           }
           const sessionId =
-            extensionEventSessionId(eventRecord, ctx) ?? extensionSessionId(pi.ctx);
+            extensionEventSessionId(eventRecord, ctx) ?? hostState.sessionId();
           const activeRole = activeAgent.get(sessionId);
           const skillPaths =
             activeRole !== null && activeRole.length > 0
