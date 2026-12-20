@@ -201,8 +201,8 @@ describe("Pi entry |loop| activation", () => {
     }
     shutdownDone = true;
 
-    // Shutdown persisted the loop state before disposing the coordinator.
-    const loopStateFile = join(piDir, ".rolebox", "state", `loops-${shortHash(piDir)}.json`);
+    // Shutdown persisted the loop state in the workspace-scoped store.
+    const loopStateFile = join(workspace, ".rolebox", "state", `loops-${shortHash(workspace)}.json`);
     const persisted = JSON.parse(readFileSync(loopStateFile, "utf-8")) as {
       loops: Array<{ id: string; state: { originSessionId: string; agent: string; mode: string; total: number; basePrompt: string } }>;
     };

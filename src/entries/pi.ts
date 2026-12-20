@@ -1040,7 +1040,12 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // persisted loop state from disk and reconcile it against dispatch task
     // status to resume interrupted loops after a restart.
 
-    loopStore = new LoopStore(dirs.configDir);
+    // Per-workspace loop state for top-level Pi; spawned children get an
+    // isolated per-pid store so they never load/save the parent's loops.
+    const loopStoreDirectory = isChildProcess
+      ? resolveChildDispatchStoreDir(process.pid, true)
+      : process.cwd();
+    loopStore = new LoopStore(loopStoreDirectory);
     const loopDispatchAdapter = new DispatchAdapter(
       dispatchManager,
       notifyClient,
@@ -1053,9 +1058,11 @@ export default async function(pi: PiExtensionApi): Promise<void> {
       },
     });
 
-    // Recovery: load persisted loops, reconcile against dispatch task state,
-    // restore into coordinator, and re-subscribe terminated listeners.
-    const loadedLoops = loopStore.load();
+    // Recovery: load persisted loops, reconcile against dispatch task state and
+    // restore into the coordinator. Children never read persisted loop state;
+    // top-level Pi resubscribes only the matching session on session_start /
+    // agent_settled instead of eagerly touching every stale loop here.
+    const loadedLoops = isChildProcess ? null : loopStore.load();
     let reconciledCount = 0;
     if (loadedLoops && loadedLoops.size > 0) {
       const reconciled = await loopStore.reconcile(loadedLoops, async (taskId) => {
@@ -1069,7 +1076,6 @@ export default async function(pi: PiExtensionApi): Promise<void> {
         loopCoordinator.restoreState(state);
       }
       reconciledCount = reconciled.size;
-      await loopCoordinator.reSubscribeListeners();
       log.info("Loop state recovered", {
         loaded: loadedLoops.size,
         restored: reconciledCount,
@@ -2012,13 +2018,31 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // wiring these handlers would re-run parent-side loop lifecycle
     // machinery on top of the --append-system-prompt it already received.
     if (!isChildProcess && typeof pi.on === "function") {
+      const loopSessionIdOf = (event: unknown, ctx: unknown): string | undefined =>
+        extensionEventSessionId(isExtensionRecord(event) ? event : {}, ctx) ??
+        hostState.sessionId();
+
+      // session_start: resubscribe only the current session's persisted loops.
+      pi.on("session_start" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
+        try {
+          const sessionId = loopSessionIdOf(event, ctx);
+          if (!sessionId) return;
+          await loopCoordinator.reSubscribeListeners(sessionId);
+          log.debug("session_start: loop listeners re-subscribed", { sessionId });
+        } catch (err) {
+          log.debug("session_start loop handler error", { error: formatError(err) });
+        }
+      });
+
       // agent_settled: fires after agent finishes and no retry/compaction
       // is pending. Use this to recover loops whose workers completed
       // while the agent was busy streaming or processing.
-      pi.on("agent_settled" satisfies PiEventType, async (_event: unknown, _ctx: unknown) => {
+      pi.on("agent_settled" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
         try {
-          await loopCoordinator.reSubscribeListeners();
-          log.debug("agent_settled: loop listeners re-subscribed");
+          const sessionId = loopSessionIdOf(event, ctx);
+          if (!sessionId) return;
+          await loopCoordinator.reSubscribeListeners(sessionId);
+          log.debug("agent_settled: loop listeners re-subscribed", { sessionId });
         } catch (err) {
           log.debug("agent_settled loop handler error", { error: formatError(err) });
         }
@@ -2030,7 +2054,7 @@ export default async function(pi: PiExtensionApi): Promise<void> {
       // all resources.
       pi.on("session_shutdown" satisfies PiEventType, async (_event: unknown, ctx: unknown) => {
         try {
-          const sessionId = extensionSessionId(ctx);
+          const sessionId = extensionSessionId(ctx) ?? hostState.sessionId();
           if (sessionId) {
             await loopCoordinator.cancelNow(sessionId);
             log.debug("session_shutdown: cancelled loop", { sessionId });
