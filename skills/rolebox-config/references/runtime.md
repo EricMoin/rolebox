@@ -648,6 +648,25 @@ switches (or keeps the current model on restore), surfaces a `ui.notify`
 `warning` when UI exists plus `log.warn` on every host, and never throws in
 non-UI/print/JSON modes.
 
+Pi TUI startup header: a top-level Pi extension that initializes with at least
+one resolved role installs a rolebox-branded startup header through
+`ctx.ui.setHeader` on every interactive TUI `session_start`
+(`startup`/`reload`/`new`/`resume`/`fork`). Pi resets extension UI and restores
+its built-in header on reload and session switches, so the header is
+reapplied each time. The component embeds brand-colored half-block logo art
+(sky `#38BDF8`/`#0EA5E9`/`#0284C7` on a `#0D1117` tile with a white R) plus a
+`rolebox` wordmark and a tagline when width permits, styles text with the Pi
+`text`/`muted` theme tokens so it follows light and dark themes, measures
+ANSI/wide-character display width so every line fits, and falls back to a
+compact colored `R` badge + `rolebox` text header on narrow widths and Apple
+Terminal. It replaces Pi's whole built-in header (version line, key hints and
+onboarding are hidden), has no rolebox option or opt-out, and is skipped on
+failed/zero-role initialization, in child processes, outside
+`ctx.mode === "tui"`, when the handler context lacks `mode`/`ui.setHeader`, and
+when `pi.getSettings().quietStartup` is `true` (`"header"` still shows the
+header). The CLI `--verbose` override of `quietStartup` is not visible to the
+extension API, so a quiet startup with `--verbose` keeps Pi's built-in header.
+
 Declare custom hooks in `role.yaml`:
 
 ```yaml

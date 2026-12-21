@@ -50,6 +50,7 @@ import {
   resolvePiTeamWorkspace,
 } from "../platform/adapters/pi/execution/child-mode.ts";
 import { wireRoleSwitcher } from "../platform/adapters/pi/roles/role-switcher.ts";
+import { wirePiHeader } from "../platform/adapters/pi/header.ts";
 import { createActiveAgentRef } from "../platform/adapters/pi/roles/active-agent.ts";
 import type { ToolInterceptorHooks } from "../platform/adapters/pi/tools/tool-interceptor.ts";
 import { createComputerTools } from "../computer/index.ts";
@@ -2248,6 +2249,16 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     piTeamWiring.markReady();
 
     // ── 9. Initialization complete ─────────────────────────────────────
+
+    // Install the rolebox-branded TUI startup header after every other
+    // initialization step has succeeded, so an initialization failure or the
+    // zero-resolved-roles early return above leaves Pi's built-in header
+    // untouched. Pi resets extension UI on reload/session switches and emits
+    // session_start again, so the header is applied per TUI session_start.
+    if (!isChildProcess) {
+      wirePiHeader({ pi });
+      log.info("Pi TUI header wiring registered");
+    }
 
     const agentCount = registrar.getRegisteredAgents().length;
     log.info("Pi extension initialized", {

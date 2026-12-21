@@ -22,10 +22,45 @@ export interface PiExtensionSessionManager {
   getLeafId?(): string | null;
 }
 
+/** Minimal TUI component contract accepted by Pi's header/footer slots. */
+export interface PiExtensionComponent {
+  render(width: number): string[];
+  invalidate(): void;
+  dispose?(): void;
+}
+
+/**
+ * Minimal structural view of Pi's Theme passed to custom UI component
+ * factories. Only the members the rolebox header reads are named.
+ */
+export interface PiExtensionTheme {
+  /** Color `text` with a theme token (for example `"text"` or `"muted"`). */
+  fg?(color: string, text: string): string;
+  /** Bold `text` using the host's styling. */
+  bold?(text: string): string;
+  /** Terminal color support reported by the active theme. */
+  getColorMode?(): "truecolor" | "256color";
+}
+
+/** Component factory accepted by `ctx.ui.setHeader()`. */
+export type PiHeaderFactory = (
+  tui: unknown,
+  theme: PiExtensionTheme,
+) => PiExtensionComponent;
+
+/** Pi run mode (`ctx.mode`); only `"tui"` is the interactive terminal UI. */
+export type PiExtensionMode = "tui" | "rpc" | "json" | "print";
+
 export interface PiExtensionUi {
   setStatus?(key: string, value: string | undefined): void;
   notify?(message: string, type?: "info" | "warning" | "error"): void;
   select?(title: string, options: string[]): Promise<string | undefined>;
+  /**
+   * Replace Pi's whole interactive startup header with a custom component
+   * factory, or `undefined` to restore the built-in header. Present on Pi's
+   * TUI UI context; older hosts and non-TUI mocks may omit it.
+   */
+  setHeader?(factory: PiHeaderFactory | undefined): void;
 }
 
 export interface PiExtensionContext {
@@ -36,6 +71,8 @@ export interface PiExtensionContext {
   sessionManager?: PiExtensionSessionManager;
   hasUI?: boolean;
   ui?: PiExtensionUi;
+  /** Current Pi run mode, when exposed by the host handler context. */
+  mode?: PiExtensionMode;
   /** Host reports whether the current agent turn is idle, when exposed. */
   isIdle?(): boolean;
 }

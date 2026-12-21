@@ -52,6 +52,27 @@ Pi also enforces these host-side limits:
   Reload emits `session_shutdown`/`session_start`/`resources_discover`; rolebox
   disposes its old runtime, reinitializes and restores the session's persisted
   role (including a persisted `defaultRole` activation) before rediscovery.
+- In interactive TUI mode (`ctx.mode === "tui"`), a top-level Pi extension that
+  initializes with at least one resolved role replaces Pi's whole startup header
+  (logo, version line, key hints and onboarding) with a rolebox-branded header
+  on every `session_start` (`startup`/`reload`/`new`/`resume`/`fork`), because
+  Pi resets extension UI and restores its built-in header each time. The header
+  embeds a brand-colored half-block cube logo (sky `#38BDF8`/`#0EA5E9`/`#0284C7`
+  on a `#0D1117` tile with a white R) plus a `rolebox` wordmark and, when the
+  terminal is wide enough, the tagline `Composable AI agent teams, defined in
+  YAML.` Text uses Pi theme tokens (`text`, `muted`) so it follows light and
+  dark themes; every line is measured for ANSI/wide-character display width and
+  fits the terminal width. Narrow terminals and Apple Terminal (whose
+  half-block rows misalign) get a compact colored `R` badge + `rolebox` text
+  header instead. The header is skipped when initialization fails or resolves
+  zero roles, in child processes, outside `ctx.mode === "tui"` (`rpc`/`json`/
+  `print`), when the handler context or host lacks `mode`/`ui.setHeader`, or
+  when Pi's `quietStartup` setting is `true` (`quietStartup: "header"` still
+  shows the header). There is no rolebox configuration option or opt-out.
+  Because this replaces the entire header, Pi's built-in version line, key
+  hints and onboarding are hidden while rolebox is active. Pi's CLI `--verbose`
+  override of `quietStartup` is not observable through the extension API, so a
+  quiet startup with `--verbose` keeps Pi's built-in header.
 - `session_*` tools validate the model-controlled `session_id`: non-empty,
   at most 200 characters, characters `[A-Za-z0-9._-]` only, not `.`/`..`, no
   `..` substring, no trailing `.`, no Windows reserved device name
