@@ -15,7 +15,6 @@ Key scripts (`package.json`):
 | Script | Command |
 | --- | --- |
 | `build` | `node --import tsx scripts/build-all.ts` |
-| `build:entry-aliases` | `node --import tsx scripts/build-entry-aliases.ts` |
 | `build:tui` | `node --import tsx scripts/build-tui.ts` |
 | `build:dsh-web-client` | `node --import tsx scripts/build-dsh-web-client.ts` |
 | `typecheck` | `tsc --noEmit && tsc -p tsconfig.scripts.json && tsc -p tsconfig.tui-tests.json` |

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,8 +51,22 @@ try {
   const packed = command(process.execPath, [npmCli, "pack", "--json", "--pack-destination", scratch], packedProject);
   const manifest = JSON.parse(packed.slice(packed.indexOf("[\n"), packed.lastIndexOf("]") + 1)) as Array<{ filename: string; files: Array<{ path: string }> }>;
   const archive = join(scratch, manifest[0]!.filename);
+  for (const legacy of ["pi-extension", "dsh-plugin"]) {
+    for (const suffix of [".js", ".d.ts", ".js.map", ".d.ts.map"]) {
+      assert(
+        !existsSync(join(packedProject, "dist", `${legacy}${suffix}`)),
+        `legacy alias artifact must not be built: dist/${legacy}${suffix}`,
+      );
+    }
+  }
   assert(manifest[0]!.files.some(file => file.path === "dist/cli/main.js"));
+  assert(manifest[0]!.files.some(file => file.path === "dist/entries/pi.js"));
+  assert(manifest[0]!.files.some(file => file.path === "dist/entries/dsh.js"));
   assert(manifest[0]!.files.some(file => file.path === "dist/entries/antigravity.js"));
+  assert(
+    !manifest[0]!.files.some(file => /^dist\/(?:pi-extension|dsh-plugin)(?:\.|$)/.test(file.path)),
+    "legacy entry alias artifacts must not be packed",
+  );
   assert(manifest[0]!.files.some(file => file.path === "dist/platform/adapters/antigravity/hooks/hook-runner.js"));
   for (const moduleName of ["launcher-process", "relay-process"]) {
     assert(manifest[0]!.files.some(file => file.path === `dist/platform/adapters/codex/desktop/${moduleName}.js`));
@@ -137,6 +152,14 @@ try {
     await import("rolebox/pi");
     await import("rolebox/dsh");
     console.log("packed ESM entries: PASS");
+    for (const legacy of ["pi-extension.js", "dsh-plugin.js"]) {
+      await assert.rejects(
+        import(new URL("./node_modules/rolebox/dist/" + legacy, import.meta.url).href),
+        (error) => Boolean(error && error.code === "ERR_MODULE_NOT_FOUND"),
+        "legacy alias must not be published: " + legacy,
+      );
+    }
+    console.log("packed legacy entry aliases absent: PASS");
     const packageUrl = pathToFileURL(require.resolve("rolebox/package.json"));
     const { darwinComputerUse } = await import(new URL("./dist/computer/drivers/darwin/index.js", packageUrl));
     const capture = darwinComputerUse.capturePlan({ path: "/tmp/capture.png", windowId: 42 }, {});

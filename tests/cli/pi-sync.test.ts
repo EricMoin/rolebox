@@ -101,6 +101,40 @@ describe("rolebox sync pi", () => {
     expect(second.logs.join("\n")).toContain("already registered");
   });
 
+  it.each(["dist/pi-extension.js", "src/pi-extension.ts"])(
+    "treats legacy settings entry %s as unregistered and appends the canonical entry",
+    async (legacyRelative) => {
+      mkdirSync(piDir, { recursive: true });
+      const settingsPath = join(piDir, "settings.json");
+      const legacyPath = join(PACKAGE_ROOT, legacyRelative);
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({ theme: "dark", extensions: [legacyPath] }),
+        "utf-8",
+      );
+      expect(getPlatformDescriptor("pi").detectIntegration()).toMatchObject({
+        registered: false,
+        detail: "not found in pi settings",
+      });
+
+      const first = await runSyncPi();
+      expect(first.error).toBeUndefined();
+      expect(first.logs.join("\n")).toContain("Pi extension: registered");
+      const parsed = JSON.parse(readFileSync(settingsPath, "utf-8")) as Record<string, unknown>;
+      expect(parsed.theme).toBe("dark");
+      expect(parsed.extensions).toEqual([legacyPath, ENTRY_PATH]);
+      expect(getPlatformDescriptor("pi").detectIntegration()).toMatchObject({
+        registered: true,
+        detail: "registered",
+      });
+
+      const second = await runSyncPi();
+      expect(second.error).toBeUndefined();
+      expect(second.logs.join("\n")).toContain("already registered");
+      expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual(parsed);
+    },
+  );
+
   it("preserves other settings keys and refuses malformed settings", async () => {
     mkdirSync(piDir, { recursive: true });
     const settingsPath = join(piDir, "settings.json");

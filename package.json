@@ -62,7 +62,6 @@
     "build": "node --import tsx scripts/build-all.ts",
     "build:clean": "node --import tsx scripts/clean-dist.ts",
     "build:bin-executable": "node --import tsx scripts/mark-bin-executable.ts",
-    "build:entry-aliases": "node --import tsx scripts/build-entry-aliases.ts",
     "build:tui": "node --import tsx scripts/build-tui.ts",
     "build:dsh-web-client": "node --import tsx scripts/build-dsh-web-client.ts",
     "prepack": "node --import tsx scripts/npm-readme.ts absolute",

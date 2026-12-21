@@ -263,13 +263,6 @@ after its turn ends. Otherwise, use `graph_wait` as the fallback instead of poll
 before background notifications can wake it.
 Details and supported boundaries: [docs/codex.md](docs/codex.md).
 
-<details>
-<summary><strong>Deprecated entry paths</strong></summary>
-
-The former `dist/pi-extension.js` and `dist/dsh-plugin.js` artifacts still resolve as generated re-export aliases, but they are deprecated — new checkouts and profile rows should use the canonical `dist/entries/*.js` paths instead.
-
-</details>
-
 ---
 
 ## Roles

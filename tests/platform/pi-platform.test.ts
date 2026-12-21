@@ -122,6 +122,21 @@ describe("pi registry descriptor", () => {
     expect(getPlatformDescriptor("pi").detectIntegration()?.registered).toBe(true);
   });
 
+  it("rejects removed legacy entry aliases while recognizing the canonical entry", () => {
+    for (const legacy of ["dist/pi-extension.js", "src/pi-extension.ts"]) {
+      writeSettings({ extensions: [join(PACKAGE_ROOT, legacy)] });
+      const integration = getPlatformDescriptor("pi").detectIntegration();
+      expect(integration?.registered).toBe(false);
+      expect(integration?.detail).toBe("not found in pi settings");
+    }
+
+    writeSettings({ extensions: [ENTRY_PATH] });
+    expect(getPlatformDescriptor("pi").detectIntegration()).toMatchObject({
+      registered: true,
+      detail: "registered",
+    });
+  });
+
   it("registers through postSync and round-trips detection idempotently", async () => {
     const descriptor = getPlatformDescriptor("pi");
     const log: Array<{ line: string; level?: string }> = [];

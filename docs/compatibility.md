@@ -46,6 +46,10 @@ The top-level `copilot.enabled`, `copilot.rules` and `copilot.llm` keys were rem
 
 The replacement is `copilot.draft`, which configures the composer draft suggester — a dsh web feature (host `POST /rolebox/copilot/suggest` route plus the composer tool-row button in the dsh web client). It has no effect on other harnesses. **Built-in function auto-continuation is unchanged**: it remains a separate policy driven by active functions and their completion conditions, and is not configured through `copilot`. See [copilot.md](copilot.md) for the new block and behavior.
 
+### Legacy entry aliases removed
+
+The former `dist/pi-extension.js` and `dist/dsh-plugin.js` entry aliases are no longer built or published, and the `build:entry-aliases` build step is gone. Point existing Pi `settings.json` `extensions` entries at `dist/entries/pi.js`, and DSH profile patch rows that named `dist/dsh-plugin.js` at `dist/entries/dsh.js`. A Pi settings entry that still names `dist/pi-extension.js` (or the removed `src/pi-extension.ts`) is no longer reported as registered by `rolebox status` or treated as already registered by `rolebox sync pi`; sync appends the canonical `dist/entries/pi.js` entry unless top-level `extensions` filters exclude it. Stale alias files in an existing `dist/` tree are cleared by the next `npm run build`, which empties `dist/` before compiling.
+
 ## Pi parity status
 
 Rolebox's Pi extension (`src/entries/pi.ts`) registers the full shared opencode tool surface through `PiLightweightServiceStack`; parity is enforced by `tests/platform/adapters/pi/parity.test.ts`.

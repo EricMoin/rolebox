@@ -243,9 +243,7 @@ function findRoleboxPackageRoot(): string | undefined {
 
 const ROLEBOX_ENTRY_RELATIVE_CANDIDATES = [
   join("dist", "entries", "pi.js"),
-  join("dist", "pi-extension.js"),
   join("src", "entries", "pi.ts"),
-  join("src", "pi-extension.ts"),
 ];
 
 function roleboxEntryPaths(manifest: PiPackageManifest): string[] {

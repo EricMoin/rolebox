@@ -179,6 +179,67 @@ describe("detectPiIntegration", () => {
     expect(detectPiIntegration(otherDir).registered).toBe(false);
   });
 
+  it("rejects removed legacy entry paths while keeping canonical entries", () => {
+    for (const legacy of ["dist/pi-extension.js", "src/pi-extension.ts"]) {
+      const configDir = temporaryConfig();
+      writeSettings(configDir, { extensions: [join(PACKAGE_ROOT, legacy)] });
+      expect(detectPiIntegration(configDir)).toMatchObject({
+        registered: false,
+        invalid: false,
+      });
+      expect(detectPiIntegration(configDir)).not.toHaveProperty("via");
+    }
+
+    const relativeDir = temporaryConfig();
+    writeSettings(relativeDir, {
+      extensions: [relative(relativeDir, join(PACKAGE_ROOT, "dist", "pi-extension.js"))],
+    });
+    expect(detectPiIntegration(relativeDir).registered).toBe(false);
+
+    const canonicalSourceDir = temporaryConfig();
+    writeSettings(canonicalSourceDir, {
+      extensions: [join(PACKAGE_ROOT, "src", "entries", "pi.ts")],
+    });
+    expect(detectPiIntegration(canonicalSourceDir)).toMatchObject({
+      registered: true,
+      via: "extension",
+    });
+  });
+
+  it("rejects existing legacy alias files in a rolebox package checkout", () => {
+    const configDir = temporaryConfig();
+    const checkout = fakeRoleboxPackage(configDir, "rolebox", "legacy-checkout");
+    mkdirSync(join(checkout, "src"), { recursive: true });
+    writeFileSync(join(checkout, "dist", "pi-extension.js"), "export default 1;\n", "utf-8");
+    writeFileSync(join(checkout, "src", "pi-extension.ts"), "export default 1;\n", "utf-8");
+
+    for (const legacy of ["dist/pi-extension.js", "src/pi-extension.ts"]) {
+      writeSettings(configDir, { extensions: [join(checkout, legacy)] });
+      expect(detectPiIntegration(configDir).registered).toBe(false);
+    }
+
+    writeSettings(configDir, {
+      extensions: [join(checkout, "dist", "entries", "pi.js")],
+    });
+    expect(detectPiIntegration(configDir)).toMatchObject({
+      registered: true,
+      via: "extension",
+    });
+  });
+
+  it("does not fall back to a legacy alias when top-level filters exclude the canonical entry", () => {
+    const configDir = temporaryConfig();
+    writeSettings(configDir, {
+      extensions: [
+        join(PACKAGE_ROOT, "dist", "pi-extension.js"),
+        ENTRY_PATH,
+        "!**/pi.js",
+      ],
+    });
+    expect(detectPiIntegration(configDir).registered).toBe(false);
+    expect(() => registerPiExtension(configDir, ENTRY_PATH)).toThrow("!**/pi.js");
+  });
+
   it("detects a separate rolebox package checkout and uses plain entries for overrides", () => {
     const configDir = temporaryConfig();
     const checkout = fakeRoleboxPackage(configDir, "rolebox");
@@ -499,6 +560,45 @@ describe("registerPiExtension", () => {
       via: "extension",
     });
     expect(readFileSync(settingsPath, "utf-8")).toBe(afterFirst);
+  });
+
+  it("appends the canonical entry when settings only name a removed legacy path", () => {
+    for (const legacy of ["dist/pi-extension.js", "src/pi-extension.ts"]) {
+      const configDir = temporaryConfig();
+      const legacyPath = join(PACKAGE_ROOT, legacy);
+      const settings = { theme: "dark", extensions: [legacyPath] };
+      writeSettings(configDir, settings);
+      expect(findRoleboxPiRegistration(settings, configDir)).toEqual({ registered: false });
+      expect(detectPiIntegration(configDir)).toMatchObject({
+        registered: false,
+        invalid: false,
+      });
+
+      const result = registerPiExtension(configDir, ENTRY_PATH);
+      expect(result).toMatchObject({
+        changed: true,
+        alreadyRegistered: false,
+        settingsPath: piSettingsPath(configDir),
+        entryPath: ENTRY_PATH,
+      });
+      const afterFirst = readFileSync(piSettingsPath(configDir), "utf-8");
+      expect(JSON.parse(afterFirst)).toEqual({
+        theme: "dark",
+        extensions: [legacyPath, ENTRY_PATH],
+      });
+      expect(detectPiIntegration(configDir)).toMatchObject({
+        registered: true,
+        via: "extension",
+      });
+
+      const second = registerPiExtension(configDir, ENTRY_PATH);
+      expect(second).toMatchObject({
+        changed: false,
+        alreadyRegistered: true,
+        via: "extension",
+      });
+      expect(readFileSync(piSettingsPath(configDir), "utf-8")).toBe(afterFirst);
+    }
   });
 
   it("registers into zero-byte settings while preserving the file mode and rejecting whitespace", () => {
