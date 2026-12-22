@@ -2,6 +2,10 @@ import { bold, dim, red, green, cyan, yellow, border, white, stripAnsi } from ".
 import type { MonitorSnapshot, TaskSnapshot } from "../monitor/monitor-reader.ts";
 import { computeSnapshotHealth } from "../../../platform/state/health.ts";
 import { formatDuration, truncate, statusGlyph, statusColor, statusCell, contentWidth, isNarrow } from "../monitor/monitor-helpers.ts";
+import { escapeForDisplay } from "../../display-safety.ts";
+import { writeStdoutLine } from "../../support/output.ts";
+import { truncatePaletteText } from "../../support/color.ts";
+import { displayWidth } from "../../../utils/text-format.ts";
 
 // ── Layout helper ──────────────────────────────────────────────────
 
@@ -15,11 +19,11 @@ export function panel(title: string, lines: string[]): void {
   const narrow = isNarrow();
 
   if (narrow) {
-    console.log("");
-    console.log(`  ${bold(cyan(title))}`);
-    console.log(`  ${border("\u2500".repeat(Math.min(w, 50)))}`);
+    writeStdoutLine("");
+    writeStdoutLine(`  ${bold(cyan(title))}`);
+    writeStdoutLine(`  ${border("\u2500".repeat(Math.min(w, 50)))}`);
     for (const line of lines) {
-      console.log(`  ${line}`);
+      writeStdoutLine(`  ${line}`);
     }
     return;
   }
@@ -29,18 +33,20 @@ export function panel(title: string, lines: string[]): void {
   const titleWidth = stripAnsi(titlePart).length;
   const fillLen = Math.max(1, w - 4 - titleWidth); // "┌ " + title + " ──... ┐"
   const borderTop = `  ${border("\u250c ")}${titlePart} ${border("\u2500".repeat(fillLen))}${border("\u2510")}`;
-  console.log(borderTop);
+  writeStdoutLine(borderTop);
 
   const innerWidth = w - 4; // 2 border chars each side
   for (const line of lines) {
     const trimmed = line.replace(/^  /, "");
-    const content = stripAnsi(trimmed).length > innerWidth ? truncate(trimmed, innerWidth) : trimmed;
-    const padLen = Math.max(0, innerWidth - stripAnsi(content).length);
-    console.log(`  ${border("\u2502 ")}${content}${" ".repeat(padLen)}${border(" \u2502")}`);
+    const content = displayWidth(trimmed) > innerWidth
+      ? truncatePaletteText(trimmed, innerWidth)
+      : trimmed;
+    const padLen = Math.max(0, innerWidth - displayWidth(content));
+    writeStdoutLine(`  ${border("\u2502 ")}${content}${" ".repeat(padLen)}${border(" \u2502")}`);
   }
 
   const borderBottom = `  ${border("\u2514")}${border("\u2500".repeat(w - 2))}${border("\u2518")}`;
-  console.log(borderBottom);
+  writeStdoutLine(borderBottom);
 }
 
 // ── Filtering & Sorting ────────────────────────────────────────────
@@ -138,22 +144,23 @@ export function renderTasks(
     for (const t of visible) {
       const icon = statusGlyph(t.status);
       const color = statusColor(t.status);
-      const statusPart = color(`${icon} ${t.status}`);
-      const descPart = (t.description || "").slice(0, 40);
-      lines.push(`  ${statusPart}  ${bold(truncate(t.agent, 20))}  ${descPart}`);
+      const statusPart = color(`${icon} ${escapeForDisplay(t.status)}`);
+      const descPart = escapeForDisplay((t.description || "").slice(0, 40));
+      lines.push(`  ${statusPart}  ${bold(truncate(escapeForDisplay(t.agent), 20))}  ${descPart}`);
       if (t.error) {
-        const errMsg = t.error.startsWith("Error:") ? t.error.slice(6).trim() : t.error;
-        lines.push(`    ${border("\u2514\u2500")} ${red(errMsg)}`);
+        const rawErr = t.error.startsWith("Error:") ? t.error.slice(6).trim() : t.error;
+        lines.push(`    ${border("\u2514\u2500")} ${red(escapeForDisplay(rawErr))}`);
       }
       if (tailChars > 0 && t.resultPreview) {
         const previewLines = t.resultPreview.split("\n").slice(0, 3);
         for (const pl of previewLines) {
-          lines.push(`    ${border("\u2502")} ${dim(pl)}`);
+          lines.push(`    ${border("\u2502")} ${dim(escapeForDisplay(pl))}`);
         }
       }
     }
   } else {
-    // Default sort by urgency: running → pending → error → completed → cancelled → timeout
+    // Default sort by urgency: running → pending → error → completed → cancelled → timeout.
+    // An explicit `--sort` field keeps the order selected by filterAndSortTasks.
     const urgencyOrder: Record<string, number> = {
       running: 0,
       pending: 1,
@@ -162,9 +169,11 @@ export function renderTasks(
       cancelled: 4,
       timeout: 5,
     };
-    const sorted = [...visible].sort(
-      (a, b) => (urgencyOrder[a.status] ?? 99) - (urgencyOrder[b.status] ?? 99),
-    );
+    const explicitSort =
+      sortField === "status" || sortField === "agent" || sortField === "duration" || sortField === "started";
+    const sorted = explicitSort
+      ? visible
+      : [...visible].sort((a, b) => (urgencyOrder[a.status] ?? 99) - (urgencyOrder[b.status] ?? 99));
 
     // Fixed-width columns
     const agentW = 20;
@@ -176,14 +185,14 @@ export function renderTasks(
 
     for (const t of sorted) {
       const sc = statusCell(t.status);
-      const agentPart = bold(truncate(t.agent, agentW).padEnd(agentW));
-      const descPart = truncate((t.description || ""), descW).padEnd(descW);
+      const agentPart = bold(truncate(escapeForDisplay(t.agent), agentW).padEnd(agentW));
+      const descPart = truncate(escapeForDisplay(t.description || ""), descW).padEnd(descW);
       const durPart = t.status === "pending" ? dim("\u2014".padStart(durW)) : dim(formatDuration(t.durationMs).padStart(durW));
       lines.push(`  ${sc} ${agentPart} ${descPart} ${durPart}`);
 
       if (t.error) {
-        const errMsg = t.error.startsWith("Error:") ? t.error.slice(6).trim() : t.error;
-        lines.push(`  ${" ".repeat(statusW + 1)}${border("\u2514\u2500")} ${red(errMsg)}`);
+        const rawErr = t.error.startsWith("Error:") ? t.error.slice(6).trim() : t.error;
+        lines.push(`  ${" ".repeat(statusW + 1)}${border("\u2514\u2500")} ${red(escapeForDisplay(rawErr))}`);
       }
 
       if (tailChars > 0 && t.resultPreview) {
@@ -192,7 +201,7 @@ export function renderTasks(
         lines.push(`  ${" ".repeat(statusW + 1)}${border("\u2564\u2500 output")}${charsLabel}`);
         const previewLines = t.resultPreview.split("\n");
         for (const pl of previewLines) {
-          lines.push(`  ${" ".repeat(statusW + 1)}${border("\u2502")} ${pl}`);
+          lines.push(`  ${" ".repeat(statusW + 1)}${border("\u2502")} ${escapeForDisplay(pl)}`);
         }
         lines.push(`  ${" ".repeat(statusW + 1)}${border("\u2570\u2500")}`);
       }

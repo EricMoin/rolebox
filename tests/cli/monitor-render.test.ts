@@ -61,23 +61,58 @@ async function importMonitor() {
 // ── renderSystemPulse ────────────────────────────────────────
 
 describe("renderSystemPulse", () => {
-  it("renders ACTIVE health for running tasks with ANSI codes", async () => {
+  const ENV_KEYS = ["NO_COLOR", "CI", "TERM", "TEST"] as const;
+
+  function withColorEnvironment(
+    options: { isTTY: boolean; env?: Partial<Record<(typeof ENV_KEYS)[number], string>> },
+    fn: () => void,
+  ): void {
+    const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+    const savedIsTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    Object.defineProperty(process.stdout, "isTTY", {
+      value: options.isTTY,
+      configurable: true,
+      writable: true,
+    });
+    for (const key of ENV_KEYS) delete process.env[key];
+    process.env.TERM = "xterm-256color";
+    Object.assign(process.env, options.env ?? {});
+    try {
+      fn();
+    } finally {
+      for (const key of ENV_KEYS) {
+        const value = savedEnv[key];
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      if (savedIsTTY) {
+        Object.defineProperty(process.stdout, "isTTY", savedIsTTY);
+      } else {
+        delete (process.stdout as { isTTY?: boolean }).isTTY;
+      }
+    }
+  }
+
+  it("renders ACTIVE health with ANSI styling on an eligible TTY", async () => {
     const { renderSystemPulse } = await importMonitor();
 
-    const lines = captureStdout(() => {
-      renderSystemPulse(makeMonitorSnapshot({
-        dispatchSummary: { pending: 0, running: 3, completed: 10, error: 0, cancelled: 0 },
-        tasks: [
-          { id: "t1", status: "running", agent: "a", startedAt: new Date(Date.now() - 2000).toISOString(), durationMs: 2000, depth: 0, mode: "background" },
-        ],
-      }));
+    let lines: string[] = [];
+    withColorEnvironment({ isTTY: true }, () => {
+      lines = captureStdout(() => {
+        renderSystemPulse(makeMonitorSnapshot({
+          dispatchSummary: { pending: 0, running: 3, completed: 10, error: 0, cancelled: 0 },
+          tasks: [
+            { id: "t1", status: "running", agent: "a", startedAt: new Date(Date.now() - 2000).toISOString(), durationMs: 2000, depth: 0, mode: "background" },
+          ],
+        }));
+      });
     });
 
     const joined = lines.join("");
     // Should be wrapped in a panel (5+ lines: top border, content, bottom border)
     expect(lines.length).toBeGreaterThanOrEqual(3);
 
-    // ANSI codes present
+    // ANSI codes present when the shared color policy allows them
     expect(joined).toContain("\x1b[");
 
     // Health state visible
@@ -89,6 +124,34 @@ describe("renderSystemPulse", () => {
 
     // Completed count visible
     expect(joined).toContain("10");
+  });
+
+  it.each([
+    { name: "non-TTY", isTTY: false, env: {} },
+    { name: "NO_COLOR", isTTY: true, env: { NO_COLOR: "1" } },
+    { name: "NO_COLOR=0", isTTY: true, env: { NO_COLOR: "0" } },
+    { name: "CI", isTTY: true, env: { CI: "1" } },
+    { name: "TERM=dumb", isTTY: true, env: { TERM: "dumb" } },
+  ])("renders plain ACTIVE health for $name", async ({ isTTY, env }) => {
+    const { renderSystemPulse } = await importMonitor();
+
+    let lines: string[] = [];
+    withColorEnvironment({ isTTY, env }, () => {
+      lines = captureStdout(() => {
+        renderSystemPulse(makeMonitorSnapshot({
+          dispatchSummary: { pending: 0, running: 3, completed: 10, error: 0, cancelled: 0 },
+          tasks: [
+            { id: "t1", status: "running", agent: "a", startedAt: new Date(Date.now() - 2000).toISOString(), durationMs: 2000, depth: 0, mode: "background" },
+          ],
+        }));
+      });
+    });
+
+    const joined = lines.join("");
+    expect(lines.length).toBeGreaterThanOrEqual(3);
+    expect(joined).not.toContain("\x1b[");
+    expect(joined).toContain("ACTIVE");
+    expect(joined).toContain("running");
   });
 
   it("renders IDLE health when no activity", async () => {

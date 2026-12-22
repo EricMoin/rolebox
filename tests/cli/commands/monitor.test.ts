@@ -806,16 +806,16 @@ describe("filterAndSortTasks", () => {
 
 describe("monitor --task-id", () => {
   const origExit = process.exit;
+  let origExitCode: typeof process.exitCode;
 
   beforeEach(() => {
-    // Mock process.exit to prevent test runner from exiting
-    (process.exit as any) = ((code?: number) => {
-      throw new Error(`process.exit(${code})`);
-    }) as typeof process.exit;
+    origExitCode = process.exitCode;
+    process.exitCode = 0;
   });
 
   afterEach(() => {
     process.exit = origExit;
+    process.exitCode = origExitCode;
   });
 
   it("renders task detail for existing task with sidecar", async () => {
@@ -861,28 +861,33 @@ describe("monitor --task-id", () => {
     expect(output).toContain("FGHIJKLMNO");
   });
 
-  it("exits with error for missing task ID", async () => {
+  it("sets exit code 1 with a clean error for a missing task ID", async () => {
     const { monitor } = await importMonitor();
     const logs: string[] = [];
     const errLogs: string[] = [];
     const origLog = console.log;
     const origErr = console.error;
+    const exitCalls: unknown[] = [];
+    process.exit = ((code?: number) => {
+      exitCalls.push(code);
+      throw new Error(`process.exit(${code})`);
+    }) as typeof process.exit;
     console.log = (...args: any[]) => logs.push(args.join(" "));
     console.error = (...args: any[]) => errLogs.push(args.join(" "));
 
     try {
-      await monitor(false, false, false, 2000, 0, { taskId: "nonexistent-task" });
-      // If we get here, process.exit was not called — fail
-      expect(true).toBe(false);
-    } catch (e: any) {
-      expect(e.message).toContain("process.exit(1)");
+      await monitor(false, false, false, 2000, 0, { taskId: "nonexistent-task\u001b[31m" });
     } finally {
       console.log = origLog;
       console.error = origErr;
     }
 
+    expect(exitCalls).toEqual([]);
+    expect(process.exitCode).toBe(1);
     const errOutput = errLogs.join("\n");
-    expect(errOutput).toContain('Task "nonexistent-task" not found');
+    expect(errOutput).not.toContain("\u001b");
+    expect(errOutput).toContain('Task "nonexistent-task\\x1B[31m" not found');
+    expect(logs).toEqual([]);
   });
 
   it("--task-id skips normal display sections", async () => {
@@ -1361,18 +1366,36 @@ describe("monitor --export", () => {
     expect(output).toContain("inflight_tasks 3");
   });
 
-  it("--export=summary produces human-readable output", async () => {
+  it("--export=summary writes a plain-text summary to stdout", async () => {
     writeDispatch([makeTask()]);
 
-    const { monitor } = await importMonitor();
-    const { logs, run } = captureLogs(() =>
-      monitor(false, false, true, 2000, 0, { export: "summary" }),
-    );
-    await run();
+    const stdout: string[] = [];
+    const logs: string[] = [];
+    const origWrite = process.stdout.write;
+    const origLog = console.log;
+    process.stdout.write = ((chunk: any) => {
+      stdout.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    console.log = (...args: any[]) => logs.push(args.join(" "));
 
-    const output = logs.join("\n");
-    expect(output).toContain("rolebox monitor");
-    expect(output).toContain("Tasks");
+    try {
+      const { monitor } = await importMonitor();
+      await monitor(false, false, true, 2000, 0, { export: "summary" });
+    } finally {
+      process.stdout.write = origWrite;
+      console.log = origLog;
+    }
+
+    expect(logs).toEqual([]);
+    const output = stdout.join("");
+    expect(output).toContain("rolebox monitor summary");
+    expect(output).toContain("Project:");
+    expect(output).toContain("Health:");
+    expect(output).toContain("Tasks: 1 total");
+    expect(output).toContain("Task list:");
+    expect(output).toContain("t1");
+    expect(output).not.toContain("\u001b");
   });
 
   it("--output=<path> writes to file", async () => {
@@ -1804,3 +1827,42 @@ describe("DiffRenderer state semantics (M2)", () => {
 });
 
 resetBeforeEach(() => vi.resetModules());
+
+describe("monitor task detail display safety", () => {
+  it("escapes hostile sidecar content and cleanly reports a hostile missing task id", async () => {
+    const resultsDir = join(stateDir(), "results");
+    mkdirSync(resultsDir, { recursive: true });
+    const fullOutput = "first\nsecond \u001b[2J https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/x";
+    writeFileSync(join(resultsDir, "task-evil.txt"), fullOutput);
+
+    const { monitor } = await importMonitor();
+    const { logs, run } = captureLogs(() =>
+      monitor(false, false, false, 2000, 0, { taskId: "task-evil" }),
+    );
+    await run();
+    const output = logs.join("\n");
+
+    expect(output).not.toContain("\u001b[2J");
+    expect(output).not.toContain("EXAMPLE_USER");
+    expect(output).not.toContain("EXAMPLE_SECRET");
+    expect(output).toContain("Task Detail: task-evil");
+    expect(output).toContain("second \\x1B[2J https://***@example.com/x");
+
+    const originalExitCode = process.exitCode;
+    process.exitCode = 0;
+    const errLogs: string[] = [];
+    const origErr = console.error;
+    console.error = (...args: unknown[]) => {
+      errLogs.push(args.map(String).join(" "));
+    };
+    try {
+      await monitor(false, false, false, 2000, 0, { taskId: "missing\u001b[2J" });
+    } finally {
+      console.error = origErr;
+    }
+    expect(process.exitCode).toBe(1);
+    expect(errLogs.join("\n")).not.toContain("\u001b[2J");
+    expect(errLogs.join("\n")).toContain('Task "missing\\x1B[2J" not found');
+    process.exitCode = originalExitCode;
+  });
+});

@@ -1,8 +1,18 @@
 import { defineCommand } from "citty";
-import { bold, dim, red, soft } from "../format.ts";
-import { readMonitorSnapshot, resolveProjectRoot } from "./monitor/monitor-reader.ts";
-import { sleepInterruptible } from "./monitor/monitor-helpers.ts";
-import { DiffRenderer, renderHuman, renderJson, renderPrometheus, renderTaskDetail } from "./monitor/monitor-renderer.ts";
+import { writeFileSync } from "node:fs";
+import { dim, soft } from "../format.ts";
+import { readMonitorSnapshot, readTaskDetail, resolveProjectRoot } from "./monitor/monitor-reader.ts";
+import { sleepInterruptible, supportsFullscreenOutput } from "./monitor/monitor-helpers.ts";
+import { DiffRenderer, renderHuman, renderJson, renderPrometheus } from "./monitor/monitor-renderer.ts";
+import { renderSummary, renderTaskDetailLines } from "./renderer/layout.ts";
+import { applyMonitorFilters } from "./monitor/monitor-filters.ts";
+import {
+  parseIntegerOption,
+  reportCommandFailure,
+  reportFailureLine,
+} from "../support/errors.ts";
+import { escapeForDisplay, stringifyJsonForDisplay } from "../display-safety.ts";
+import { writeJson, writeStdoutLine, writeStdoutRaw } from "../support/output.ts";
 
 // ── Monitor options interface ──────────────────────────────────────
 
@@ -21,6 +31,22 @@ export interface MonitorOptions {
   output?: string;
 }
 
+const EXPORT_FORMATS = new Set(["json", "prometheus", "summary"]);
+type MonitorExportFormat = "json" | "prometheus" | "summary";
+
+function isMonitorExportFormat(value: string): value is MonitorExportFormat {
+  return EXPORT_FORMATS.has(value);
+}
+
+function writeExportOutput(output: string, outputPath: string | undefined): void {
+  if (outputPath) {
+    writeFileSync(outputPath, output, "utf-8");
+    writeStdoutLine(`Exported to ${escapeForDisplay(outputPath)}`);
+  } else {
+    writeStdoutRaw(output);
+  }
+}
+
 // ── Main ─────────────────────────────────────────────────────────
 
 export async function monitor(
@@ -33,46 +59,88 @@ export async function monitor(
 ): Promise<void> {
   const opts = options ?? {};
   const projectDir = resolveProjectRoot(process.cwd());
+  const exportFormat = opts.export;
 
-  // ── Task detail mode (one-shot, not watch compatible) ──
-  if (opts.taskId) {
-    renderTaskDetail(projectDir, opts.taskId, opts.offset ?? 0, opts.limit);
+  if (exportFormat !== undefined && !isMonitorExportFormat(exportFormat)) {
+    reportFailureLine(
+      `Unknown export format "${escapeForDisplay(exportFormat)}". Use "json", "prometheus", or "summary".`,
+    );
     return;
   }
 
-  // ── Export mode ──
-  const exportFormat = opts.export;
-  if (exportFormat && exportFormat !== "summary") {
+  // ── Task detail mode (one-shot, not watch compatible) ──
+  if (opts.taskId) {
+    const detail = readTaskDetail(projectDir, opts.taskId, opts.offset ?? 0, opts.limit);
+    if (!detail) {
+      reportFailureLine(`Task "${escapeForDisplay(opts.taskId)}" not found.`);
+      return;
+    }
+    if (exportFormat === "prometheus") {
+      reportFailureLine('--export prometheus is not supported with --task-id. Use "json" or "summary".');
+      return;
+    }
+    const format = exportFormat ?? (json ? "json" : undefined);
+    if (format === "json") {
+      if (exportFormat === "json" || opts.output) {
+        writeExportOutput(`${stringifyJsonForDisplay(detail, 2)}\n`, opts.output);
+      } else {
+        writeJson(detail, 2);
+      }
+      return;
+    }
+    if (format === "summary") {
+      writeExportOutput(`${renderTaskDetailLines(detail, true).join("\n")}\n`, opts.output);
+      return;
+    }
+    if (opts.output) {
+      writeExportOutput(`${renderTaskDetailLines(detail, true).join("\n")}\n`, opts.output);
+      return;
+    }
+    for (const line of renderTaskDetailLines(detail)) writeStdoutLine(line);
+    return;
+  }
+
+  // ── Export mode (one-shot; overrides --json and --watch) ──
+  if (exportFormat !== undefined) {
     const snapshot = readMonitorSnapshot(projectDir, tailChars);
     let output: string;
 
     switch (exportFormat) {
       case "json":
-        output = JSON.stringify(snapshot, null, 2) + "\n";
+        output = `${stringifyJsonForDisplay(
+          applyMonitorFilters(snapshot, { all, agent: opts.agent, status: opts.status, sort: opts.sort }),
+          2,
+        )}\n`;
         break;
       case "prometheus":
         output = renderPrometheus(snapshot);
         break;
-      default:
-        console.error(`Error: Unknown export format "${exportFormat}". Use "json", "prometheus", or "summary".`);
-        process.exit(1);
+      case "summary":
+        output = renderSummary(
+          applyMonitorFilters(snapshot, { all, agent: opts.agent, status: opts.status, sort: opts.sort }),
+        );
+        break;
     }
 
-    if (opts.output) {
-      const { writeFileSync } = await import("node:fs");
-      writeFileSync(opts.output, output, "utf-8");
-      console.log(`Exported to ${opts.output}`);
-    } else {
-      process.stdout.write(output);
-    }
+    writeExportOutput(output, opts.output);
     return;
   }
 
   // ── One-shot mode ──
   if (!watch) {
     const snapshot = readMonitorSnapshot(projectDir, tailChars);
-    if (json || opts.export === "json") {
-      renderJson(snapshot, false);
+    if (json) {
+      const filtered = applyMonitorFilters(snapshot, {
+        all,
+        agent: opts.agent,
+        status: opts.status,
+        sort: opts.sort,
+      });
+      if (opts.output) {
+        writeExportOutput(`${stringifyJsonForDisplay(filtered, 2)}\n`, opts.output);
+      } else {
+        renderJson(filtered, false);
+      }
     } else {
       renderHuman(snapshot, all, tailChars, opts);
     }
@@ -80,45 +148,61 @@ export async function monitor(
   }
 
   // ── Watch mode ──
+  const jsonMode = json;
+  const fullscreen = !jsonMode && supportsFullscreenOutput();
   const diffRenderer = new DiffRenderer();
   const abort = new AbortController();
-  const onSigint = () => abort.abort();
-
-  process.on("SIGINT", onSigint);
+  const onSignal = () => abort.abort();
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  for (const signal of signals) process.on(signal, onSignal);
+  let alternateScreenActive = false;
 
   try {
-    // Enter alternate screen buffer to preserve user's terminal history
-    process.stdout.write("\x1b[?1049h");
+    // Only a human watch on an interactive terminal enters the alternate
+    // screen; JSON NDJSON and non-TTY/CI/TERM=dumb output stay plain streams.
+    if (fullscreen) {
+      writeStdoutRaw("\x1b[?1049h");
+      alternateScreenActive = true;
+    }
     const refreshLabel = interval >= 1000 ? `${interval / 1000}s` : `${interval}ms`;
 
     while (!abort.signal.aborted) {
       const snapshot = readMonitorSnapshot(projectDir, tailChars);
 
-      if (json || opts.export === "json") {
-        process.stdout.write("\x1b[2J\x1b[H");
-        renderJson(snapshot, true);
+      if (jsonMode) {
+        const filtered = applyMonitorFilters(snapshot, {
+          all,
+          agent: opts.agent,
+          status: opts.status,
+          sort: opts.sort,
+        });
+        renderJson(filtered, true);
       } else {
-        diffRenderer.beginFrame();
+        if (fullscreen) diffRenderer.beginFrame();
         renderHuman(snapshot, all, tailChars, opts);
         diffRenderer.endFrame(snapshot.tasks, opts.fullRedraw === true);
       }
 
-      console.log(soft(`refreshing every ${refreshLabel} \u00b7 Ctrl+C to exit`));
+      if (!jsonMode) {
+        writeStdoutLine(soft(`refreshing every ${refreshLabel} \u00b7 Ctrl+C to exit`));
+      }
 
       await sleepInterruptible(interval, abort.signal);
     }
   } finally {
-    process.off("SIGINT", onSigint);
-    try {
-      process.stdout.write("\x1b[?1049l");
-    } catch {
-      // Restoring the alternate screen is best-effort; never mask the real cause.
+    for (const signal of signals) process.off(signal, onSignal);
+    if (alternateScreenActive) {
+      try {
+        writeStdoutRaw("\x1b[?1049l");
+      } catch {
+        // Restoring the alternate screen is best-effort; never mask the real cause.
+      }
     }
     diffRenderer.dispose();
   }
 
-  if (abort.signal.aborted) {
-    console.log(dim("Monitor stopped."));
+  if (abort.signal.aborted && !jsonMode) {
+    writeStdoutLine(dim("Monitor stopped."));
   }
 }
 
@@ -205,25 +289,42 @@ export default defineCommand({
     },
   },
   async run({ args }) {
-    const interval = args.interval ? parseInt(args.interval, 10) : 1000;
-    if (isNaN(interval) || interval < 500) {
-      console.error("Error: --interval must be a number >= 500");
-      process.exit(1);
-    }
-    const tailChars = args.tail ? parseInt(args.tail, 10) : 0;
-    if (isNaN(tailChars) || tailChars < 0) {
-      console.error("Error: --tail must be a non-negative number");
-      process.exit(1);
-    }
-    const offset = args.offset ? parseInt(args.offset, 10) : 0;
-    if (isNaN(offset) || offset < 0) {
-      console.error("Error: --offset must be a non-negative number");
-      process.exit(1);
-    }
-    const limit = args.limit ? parseInt(args.limit, 10) : undefined;
-    if (limit !== undefined && (isNaN(limit) || limit < 0)) {
-      console.error("Error: --limit must be a non-negative number");
-      process.exit(1);
+    let interval: number;
+    let tailChars: number;
+    let offset: number;
+    let limit: number | undefined;
+    try {
+      interval = args.interval
+        ? parseIntegerOption(args.interval, {
+          name: "interval",
+          min: 500,
+          message: "--interval must be a number >= 500",
+        })
+        : 1000;
+      tailChars = args.tail
+        ? parseIntegerOption(args.tail, {
+          name: "tail",
+          min: 0,
+          message: "--tail must be a non-negative number",
+        })
+        : 0;
+      offset = args.offset
+        ? parseIntegerOption(args.offset, {
+          name: "offset",
+          min: 0,
+          message: "--offset must be a non-negative number",
+        })
+        : 0;
+      limit = args.limit
+        ? parseIntegerOption(args.limit, {
+          name: "limit",
+          min: 0,
+          message: "--limit must be a non-negative number",
+        })
+        : undefined;
+    } catch (error) {
+      process.exitCode = reportCommandFailure(error);
+      return;
     }
 
     const options: MonitorOptions = {

@@ -15,6 +15,8 @@ export {
   renderMetrics,
   renderNotifications,
   renderTaskDetail,
+  renderTaskDetailLines,
+  renderSummary,
   renderHuman,
   renderJson,
   renderPrometheus,

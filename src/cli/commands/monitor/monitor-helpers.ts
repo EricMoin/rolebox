@@ -1,5 +1,7 @@
 import { dim, red, green, cyan, yellow, magenta, gray } from "../../format.ts";
 import { formatDuration, truncate, shortSessionId, statusGlyph } from "../../../utils/display-helpers.ts";
+import { escapeForDisplay, redactCredentialsInText } from "../../display-safety.ts";
+import { isFullscreenSupported } from "../../support/terminal.ts";
 
 export { formatDuration, truncate, shortSessionId, statusGlyph };
 
@@ -17,6 +19,18 @@ export function contentWidth(): number {
 /** Whether the terminal is in narrow mode (< 70 cols). */
 export function isNarrow(): boolean {
   return (process.stdout?.columns ?? 80) < 70;
+}
+
+/**
+ * Whether watch mode may use full-screen terminal controls (alternate screen
+ * and clear-screen escapes). Non-TTY pipes, CI and `TERM=dumb` must never emit
+ * them, so re-read at call time rather than caching the process environment.
+ */
+export function supportsFullscreenOutput(
+  stdout: { isTTY?: boolean } = process.stdout,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isFullscreenSupported(stdout, env);
 }
 
 // ── Helpers ──────────────────────────────────────────────────────
@@ -66,7 +80,7 @@ export function statusColor(status: string): (s: string) => string {
 export function statusCell(status: string): string {
   const color = statusColor(status);
   const glyph = statusGlyph(status);
-  return color(`${glyph} ${status.padEnd(9)}`);
+  return color(`${glyph} ${escapeForDisplay(status).padEnd(9)}`);
 }
 
 // ── Metric name parser ─────────────────────────────────────────────
@@ -145,16 +159,20 @@ export function parseMetricKey(key: string): { name: string; labels: Record<stri
   return { name, labels };
 }
 
-/** Escape a label value per the Prometheus text exposition format. */
+/**
+ * Escape a label value per the Prometheus text exposition format. URL
+ * userinfo is redacted before escaping so the exported label matches the
+ * human-output credential contract; escaping stays grammar-valid.
+ */
 export function escapePromLabelValue(value: string): string {
   let out = "";
-  for (const ch of value) {
+  for (const ch of redactCredentialsInText(value)) {
     if (ch === "\\") out += "\\\\";
     else if (ch === '"') out += '\\"';
     else if (ch === "\n") out += "\\n";
     else {
       const code = ch.codePointAt(0)!;
-      if (code < 0x20 || code === 0x7f) {
+      if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
         out += `\\x${code.toString(16).padStart(2, "0").toUpperCase()}`;
       } else {
         out += ch;
@@ -175,10 +193,29 @@ export function mergeLabels(
   return merged;
 }
 
+/**
+ * Keep a label name inside the Prometheus label-name grammar. Credential-shaped
+ * raw names are redacted before sanitization so userinfo cannot survive as a
+ * mangled identifier.
+ */
+function promLabelName(raw: string): string {
+  const sanitized = redactCredentialsInText(raw).replace(/[^A-Za-z0-9_]/g, "_");
+  return /^[A-Za-z_]/.test(sanitized) ? sanitized : `_${sanitized}`;
+}
+
 export function formatPromLabels(labels: Record<string, string>): string {
   const keys = Object.keys(labels);
   if (keys.length === 0) return "";
-  const parts = keys.map((k) => `${k}="${escapePromLabelValue(labels[k] ?? "")}"`);
+  const used = new Set<string>();
+  const parts = keys.map((k) => {
+    const base = promLabelName(k);
+    let safeKey = base;
+    for (let suffix = 2; used.has(safeKey); suffix++) {
+      safeKey = `${base}_${suffix}`;
+    }
+    used.add(safeKey);
+    return `${safeKey}="${escapePromLabelValue(labels[k] ?? "")}"`;
+  });
   return `{${parts.join(",")}}`;
 }
 

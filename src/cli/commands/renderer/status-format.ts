@@ -2,6 +2,7 @@ import { bold, dim, red, green, cyan, yellow, gray, soft, border, sub, bright, b
 import type { MonitorSnapshot, GraphSessionSnapshot } from "../monitor/monitor-reader.ts";
 import { formatDuration, truncate, shortSessionId, contentWidth, isNarrow, parseMetricKey, histogramPercentile } from "../monitor/monitor-helpers.ts";
 import { panel, computeHealthState } from "./table-helpers.ts";
+import { escapeForDisplay } from "../../display-safety.ts";
 
 // ── Render: System Pulse ──────────────────────────────────────────
 
@@ -43,7 +44,7 @@ export function renderOrchestration(snapshot: MonitorSnapshot): void {
       : l.phase === "error"
         ? red("\u2717")
         : yellow("\u25cf");
-    const agentPart = bold(l.agent);
+    const agentPart = bold(escapeForDisplay(l.agent));
     const progressBar = l.total > 0 ? bar(l.current, l.total, 10) : "";
     const roundPart = l.total > 0 ? `${dim("round")} ${l.current}/${l.total}` : "";
     const elapsedPart = dim(formatDuration(l.elapsedMs));
@@ -51,7 +52,7 @@ export function renderOrchestration(snapshot: MonitorSnapshot): void {
     if (l.errorReason) {
       // Strip "Error:" prefix if present
       const reason = l.errorReason.startsWith("Error:") ? l.errorReason.slice(6).trim() : l.errorReason;
-      lines.push(`  ${" ".repeat(2)}${border("\u2514\u2500")} ${red(reason)}`);
+      lines.push(`  ${" ".repeat(2)}${border("\u2514\u2500")} ${red(escapeForDisplay(reason))}`);
     }
   }
 
@@ -71,23 +72,23 @@ export function renderOrchestration(snapshot: MonitorSnapshot): void {
         : g.status === "complete"
           ? green("\u2713")
           : yellow("\u2298");
-      let agentPart = bold(g.agentId);
+      let agentPart = bold(escapeForDisplay(g.agentId));
       if (showSessionIds) {
-        agentPart += ` ${soft("\u2026" + g.sessionId.slice(-8))}`;
+        agentPart += ` ${soft(escapeForDisplay("\u2026" + g.sessionId.slice(-8)))}`;
       }
       const iterPart = `${dim("iter")} ${g.iterationCount}`;
       const frontierPreview = g.frontier
         .slice(0, 3)
         .map((n) => {
           const dotIdx = n.indexOf(".");
-          return dotIdx > 0 ? n.slice(0, dotIdx) : n;
+          return escapeForDisplay(dotIdx > 0 ? n.slice(0, dotIdx) : n);
         });
       const frontStr = frontierPreview.length > 0
         ? ` [${frontierPreview.join(" ")}${g.frontier.length > 3 ? " \u2026" : ""}]`
         : "";
       lines.push(`  ${statusIcon} ${agentPart} ${iterPart}${frontStr}`);
       if (g.terminationReason && g.status !== "active") {
-        lines.push(`  ${" ".repeat(2)}${border("\u2514\u2500")} ${dim(g.terminationReason)}`);
+        lines.push(`  ${" ".repeat(2)}${border("\u2514\u2500")} ${dim(escapeForDisplay(g.terminationReason))}`);
       }
     }
   }
@@ -160,8 +161,8 @@ export function renderGraphs(snapshot: MonitorSnapshot): void {
         : yellow("\u25cf"); // ●
 
     // Header row: phase glyph, graph id, agent, node status counts
-    let headerParts = [`${phaseGlyph} ${bold(g.graphId)}`];
-    if (g.agentId) headerParts.push(soft(g.agentId));
+    let headerParts = [`${phaseGlyph} ${bold(escapeForDisplay(g.graphId))}`];
+    if (g.agentId) headerParts.push(soft(escapeForDisplay(g.agentId)));
 
     // Node status counts (non-zero only, display priority order)
     for (const { status, color } of GRAPH_STATUS_ORDER) {
@@ -181,7 +182,7 @@ export function renderGraphs(snapshot: MonitorSnapshot): void {
       .slice(0, 3)
       .map((n) => {
         const dotIdx = n.indexOf(".");
-        return dotIdx > 0 ? n.slice(0, dotIdx) : n;
+        return escapeForDisplay(dotIdx > 0 ? n.slice(0, dotIdx) : n);
       });
     if (frontierPreview.length > 0) {
       detailParts.push(`${dim("next")} [${frontierPreview.join(" ")}${g.frontier.length > 3 ? " \u2026" : ""}]`);
@@ -194,13 +195,13 @@ export function renderGraphs(snapshot: MonitorSnapshot): void {
       const tsAgo = Date.now() - evt.ts;
       const tsPart = dim(formatDuration(Math.max(0, tsAgo)) + " ago");
       const glyph = graphEventGlyph(evt.event);
-      const evtParts: string[] = [glyph, evt.event];
+      const evtParts: string[] = [glyph, escapeForDisplay(evt.event)];
       if (evt.nodeId) {
         const dotIdx = evt.nodeId.indexOf(".");
-        evtParts.push(soft(dotIdx > 0 ? evt.nodeId.slice(0, dotIdx) : evt.nodeId));
+        evtParts.push(soft(escapeForDisplay(dotIdx > 0 ? evt.nodeId.slice(0, dotIdx) : evt.nodeId)));
       }
-      if (evt.signalType) evtParts.push(dim(`(${evt.signalType})`));
-      if (evt.agent) evtParts.push(dim(`@${evt.agent}`));
+      if (evt.signalType) evtParts.push(dim(`(${escapeForDisplay(evt.signalType)})`));
+      if (evt.agent) evtParts.push(dim(`@${escapeForDisplay(evt.agent)}`));
       lines.push(`  ${" ".repeat(3)}${border("\u2514\u2500")} ${evtParts.join(" ")}  ${tsPart}`);
     }
   }
@@ -237,17 +238,17 @@ export function renderActiveFunctions(snapshot: MonitorSnapshot): void {
 
   for (const [agentName, fns] of agentMap) {
     const sessions = agentSessions.get(agentName)!;
-    let header = `  ${bold(agentName)}`;
+    let header = `  ${bold(escapeForDisplay(agentName))}`;
     if (sessions.size > 1) {
       // Show session IDs only when multiple sessions for same agent
-      const sessionList = [...sessions].map((sid) => shortSessionId(sid)).join(", ");
+      const sessionList = [...sessions].map((sid) => escapeForDisplay(shortSessionId(sid))).join(", ");
       header += `  ${soft("[" + sessionList + "]")}`;
     }
     lines.push(header);
 
     for (const fn of fns) {
       const phaseGlyph = fn.phase === "active" ? cyan("\u2192") : yellow("\u23f8"); // → active, ⏸ gated
-      const fnName = truncate(fn.name, narrow ? 24 : 30);
+      const fnName = truncate(escapeForDisplay(fn.name), narrow ? 24 : 30);
       const contPart = dim(`cont ${fn.continuationCount}`);
       const turnPart = fn.currentTurn !== undefined ? dim(`turn ${fn.currentTurn}`) : "";
       const gatePart = fn.phase === "gated"
@@ -296,7 +297,7 @@ export function renderRecovery(snapshot: MonitorSnapshot): void {
     for (const cat of catKeys) {
       const entry = recovery.byCategory[cat];
       const rate = entry.attempts > 0 ? Math.round((entry.successes / entry.attempts) * 100) : 0;
-      lines.push(`    ${dim(cat.padEnd(20))} ${cyan(String(entry.attempts))}/${green(String(entry.successes))}  ${cyan(`${rate}%`)}`);
+      lines.push(`    ${dim(escapeForDisplay(cat).padEnd(20))} ${cyan(String(entry.attempts))}/${green(String(entry.successes))}  ${cyan(`${rate}%`)}`);
     }
   }
 
@@ -307,7 +308,7 @@ export function renderRecovery(snapshot: MonitorSnapshot): void {
     for (const strat of stratKeys) {
       const entry = recovery.byStrategy[strat];
       const rate = entry.attempts > 0 ? Math.round((entry.successes / entry.attempts) * 100) : 0;
-      lines.push(`    ${dim(strat.padEnd(20))} ${cyan(String(entry.attempts))}/${green(String(entry.successes))}  ${cyan(`${rate}%`)}`);
+      lines.push(`    ${dim(escapeForDisplay(strat).padEnd(20))} ${cyan(String(entry.attempts))}/${green(String(entry.successes))}  ${cyan(`${rate}%`)}`);
     }
   }
 
@@ -320,7 +321,7 @@ export function renderRecovery(snapshot: MonitorSnapshot): void {
       .sort((a, b) => b.count - a.count)
       .slice(0, 5);
     for (const err of sorted) {
-      lines.push(`    ${dim(err.type.padEnd(30))} ${yellow(String(err.count))}`);
+      lines.push(`    ${dim(escapeForDisplay(err.type).padEnd(30))} ${yellow(String(err.count))}`);
     }
   }
 
@@ -328,6 +329,12 @@ export function renderRecovery(snapshot: MonitorSnapshot): void {
 }
 
 // ── Render: Metrics ────────────────────────────────────────────────
+
+function renderMetricLabels(labels: Record<string, string>): string {
+  return Object.entries(labels)
+    .map(([key, value]) => `${dim(escapeForDisplay(key))}:${escapeForDisplay(value)}`)
+    .join(" ");
+}
 
 export function renderMetrics(snapshot: MonitorSnapshot): void {
   const metrics = snapshot.metrics;
@@ -353,18 +360,17 @@ export function renderMetrics(snapshot: MonitorSnapshot): void {
   for (const [name, entries] of counterGroups) {
     const unlabeled = entries.filter((e) => Object.keys(e.labels).length === 0);
     const labeled = entries.filter((e) => Object.keys(e.labels).length > 0);
+    const safeName = escapeForDisplay(name);
 
     if (unlabeled.length > 0) {
       for (const e of unlabeled) {
-        lines.push(`  ${dim(name)} ${bright(String(e.value))}`);
+        lines.push(`  ${dim(safeName)} ${bright(String(e.value))}`);
       }
     }
     if (labeled.length > 0) {
       for (const e of labeled) {
-        const labelStr = Object.entries(e.labels)
-          .map(([k, v]) => `${dim(k)}:${v}`)
-          .join(" ");
-        lines.push(`  ${dim(name)} ${labelStr} ${bright(String(e.value))}`);
+        const labelStr = renderMetricLabels(e.labels);
+        lines.push(`  ${dim(safeName)} ${labelStr} ${bright(String(e.value))}`);
       }
     }
   }
@@ -377,12 +383,10 @@ export function renderMetrics(snapshot: MonitorSnapshot): void {
       const { name, labels } = parseMetricKey(key);
       const value = metrics.gauges[key].value;
       if (Object.keys(labels).length === 0) {
-        lines.push(`  ${dim(name)} ${yellow(String(value))}`);
+        lines.push(`  ${dim(escapeForDisplay(name))} ${yellow(String(value))}`);
       } else {
-        const labelStr = Object.entries(labels)
-          .map(([k, v]) => `${dim(k)}:${v}`)
-          .join(" ");
-        lines.push(`  ${dim(name)} ${labelStr} ${yellow(String(value))}`);
+        const labelStr = renderMetricLabels(labels);
+        lines.push(`  ${dim(escapeForDisplay(name))} ${labelStr} ${yellow(String(value))}`);
       }
     }
   }
@@ -400,12 +404,10 @@ export function renderMetrics(snapshot: MonitorSnapshot): void {
 
       let labelStr = "";
       if (Object.keys(labels).length > 0) {
-        labelStr = " " + Object.entries(labels)
-          .map(([k, v]) => `${dim(k)}:${v}`)
-          .join(" ");
+        labelStr = " " + renderMetricLabels(labels);
       }
       lines.push(
-        `  ${dim(name)}${labelStr} ${cyan(`avg=${avg}ms`)} ${cyan(`p50=${p50}ms`)} ${cyan(`p95=${p95}ms`)}  ${dim(`n=${h.count}`)}`,
+        `  ${dim(escapeForDisplay(name))}${labelStr} ${cyan(`avg=${avg}ms`)} ${cyan(`p50=${p50}ms`)} ${cyan(`p95=${p95}ms`)}  ${dim(`n=${h.count}`)}`,
       );
     }
   }
@@ -441,7 +443,7 @@ export function renderNotifications(snapshot: MonitorSnapshot): void {
     lines.push(`  ${dim("Recent events")}`);
     for (const evt of recent) {
       const ts = evt.ts.length > 19 ? evt.ts.slice(0, 19) : evt.ts;
-      lines.push(`    ${dim(ts)} ${evt.type}`);
+      lines.push(`    ${dim(escapeForDisplay(ts))} ${escapeForDisplay(evt.type)}`);
     }
   }
 

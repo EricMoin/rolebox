@@ -81,10 +81,23 @@ async function importMonitorCommand() {
   return await import("../../../src/cli/commands/monitor.ts");
 }
 
+type MonitorSignal = "SIGINT" | "SIGTERM" | "SIGHUP";
+const MONITOR_SIGNALS: readonly MonitorSignal[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+
+function signalCounts(): Record<MonitorSignal, number> {
+  return {
+    SIGINT: process.listenerCount("SIGINT"),
+    SIGTERM: process.listenerCount("SIGTERM"),
+    SIGHUP: process.listenerCount("SIGHUP"),
+  };
+}
+
+const SIGNAL_BASELINE = signalCounts();
+
 interface Harness {
   writes: string[];
   logs: string[];
-  listenerBaseline: number;
+  signalBaseline: Record<MonitorSignal, number>;
   exitSpy: ReturnType<typeof vi.spyOn>;
 }
 
@@ -99,14 +112,43 @@ function captureIO(): Harness {
     logs.push(args.join(" "));
   });
   const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as unknown as typeof process.exit);
-  return { writes, logs, listenerBaseline: process.listenerCount("SIGINT"), exitSpy };
+  return { writes, logs, signalBaseline: signalCounts(), exitSpy };
 }
 
 function enterCount(writes: string[]): number {
   return writes.filter((chunk) => chunk.includes("\x1b[?1049h")).length;
 }
+
+/**
+ * Invoke only the listeners registered by monitor for `signal`, leaving any
+ * host/test-runner signal handlers (e.g. Vitest's own SIGTERM handler) alone.
+ */
+function invokeMonitorSignal(signal: MonitorSignal, existing: ReadonlySet<Function>): void {
+  const added = process.listeners(signal).filter((listener) => !existing.has(listener));
+  expect(added.length).toBeGreaterThan(0);
+  for (const listener of added) (listener as () => void)();
+}
 function exitCount(writes: string[]): number {
   return writes.filter((chunk) => chunk.includes("\x1b[?1049l")).length;
+}
+
+let savedIsTTYDescriptor: PropertyDescriptor | undefined;
+let savedCI: string | undefined;
+let savedTERM: string | undefined;
+
+function configureTerminal(options: { isTTY: boolean; ci?: string; term?: string }): void {
+  Object.defineProperty(process.stdout, "isTTY", {
+    value: options.isTTY,
+    configurable: true,
+  });
+  if (options.ci === undefined) delete process.env.CI;
+  else process.env.CI = options.ci;
+  if (options.term === undefined) delete process.env.TERM;
+  else process.env.TERM = options.term;
+}
+
+function interactiveTerminal(): void {
+  configureTerminal({ isTTY: true, term: "xterm-256color" });
 }
 
 beforeEach(() => {
@@ -119,21 +161,33 @@ beforeEach(() => {
   h.readImpl = () => baseSnapshot;
   h.renderHumanImpl = () => {};
   h.renderJsonImpl = () => {};
+  savedIsTTYDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  savedCI = process.env.CI;
+  savedTERM = process.env.TERM;
 });
 
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
-  // Never leak a SIGINT listener into another test, even after an assertion failure.
-  expect(process.listenerCount("SIGINT")).toBe(0);
+  if (savedIsTTYDescriptor === undefined) {
+    delete (process.stdout as { isTTY?: boolean }).isTTY;
+  } else {
+    Object.defineProperty(process.stdout, "isTTY", savedIsTTYDescriptor);
+  }
+  if (savedCI === undefined) delete process.env.CI;
+  else process.env.CI = savedCI;
+  if (savedTERM === undefined) delete process.env.TERM;
+  else process.env.TERM = savedTERM;
+  // Never leak a signal listener into another test, even after an assertion failure.
+  expect(signalCounts()).toEqual(SIGNAL_BASELINE);
 });
 
-describe("monitor watch alternate-screen lifecycle", () => {
-  it("passes fullRedraw through to endFrame and restores the screen on SIGINT", async () => {
+describe("monitor watch terminal lifecycle", () => {
+  it("passes fullRedraw through to endFrame and restores the alternate screen on SIGINT", async () => {
+    interactiveTerminal();
     const io = captureIO();
-    h.renderHumanImpl = () => {
-      process.emit("SIGINT");
-    };
+    const existing = new Set(process.listeners("SIGINT"));
+    h.renderHumanImpl = () => invokeMonitorSignal("SIGINT", existing);
     const { monitor } = await importMonitorCommand();
     await monitor(true, false, false, 500, 0, { fullRedraw: true });
 
@@ -141,31 +195,57 @@ describe("monitor watch alternate-screen lifecycle", () => {
     expect(h.beginFrames).toBe(1);
     expect(h.renderHumanCalls).toBe(1);
     expect(io.exitSpy).not.toHaveBeenCalled();
-    expect(io.listenerBaseline).toBe(0);
-    expect(process.listenerCount("SIGINT")).toBe(0);
+    expect(signalCounts()).toEqual(io.signalBaseline);
     expect(enterCount(io.writes)).toBe(1);
     expect(exitCount(io.writes)).toBe(1);
     const joined = io.writes.join("");
     expect(joined.indexOf("\x1b[?1049h")).toBeLessThan(joined.indexOf("\x1b[?1049l"));
     expect(h.disposeCount).toBe(1);
+    expect(io.logs.filter((line) => line.includes("refreshing every 500ms"))).toHaveLength(1);
     expect(io.logs.filter((line) => line.includes("Monitor stopped."))).toHaveLength(1);
   });
 
   it("defaults fullRedraw to false and removes its listener after one signal", async () => {
+    interactiveTerminal();
     const io = captureIO();
+    const existing = new Set(process.listeners("SIGINT"));
     h.renderHumanImpl = () => {
-      process.emit("SIGINT");
-      process.emit("SIGINT");
+      invokeMonitorSignal("SIGINT", existing);
+      invokeMonitorSignal("SIGINT", existing);
     };
     const { monitor } = await importMonitorCommand();
     await monitor(true, false, false, 500);
     expect(h.endFrames).toEqual([false]);
-    expect(process.listenerCount("SIGINT")).toBe(0);
+    expect(signalCounts()).toEqual(io.signalBaseline);
     expect(io.logs.filter((line) => line.includes("Monitor stopped."))).toHaveLength(1);
     expect(exitCount(io.writes)).toBe(1);
   });
 
+  it.each<MonitorSignal>(["SIGTERM", "SIGHUP"])(
+    "restores the alternate screen and removes all listeners on %s",
+    async (signal) => {
+      interactiveTerminal();
+      const io = captureIO();
+      const existing = new Set(process.listeners(signal));
+      h.renderHumanImpl = () => invokeMonitorSignal(signal, existing);
+      const { monitor } = await importMonitorCommand();
+      await monitor(true, false, false, 500, 0, { fullRedraw: true });
+
+      expect(io.exitSpy).not.toHaveBeenCalled();
+      expect(signalCounts()).toEqual(io.signalBaseline);
+      expect(enterCount(io.writes)).toBe(1);
+      expect(exitCount(io.writes)).toBe(1);
+      const joined = io.writes.join("");
+      expect(joined.indexOf("\x1b[?1049h")).toBeLessThan(joined.indexOf("\x1b[?1049l"));
+      expect(h.beginFrames).toBe(1);
+      expect(h.endFrames).toEqual([true]);
+      expect(h.disposeCount).toBe(1);
+      expect(io.logs.filter((line) => line.includes("Monitor stopped."))).toHaveLength(1);
+    },
+  );
+
   it("restores the screen and rethrows when reading the snapshot throws", async () => {
+    interactiveTerminal();
     const io = captureIO();
     h.readImpl = () => {
       throw new Error("snapshot boom");
@@ -174,8 +254,7 @@ describe("monitor watch alternate-screen lifecycle", () => {
     await expect(monitor(true, false, false, 500)).rejects.toThrow("snapshot boom");
 
     expect(io.exitSpy).not.toHaveBeenCalled();
-    expect(process.listenerCount("SIGINT")).toBe(0);
-    expect(io.listenerBaseline).toBe(0);
+    expect(signalCounts()).toEqual(io.signalBaseline);
     expect(enterCount(io.writes)).toBe(1);
     expect(exitCount(io.writes)).toBe(1);
     expect(h.disposeCount).toBe(1);
@@ -184,6 +263,7 @@ describe("monitor watch alternate-screen lifecycle", () => {
   });
 
   it("restores the screen when rendering throws mid-frame", async () => {
+    interactiveTerminal();
     const io = captureIO();
     h.renderHumanImpl = () => {
       throw new Error("render boom");
@@ -191,7 +271,7 @@ describe("monitor watch alternate-screen lifecycle", () => {
     const { monitor } = await importMonitorCommand();
     await expect(monitor(true, false, true, 500, 10, { fullRedraw: true })).rejects.toThrow("render boom");
 
-    expect(process.listenerCount("SIGINT")).toBe(0);
+    expect(signalCounts()).toEqual(io.signalBaseline);
     expect(enterCount(io.writes)).toBe(1);
     expect(exitCount(io.writes)).toBe(1);
     expect(h.endFrames).toEqual([]);
@@ -199,29 +279,78 @@ describe("monitor watch alternate-screen lifecycle", () => {
     expect(io.exitSpy).not.toHaveBeenCalled();
   });
 
-  it("restores the screen for JSON watch failures and signals", async () => {
+  it("never enters the alternate screen or emits stop text for JSON watch", async () => {
+    interactiveTerminal();
+    const io = captureIO();
+    const existing = new Set(process.listeners("SIGINT"));
+    h.renderJsonImpl = () => invokeMonitorSignal("SIGINT", existing);
+    const { monitor } = await importMonitorCommand();
+    await monitor(true, true, false, 500);
+
+    expect(h.renderJsonCalls).toBe(1);
+    expect(h.beginFrames).toBe(0);
+    expect(h.endFrames).toEqual([]);
+    expect(h.disposeCount).toBe(1);
+    expect(io.writes).toEqual([]);
+    expect(io.logs).toEqual([]);
+    expect(signalCounts()).toEqual(io.signalBaseline);
+  });
+
+  it("restores without entering the alternate screen when JSON watch fails", async () => {
+    interactiveTerminal();
     const io = captureIO();
     h.readImpl = () => {
       throw new Error("json read boom");
     };
     const { monitor } = await importMonitorCommand();
     await expect(monitor(true, true, false, 500)).rejects.toThrow("json read boom");
-    expect(enterCount(io.writes)).toBe(1);
-    expect(exitCount(io.writes)).toBe(1);
-    expect(h.disposeCount).toBe(1);
 
-    io.writes.length = 0;
-    h.readImpl = () => baseSnapshot;
-    h.renderJsonImpl = () => {
-      process.emit("SIGINT");
-    };
-    await monitor(true, true, false, 500);
-    expect(h.renderJsonCalls).toBe(1);
-    expect(h.endFrames).toEqual([]);
-    expect(enterCount(io.writes)).toBe(1);
-    expect(exitCount(io.writes)).toBe(1);
+    expect(io.writes).toEqual([]);
+    expect(enterCount(io.writes)).toBe(0);
+    expect(exitCount(io.writes)).toBe(0);
+    expect(h.renderJsonCalls).toBe(0);
+    expect(h.disposeCount).toBe(1);
+    expect(signalCounts()).toEqual(io.signalBaseline);
+  });
+
+  it("emits no full-screen controls for non-TTY human watch even with --full-redraw", async () => {
+    configureTerminal({ isTTY: false, term: "xterm-256color" });
+    const io = captureIO();
+    const existing = new Set(process.listeners("SIGINT"));
+    h.renderHumanImpl = () => invokeMonitorSignal("SIGINT", existing);
+    const { monitor } = await importMonitorCommand();
+    await monitor(true, false, false, 500, 0, { fullRedraw: true });
+
+    expect(h.renderHumanCalls).toBe(1);
+    expect(h.beginFrames).toBe(0);
+    expect(h.endFrames).toEqual([true]);
+    expect(enterCount(io.writes)).toBe(0);
+    expect(exitCount(io.writes)).toBe(0);
+    expect(io.writes).toEqual([]);
+    expect(io.logs.some((line) => line.includes("refreshing every 500ms"))).toBe(true);
     expect(io.logs.filter((line) => line.includes("Monitor stopped."))).toHaveLength(1);
-    expect(process.listenerCount("SIGINT")).toBe(0);
+    expect(signalCounts()).toEqual(io.signalBaseline);
+  });
+
+  it.each([
+    { label: "CI is set", ci: "1", term: "xterm-256color" },
+    { label: "TERM is dumb", ci: undefined, term: "dumb" },
+  ])("suppresses full-screen controls on a TTY when $label", async ({ ci, term }) => {
+    configureTerminal({ isTTY: true, ci, term });
+    const io = captureIO();
+    const existing = new Set(process.listeners("SIGINT"));
+    h.renderHumanImpl = () => invokeMonitorSignal("SIGINT", existing);
+    const { monitor } = await importMonitorCommand();
+    await monitor(true, false, false, 500, 0, { fullRedraw: true });
+
+    expect(h.beginFrames).toBe(0);
+    expect(h.endFrames).toEqual([true]);
+    expect(enterCount(io.writes)).toBe(0);
+    expect(exitCount(io.writes)).toBe(0);
+    expect(io.writes).toEqual([]);
+    expect(io.logs.some((line) => line.includes("refreshing every 500ms"))).toBe(true);
+    expect(io.logs.filter((line) => line.includes("Monitor stopped."))).toHaveLength(1);
+    expect(signalCounts()).toEqual(io.signalBaseline);
   });
 });
 
