@@ -80,7 +80,7 @@ function safeToolName(execution: DshToolGuardExecution): string {
   }
 }
 
-/** Enforce the active top-level role on its own calls. A graph attempt has a separate grant. */
+/** Enforce the acting role on its own calls. A graph attempt has a separate grant. */
 export function installDshRoleToolGuard(options: PrimaryRoleGuardOptions): (() => void) | undefined {
   return options.tools.guard?.(execution => {
     try {
@@ -91,7 +91,7 @@ export function installDshRoleToolGuard(options: PrimaryRoleGuardOptions): (() =
       const hasFamilyPolicy = isComputerToolName(name) || isBrowseToolName(name) || MEMORY_TOOL_NAMES.some(tool => tool === name);
       if (hasFamilyPolicy && name === execution.name) return;
       const { role, worker } = options.contextOf(execution.agent);
-      if (!role || worker || role.parentId) return;
+      if (!role || worker) return;
       // Family policies enforce canonical rules. A collision name can also be explicitly disabled.
       if (hasFamilyPolicy && role.config.tools?.[execution.name] !== false) return;
       if (roleToolRule(role.config.tools, execution.name, name) === false) {

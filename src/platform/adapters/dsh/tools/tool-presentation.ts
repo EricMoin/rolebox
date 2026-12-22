@@ -106,10 +106,10 @@ function presentTerminalCall(args: unknown): DshToolCallView | undefined {
     typeof a.command === "string" && a.command.length > 0 ? a.command : undefined;
   const key = typeof a.reuse_key === "string" && a.reuse_key.length > 0 ? a.reuse_key : undefined;
   const title =
-    action === "open"
+    action === "open" || action === "run"
       ? `Terminal: ${key ?? command ?? "$SHELL"}`
       : `Terminal ${action}${id !== undefined ? ` ${id}` : ""}`;
-  const rawInput = action === "open" ? command ?? key : id;
+  const rawInput = action === "open" || action === "run" ? command ?? key : id;
   return rawInput !== undefined
     ? { card: "generic", title, kind: "execute", rawInput }
     : { card: "generic", title, kind: "execute" };

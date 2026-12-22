@@ -199,6 +199,37 @@ that the rolebox package cannot resolve is insufficient. Use the status tool's
 installation guidance rather than assuming the browser executable is present.
 These settings are global/project/host options, not `role.yaml` fields.
 
+Restart the host after updating Rolebox. The Playwright driver checks for the
+matching headless shell, full Chromium build and then a system installation in
+standard locations (macOS Applications, Linux system binaries or Windows
+Program Files). `browse_status` checks executable presence without launching.
+`driver_available` reports the package and `available` reports an active engine
+or default Chromium availability. Launch can still fail due to OS permissions.
+`chromium_source` is `playwright-shell`, `playwright`, `system` or null.
+The tools do not download a browser or accept an executable path or channel.
+Use the managed temporary browser for local previews. Pass an absolute
+`file:` URL to an authorized HTML file. Avoid personal profiles and CDP.
+On DSH, worker end and session disposal release the owner's browser and terminals.
+DSH reports browse errors with the error code in the failed tool response.
+Identical consecutive failures on the same compiled browse, hashline or
+terminal tool can add a retry hint for that agent. Calls still execute.
+Check whether a screenshot has an image block. A path alone provides no pixels.
+
+Call `browse_open` again without a URL to resize the same page or set
+`color_scheme` (`light` or `dark`) and `reduced_motion` (`reduce` or
+`no-preference`). Refresh snapshot refs after changes. For several measurements
+pass 1–16 `scenarios` to `browse_eval`. Each requires a viewport (width and
+height from 1 to 10000 CSS pixels). Media defaults to light and no-preference
+per scenario. The expression runs once per scenario in order on the same
+page. DOM state persists, including the last emulation. Results include
+zero-based index, success flag and output or failure code. The scenarios
+share the evaluation timeout and split the output character allowance.
+Use the authorized interaction and screenshot tools separately.
+
+```json
+{"expression":"[innerWidth, document.body.scrollWidth]","scenarios":[{"viewport":{"width":360,"height":800}},{"viewport":{"width":1280,"height":900},"color_scheme":"dark","reduced_motion":"reduce"}]}
+```
+
 `browse_open` accepts `allow_remote` (default `false`). `cdp_url` must be a valid
 `ws:`, `wss:`, `http:` or `https:` URL and, by default, must target a loopback
 host (`localhost`, `127.0.0.0/8`, `::1`, or an IPv4-mapped loopback address);
@@ -280,9 +311,42 @@ Each family retains 32 recent session records in memory; older completed records
 may be forgotten by `status`, while their files remain on disk.
 Use the actual `browse_record` name; the browser family is `browse_*`.
 
+## Directory discovery
+
+Where `hashline_read` is granted, pass a workspace directory as `filePath`
+to list relative file and directory names. Start at `.` before guessing
+filenames. The default depth is 2 (range 1–8). Optional `glob` matches paths
+relative to the requested directory. Listings skip dot entries, node_modules,
+symlinks and files excluded by applicable workspace `.gitignore` files.
+Page with the returned 1-based `offset`. The default `limit` is 100, capped
+at 300 entries and about 16000 characters. Narrow the directory after a
+20000-entry scan limit. Listing never satisfies a file read-before-edit check.
+
+```json
+{"filePath":".","depth":4,"glob":"**/*.css"}
+```
+
+For a file you already read, pass its 64-character lowercase hex `version`
+as `if_version` for a short unchanged response. The file is read again and
+changes return the normal annotated content. Omit the option for a new window
+or an independent review. DSH counts hashline read and edit errors as failed calls.
+
 ## Reuse an interactive terminal
 
-Use `bash` for independent commands. Use `interactive_terminal` when later
+Use `bash` for independent commands where available. If absent, use
+`interactive_terminal` with `action: run`, an executable `command` and optional
+`args`. This uses the same startup authorization as `open`, closes stdin, waits
+for completion and releases the handle. Omit `id` and `reuse_key`. For shell
+syntax use `shell: true` with the complete command and no args. `timeout_ms`
+defaults to 30000 and is capped at 600000. Results include `exitCode`,
+`signal`, `durationMs`, `timedOut`, the last 64000 characters each of `stdout`
+and `stderr`, and `truncated`. DSH marks unsuccessful runs as errors.
+
+```json
+{"action":"run","command":"node","args":["--version"]}
+```
+
+Use `interactive_terminal` with `open` when later
 steps need the same REPL, shell variables, working directory or TUI.
 
 Open a named terminal once. For example, start a Node REPL with this call.

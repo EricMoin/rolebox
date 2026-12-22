@@ -113,6 +113,16 @@ export class BrowseSessionPage {
     return snapshot;
   }
 
+  async emulate(settings: import("./types.ts").BrowseEmulation): Promise<void> {
+    const driver = this.page.driver;
+    if (!driver.emulate) throw browseError("driver_unavailable", "This driver cannot update page emulation.");
+    try {
+      await this.perform("update page emulation", () => driver.emulate!(settings));
+    } finally {
+      this.page.refs.clear();
+    }
+  }
+
   async goto(url: string, options?: NavigateOptions): Promise<NavigationResult> {
     try {
       return await this.perform("navigate", () => this.page.driver.goto(url, options));

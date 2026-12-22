@@ -1173,6 +1173,18 @@ prompt rendering and tool discovery, and the minimal benchmark host does not
 derive `rolebox-workbench` — declare it explicitly. Judge capability rows can
 still be configured with `judge.plugins`.
 
+For DSH benchmarks without a preset, the minimal host uses native tools.
+Workspace trials mount native file tools but do not automatically mount
+`bash`, `glob` or `grep`. Each observed session can include `tools.activity`
+with request, schema, system, cache-read, repeated read, failure, terminal
+action and successful browser open/reuse counters. Character counts measure
+serialized data, not billed tokens. Up to 16 tool samples per session link a
+tool to the latest main request and show initial, later, absent or unknown
+schema visibility. Later visibility alone cannot identify the source.
+Repeated reads require matching normalized arguments and returned content
+within a session. No results are suppressed. Compare only equally metered
+trials with matching role, suite and model conditions.
+
 ### Candidate matrices and continuous judge scores
 
 A suite can measure one `target` or a `candidates` matrix instead: 1–8

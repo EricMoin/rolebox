@@ -510,6 +510,57 @@ export async function apply(ctx, config) {
         yield { type: "finish", reason: { kind: "stop" } };
         return;
       }
+      if (config.mode === "trace-utilities") {
+        const text = messageText(options.messages);
+        const step = toolResultCount(options.messages);
+        const names = new Set((options.tools ?? []).map(tool => tool.name));
+        if (options.sessionId?.startsWith("benchmark-")) {
+          if (!step) {
+            const catalog = ["read", "hashline_read", "interactive_terminal", "browse_open", "bash", "glob", "grep", "role_tools"]
+              .filter(name => names.has(name)).join(",");
+            if (catalog !== "read,hashline_read,interactive_terminal,browse_open") throw Error("Unexpected native tools: " + catalog);
+            yield* toolCallEvents("graph_declare", { declaration: {
+              version: 3, name: "benchmark.utilities", nodes: [
+                { id: "check", agent: "fixture--worker", prompt: "Check utilities.",
+                  ...(config.presentation !== "native" && { toolPresentation: { mode: "discover",
+                    preload: config.presentation === "preload"
+                      ? ["hashline_read", "interactive_terminal", "browse_open", "browse_eval", "browse_screenshot"]
+                      : ["hashline_read"] } }),
+                  outcomes: [{ id: "done" }] },
+              ], edges: [],
+            } });
+          } else yield* textEvents(text.includes("[GRAPH COMPLETE]") ? "UTILITIES_DONE" : "Waiting");
+          return;
+        }
+        const steps = [
+          ["hashline_read", { filePath: "." }],
+          ["hashline_read", { filePath: "." }],
+          ...(config.presentation === "discover" ? ["interactive_terminal", "browse_open", ...(config.live ? ["browse_eval", "browse_screenshot"] : [])]
+            .map(name => ["graph_worker_tools", { action: "describe", name }]) : []),
+          ["interactive_terminal", { action: "run", command: process.execPath, args: ["-e", "console.log(42)"] }],
+          ["browse_open", { url: "invalid" }],
+          ...(config.live ? [
+            ["browse_open", { url: pathToFileURL(join(process.cwd(), "index.html")).href }],
+            ["browse_open", { viewport: { width: 320, height: 500 } }],
+            ["browse_eval", { expression: "document.title + innerWidth" }],
+            ["browse_screenshot", {}],
+          ] : []),
+        ];
+        if (step < steps.length) {
+          const [name, args] = steps[step];
+          if (!names.has(name)) throw Error("Missing worker utility " + name);
+          yield* toolCallEvents(name, args);
+        } else if (step === steps.length) {
+          const evidence = toolTexts(options.messages).join(" ");
+          if (!evidence.includes("theme.css") || !evidence.includes("42") || !evidence.includes("invalid_arguments")
+              || (config.live && !evidence.includes("Fixture320"))) throw Error("Incomplete utility results");
+          yield* toolCallEvents("graph_submit_outcome", {
+            graph_id: text.match(/graph_id:\s+([^\s]+)/)?.[1], node_id: "check", outcome_id: "done",
+            credential: text.match(/credential:\s+([^\s]+)/)?.[1], data: {},
+          });
+        } else yield* textEvents("CHECKED");
+        return;
+      }
       if (config.mode === "trace-primary") {
         // Real workspace fs tools through the real DSH host: write, read the
         // written version, repeat, edit, changed read, repeat, decoy read, an

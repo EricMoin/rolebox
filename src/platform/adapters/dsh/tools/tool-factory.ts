@@ -36,6 +36,7 @@
  * runtime (value) dependency on a host package is the line never crossed.
  */
 
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { IToolFactory } from "../../../ports/tool-factory.ts";
 import {
@@ -215,6 +216,9 @@ export class DshToolFactory implements IToolFactory {
     // Compiled once per tool (not per call) — the SAME zod object root drives
     // incoming-args validation in execute().
     const argsSchema = z.object(def.args);
+    // Per compiled tool and agent. Remember only an opaque digest, never reuse
+    // a result or prevent a retry after a workspace or page change.
+    const previousFailure = new WeakMap<object, string>();
     const memoryContext = this.#memoryContext;
     // Optional native-presentation surface. Absent for tools rolebox has no
     // truthful view for — they fall back to dsh's generic presentation. Members
@@ -275,8 +279,9 @@ export class DshToolFactory implements IToolFactory {
         // the wire), so without this every canonical tool ran with required
         // args unenforced, `.default()` values unapplied, and `.min()`/.enum()
         // unrun — a missing required arg surfaced as a raw TypeError. On
-        // failure return a correction STRING (host-native style) instead of
-        // throwing. NON-strict parse: unknown keys are stripped, NOT rejected.
+        // failure most tools return a correction string. Tools with explicit
+        // failure reporting throw so the host also records isError.
+        // Non-strict parsing strips unknown keys.
         // This deliberately diverges from the Pi path (src/hooks/tool-before.ts:104
         // uses `.strict()`) to keep the blast radius minimal — dsh callers may
         // pass extra keys, and rejecting them would turn valid calls into new
@@ -284,6 +289,9 @@ export class DshToolFactory implements IToolFactory {
         const parsed = argsSchema.safeParse(args);
         if (!parsed.success) {
           const correction = formatArgCorrection(parsed.error.issues, args);
+          if (name.startsWith("browse_") || name === "interactive_terminal" || name === "hashline_read") {
+            throw new Error(`[invalid_arguments] ${correction}`);
+          }
           if (assetLoader === undefined) return correction;
           return attachAssetLoadDescriptor(correction, {
             kind: assetLoader.kind,
@@ -320,6 +328,26 @@ export class DshToolFactory implements IToolFactory {
           };
         }
         const result = await def.execute(parsed.data, context);
+        // DSH marks every resolved value as success, even canonical error envelopes.
+        let failure: string | undefined;
+        if ((name.startsWith("browse_") || name === "interactive_terminal") &&
+            typeof result !== "string" && result.metadata?.error === true) {
+          failure = `[${result.metadata.code}] ${result.output}`;
+        }
+        if ((name === "hashline_read" || name === "hashline_edit") &&
+            typeof result === "string" && /^Error(:| reading file:)/.test(result)) {
+          failure = result;
+        }
+        if (failure !== undefined) {
+          if (exec.agent) {
+            const key = createHash("sha256").update(JSON.stringify([parsed.data, failure])).digest("hex");
+            const repeated = previousFailure.get(exec.agent) === key;
+            previousFailure.set(exec.agent, key);
+            if (repeated) failure += "\nSame request failed again. Check the prerequisite or change the arguments before retrying.";
+          }
+          throw new Error(failure);
+        }
+        if (exec.agent) previousFailure.delete(exec.agent);
         const assetDescriptor = assetLoader === undefined
           ? undefined
           : reportedAssetLoad !== undefined
@@ -353,6 +381,9 @@ export class DshToolFactory implements IToolFactory {
               ? withRefs
               : attachAssetLoadDescriptor(withRefs, assetDescriptor);
           }
+        }
+        if (name === "browse_screenshot" && typeof result !== "string" && result.attachments?.length) {
+          return { ...result, output: result.output + "\nImage not attached in this host. Use DOM measurements or a supported image reader." };
         }
         return assetDescriptor === undefined
           ? value // canonical ToolResult — lossless JSON

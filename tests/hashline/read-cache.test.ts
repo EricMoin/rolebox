@@ -121,7 +121,7 @@ describe("cached reads still observe the filesystem", () => {
     await rename(replacement, file);
     expect(await tool.execute({ filePath: file }, context)).toBe(formatReadOutput("new\n", file));
     await rm(file);
-    expect(await tool.execute({ filePath: file }, context)).toBe(`Error: File not found: ${file}`);
+    expect(await tool.execute({ filePath: file }, context)).toContain(`Error: File not found: ${file}`);
     await writeFile(file, "again\n");
     expect(await tool.execute({ filePath: file }, context)).toBe(formatReadOutput("again\n", file));
   });

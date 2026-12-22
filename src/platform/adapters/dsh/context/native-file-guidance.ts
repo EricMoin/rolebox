@@ -1,3 +1,19 @@
+import { workerTaskToolAllowed } from "../../../../graph/host/tool-binding.ts";
+import { roleToolRule } from "../../../role-tool-rule.ts";
+import { resolveDshSessionContext, type DshContextAgent, type DshContextOptions } from "./session-context.ts";
+
+export function directoryGuidance(options: DshContextOptions, agent: DshContextAgent): string {
+  const name = options.names?.().get("hashline_read");
+  if (!name || !options.tools(agent).includes(name)) return "";
+  const { worker, role } = resolveDshSessionContext(options, agent);
+  if (roleToolRule(role?.config.tools, name, "hashline_read") === false ||
+      (worker && !workerTaskToolAllowed(name, worker.declaredTools, worker.inheritedTools))) return "";
+  const broker = worker?.toolPresentation && worker.toolPresentation.mode !== "native"
+    ? "graph_worker_tools" : options.primaryDiscovery?.(agent)?.name;
+  return `List files with ${name} (filePath ".", depth 2) before guessing paths or retrying missing reads.` +
+    (broker ? ` If hidden, describe it with ${broker}.` : "");
+}
+
 export interface DshAssembledSection {
   readonly name: string;
   readonly text: string;

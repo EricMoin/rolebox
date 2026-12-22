@@ -1,3 +1,4 @@
+import { chromiumOptions } from "../browse/chromium.ts";
 import { createSubLogger } from "../logger.ts";
 import { BROWSER_USER_AGENT, buildBrowserHeaders, safeUrlForDisplay } from "./http-utils.ts";
 import { capHtmlToBytes, convertHtmlToMarkdown, MAX_BROWSER_CONTENT_BYTES } from "./html-to-markdown.ts";
@@ -149,6 +150,7 @@ export async function fetchWithPlaywright(
 
       const browser = await chromium.launch({
         headless: true,
+        ...chromiumOptions(true),
         // Deliberately no --no-sandbox: it widens the blast radius of a
         // compromised page and is unnecessary on a normal desktop.
         args: ["--disable-blink-features=AutomationControlled"],

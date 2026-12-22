@@ -73,10 +73,12 @@ export function createBrowseStatusTool(runtime: BrowseRuntime): CanonicalToolDef
         ? `Playwright: available${status.version === undefined ? "" : ` ${status.version}`}${status.resolvedPath === undefined ? "" : ` at ${status.resolvedPath}`}.`
         : `Playwright: unavailable — ${status.reason ?? "the driver did not say why"}.`);
       if (status.available) {
-        lines.push(status.chromiumInstalled === true
+        lines.push(status.chromiumSource
+          ? `Default Chromium executable found (${status.chromiumSource}). Launch has not been tested by this probe.`
+          : status.chromiumInstalled === true
           ? `Browser binaries: Chromium is installed${status.browsersPath === undefined ? "" : ` under ${status.browsersPath}`}.`
           : status.chromiumInstalled === false
-            ? `Browser binaries: no Chromium build under ${status.browsersPath ?? "the configured browsers path"}.`
+            ? `Browser binaries: default Chromium unavailable. ${status.guidance ?? ""}`
             : "Browser binaries: state unknown because PLAYWRIGHT_BROWSERS_PATH is not set; Playwright uses its own per-OS cache.");
       } else if (status.guidance !== undefined) {
         lines.push(`Install: ${status.guidance}`);
@@ -104,11 +106,13 @@ export function createBrowseStatusTool(runtime: BrowseRuntime): CanonicalToolDef
           title: activeTab?.title ?? "",
         }),
         metadata: {
-          available: status.available,
+          available: info.engine !== null || (status.available && status.chromiumInstalled !== false),
+          driver_available: status.available,
           version: status.version ?? null,
           resolved_path: status.resolvedPath ?? null,
           browsers_path: status.browsersPath ?? null,
           chromium_installed: status.chromiumInstalled ?? null,
+          chromium_source: status.chromiumSource ?? null,
           guidance: status.guidance ?? null,
           engine: info.engine,
           attached: info.attached,
@@ -256,12 +260,17 @@ export function createBrowseEvalTool(runtime: BrowseRuntime): CanonicalToolDef {
   return defineBrowseTool("browse_eval", {
     description:
       "Evaluate a JavaScript expression in the page and return its value. " +
-      "A string result is returned as text; anything else is serialized as indented JSON. " +
+      "Optional scenarios run the same expression sequentially on one page after viewport/media changes, returning per-scenario results. Page state persists. " +
       "The result is capped by max_chars (default 20000, maximum 200000). " +
       "Page JavaScript exceptions report script_error with expression or DOM guidance; execution_context_destroyed means navigation interrupted evaluation. " +
       "timeout_ms limits evaluation (default 15000); a timeout or cancellation closes the page to stop unfinished JavaScript. " +
       "Prefer browse_read or browse_snapshot when a dedicated representation exists, and never use eval to bypass an action that a browse tool provides.",
     args: {
+      scenarios: z.array(z.object({
+        viewport: z.object({ width: z.number().int().min(1).max(10000), height: z.number().int().min(1).max(10000) }),
+        color_scheme: z.enum(["light", "dark"]).optional(),
+        reduced_motion: z.enum(["reduce", "no-preference"]).optional(),
+      })).min(1).max(16).optional(),
       expression: z
         .string()
         .trim()
@@ -281,10 +290,38 @@ export function createBrowseEvalTool(runtime: BrowseRuntime): CanonicalToolDef {
     async execute(args, context) {
       const call = browseCall({ runtime, action: "browse_eval", context, page: args.page });
       return runOnPage(call, context, async (page, resultContext) => {
-        const value = await page.evaluate<unknown>(args.expression, undefined, {
-          timeoutMs: resolveTimeout(args.timeout_ms, BROWSE_ACTION_TIMEOUT_MS),
-        });
+        const timeoutMs = resolveTimeout(args.timeout_ms, BROWSE_ACTION_TIMEOUT_MS);
         const maxChars = clampReadMaxChars(args.max_chars);
+        if (args.scenarios) {
+          const deadline = Date.now() + timeoutMs;
+          const results = [];
+          for (const [index, scenario] of args.scenarios.entries()) {
+            context.abort.throwIfAborted();
+            if (Date.now() >= deadline || page.driver.isClosed()) {
+              results.push({ index, ok: false, code: page.driver.isClosed() ? "browser_closed" : "timeout" });
+              continue;
+            }
+            try {
+              await page.emulate({
+                viewport: scenario.viewport, colorScheme: scenario.color_scheme ?? "light",
+                reducedMotion: scenario.reduced_motion ?? "no-preference",
+              });
+              const value = await page.evaluate(args.expression, undefined, { timeoutMs: Math.max(1, deadline - Date.now()) });
+              const text = serializeEvaluation(value);
+              const limit = Math.floor(maxChars / args.scenarios.length);
+              results.push({ index, ok: true, output: text.slice(0, limit), truncated: text.length > limit });
+            } catch (error) {
+              const failure = toBrowseError(error);
+              results.push({ index, ok: false, code: failure.code, message: failure.message.slice(0, 240) });
+            }
+          }
+          const failed = results.filter(result => !result.ok).length;
+          return browseResult({
+            title: "Page scenarios", output: JSON.stringify(results), context: resultContext({ url: page.url }),
+            metadata: { scenarios: results.length, failed, ...(failed === results.length && { error: true, code: results[0]?.code }) },
+          });
+        }
+        const value = await page.evaluate<unknown>(args.expression, undefined, { timeoutMs });
         const serialized = serializeEvaluation(value);
         const { content, truncated } = truncateReadContent(serialized, maxChars);
         return browseResult({

@@ -146,6 +146,7 @@ import {
 import { resolveComputerUseGate } from "../loader/computer-use-gate.ts";
 import { resolveBrowseUseGate } from "../loader/browse-use-gate.ts";
 import { createDshComputerContext } from "../platform/adapters/dsh/context/computer-context.ts";
+import { directoryGuidance } from "../platform/adapters/dsh/context/native-file-guidance.ts";
 import { createDshBrowseContext } from "../platform/adapters/dsh/context/browse-context.ts";
 import { BrowseSessionManager } from "../browse/session.ts";
 import { BROWSE_DEFAULT_VIEWPORT } from "../browse/tool-helpers.ts";
@@ -174,7 +175,7 @@ import {
 } from "../copilot/config-sources.ts";
 import type { DraftLlm } from "../copilot/draft/suggest.ts";
 import { buildCanonicalTools } from "../platform/tool-assembly.ts";
-import { disposeTerminalSessions } from "../terminal/session-registry.ts";
+import { disposeTerminalSessions, releaseTerminalOwner } from "../terminal/session-registry.ts";
 import { dshCapabilities } from "../platform/capabilities.ts";
 import { ProcessFatalReporter } from "../core/process-fatal-reporter.ts";
 import { OutcomeHost } from "../graph/host/outcome-host.ts";
@@ -674,6 +675,11 @@ export async function apply(
           return computerContext(agent && typeof agent === "object" ? agent as DshMemoryAgent
             : { id: context.sessionID ?? context.sessionId });
         },
+        filesContext: context => {
+          const agent = context.agent ?? context.scope;
+          return directoryGuidance(contextOptions, agent && typeof agent === "object" ? agent as DshMemoryAgent
+            : { id: context.sessionID ?? context.sessionId });
+        },
         browseContext: context => {
           const agent = context.agent ?? context.scope;
           return browseContext(agent && typeof agent === "object" ? agent as DshMemoryAgent
@@ -1097,10 +1103,20 @@ export async function apply(
         || context.directory || process.cwd(),
     };
   });
-  const lspSubscriptions = [
+  const releasing = new Set<Promise<unknown>>();
+  function releaseTools(id: string) {
+    if (!id) return;
+    const pending = Promise.allSettled([browseManager?.close(id), releaseTerminalOwner(id)]);
+    releasing.add(pending);
+    void pending.then(() => releasing.delete(pending));
+    return pending;
+  }
+  const sessionSubscriptions = [
+    ctx.on("subagent/end", (...args) => releaseTools((args[0] as { id: string }).id)),
     ctx.on("session/disposed", (...args) => {
       const session = args[0] as { id: string };
       void lsp.releaseSession(session.id);
+      return releaseTools(session.id);
     }),
     ctx.on("session/event", (...args) => {
       const session = args[0] as ReturnType<DshSessionStoreLike["get"]>;
@@ -1140,16 +1156,6 @@ export async function apply(
     ...(disposeRoleToolGuard ? [disposeRoleToolGuard] : []),
     () => computerUsePolicy.dispose(),
     () => browseUsePolicy.dispose(),
-    // Close the browser this boot opened. The manager's dispose is async (it
-    // closes every page and the driver), and the fiber disposer is sync, so the
-    // close is started here and its failure is logged instead of thrown.
-    () => {
-      void browseManager?.dispose().catch(err => {
-        log.debug("browse session manager dispose failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
-    },
   ];
   let registeredTools = 0;
   registeredTools += toolRegistration.registerBootTools(compiled);
@@ -1232,13 +1238,16 @@ export async function apply(
   const disposer = (() => {
     if (teamWiring.isStopping()) return teamShutdown;
     teamWiring.markStopping();
-    for (const stop of lspSubscriptions) stop?.();
+    for (const stop of sessionSubscriptions) stop?.();
     teamWiring.stopSubscriptions();
     // Detach the hook/function bus listeners synchronously (existing entry
     // tests assert the listener maps are empty immediately after dispose),
     // then drain turn-end work and run each hook's onDispose in the chain.
     const turnRuntimeShutdown = turnRuntime.dispose();
-    teamShutdown = Promise.allSettled([turnRuntimeShutdown, lsp.dispose(), disposeTerminalSessions(), ...teamWiring.disposeRuntimes()]).then(async results => {
+    teamShutdown = Promise.allSettled([
+      turnRuntimeShutdown, lsp.dispose(), ...releasing, browseManager?.dispose(),
+      disposeTerminalSessions(), ...teamWiring.disposeRuntimes(),
+    ]).then(async results => {
       teamWiring.clearRuntimes();
       if (teamWiring.wired) await activeRole.flush();
       const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);

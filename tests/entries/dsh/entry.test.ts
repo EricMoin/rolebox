@@ -1862,7 +1862,7 @@ describe("dsh plugin apply()", () => {
       expect(prompt).not.toContain("Prefer hashline_");
       expect(prompt).not.toContain("## Available sub-agents");
       // No parent function catalog or disabled workflow context is injected.
-      expect(f.workerContexts).toEqual(["", "", "", "", "", "", ""]);
+      expect(f.workerContexts).toEqual(["", "", "", "", "", "", "", ""]);
     } finally {
       await f.dispose();
     }
@@ -3235,7 +3235,7 @@ describe("dsh plugin apply()", () => {
       expect(sections[0].name).toBe("rolebox:role");
       expect(sections[0].order).toBe(50);
       expect(typeof sections[0].text).toBe("function");
-      expect(contexts).toHaveLength(7);
+      expect(contexts).toHaveLength(8);
       expect(contexts.map(context => [context.name, context.order])).toEqual([
         ["rolebox:context", 0],
         ["rolebox:functions", 4],
@@ -3243,6 +3243,7 @@ describe("dsh plugin apply()", () => {
         ["rolebox:memory", 10],
         ["rolebox:focus", 15],
         ["rolebox:computer", 20],
+        ["rolebox:files", 25],
         ["rolebox:browse", 30],
       ]);
       expect(contexts[1]!.interpolate).toBe(false);

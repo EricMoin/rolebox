@@ -367,6 +367,8 @@ async function* interceptStream(
   run: DshRunState,
 ): AsyncGenerator<DshStreamChunk> {
   run.calls++;
+  const activity = options.sessionId && options.purpose === undefined ? run.trace.activity(options.sessionId) : undefined;
+  try { activity?.stream(options, run.calls); } catch { /* evidence only */ }
   touch(run);
   if (options.sessionId) run.observedSessions.add(options.sessionId);
   if (options.sessionId === run.sessionId && options.purpose === undefined) {
@@ -397,7 +399,13 @@ async function* interceptStream(
       yield chunk;
     }
   } finally {
-    if (usage) recordStreamUsage(usage, run);
+    if (usage) {
+      recordStreamUsage(usage, run);
+      if (activity && count(usage.cacheReadTokens) !== undefined) {
+        activity.totals.metered++;
+        activity.totals.cacheReadTokens += count(usage.cacheReadTokens)!;
+      }
+    }
     touch(run);
   }
 }

@@ -144,6 +144,7 @@
     "cheerio": "^1.2.0",
     "citty": "^0.2.2",
     "fast-glob": "^3.3.0",
+    "ignore": "7.0.8",
     "js-yaml": "^4.1.0",
     "turndown": "^7.2.4",
     "turndown-plugin-gfm": "^1.0.2",

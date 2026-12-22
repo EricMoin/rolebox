@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { chromiumOptions } from "../../src/browse/chromium.ts";
 import { BrowseSessionManager } from "../../src/browse/session.ts";
 import { createBrowseTools } from "../../src/browse/tools.ts";
 import type { CanonicalToolContext, ToolResult } from "../../src/platform/types.ts";
@@ -108,7 +109,7 @@ describe.skipIf(!live)("browser lifecycle with real Chromium", () => {
       import { readFile } from "node:fs/promises";
       const profile = ${JSON.stringify(join(worktree, "profile"))};
       const browser = await chromium.launchPersistentContext(profile, {
-        headless: true, chromiumSandbox: true, args: ["--remote-debugging-port=0"], timeout: 10000,
+        headless: true, ...${JSON.stringify(chromiumOptions(true))}, args: ["--remote-debugging-port=0"], timeout: 10000,
       });
       await browser.pages()[0].goto(${JSON.stringify(`${site.baseUrl}/second`)});
       await browser.addCookies([{name:"external",value:"preserved",url:${JSON.stringify(site.baseUrl)}}]);

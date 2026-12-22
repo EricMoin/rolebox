@@ -11,6 +11,7 @@
  * a tool call, and other host events must never change trial status.
  */
 
+import { DshToolActivity } from "./dsh-tool-activity.ts";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { isAbsolute, normalize, relative, resolve, sep } from "node:path";
@@ -100,6 +101,7 @@ export interface DshTraceSessionEvidence {
     total: number;
     errors: number;
     byName: DshTraceSessionTool[];
+    activity?: DshToolActivity["totals"];
   };
 }
 
@@ -146,6 +148,7 @@ export interface DshTraceEvidence {
 }
 
 export interface DshTraceToolResultLike {
+  content?: readonly unknown[];
   isError?: unknown;
   meta?: unknown;
   value?: unknown;
@@ -153,6 +156,7 @@ export interface DshTraceToolResultLike {
 }
 
 export interface DshTraceRecorder {
+  activity(session: string): DshToolActivity | undefined;
   recordSessionCreated(session: DshSessionCreatedLike | undefined): void;
   recordSubagentStart(info: DshSubagentRunInfoLike | undefined): void;
   /** Capture one real session-log event (all sessions, fail-soft). */
@@ -395,6 +399,7 @@ interface SessionState {
   subagentStart: boolean;
   headerSubagent: boolean;
   provider?: string;
+  activity: DshToolActivity;
   totalTools: number;
   errorTools: number;
   byName: Map<string, number>;
@@ -475,6 +480,7 @@ export function buildTraceEvidence(input: DshTraceEvidenceInput): DshTraceEviden
 /** Create one bounded, non-throwing trace recorder for a trial. */
 export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTraceRecorder {
   const workspaceReal = resolveWorkspaceRoot(typeof options.workspace === "string" ? options.workspace : ".");
+  const starts = new Map<string, number>();
   const startedAt = Number.isFinite(options.startedAt) ? options.startedAt : Date.now();
   const sessions = new Map<string, SessionState>();
   const seenSessionIds = new Set<string>();
@@ -507,6 +513,7 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
       firstSeenSeq: nextSessionSeq++,
       subagentStart: false,
       headerSubagent: false,
+      activity: new DshToolActivity(),
       totalTools: 0,
       errorTools: 0,
       byName: new Map(),
@@ -595,6 +602,7 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
   };
 
   return {
+    activity: session => ensureSession(session)?.activity,
     recordSessionCreated(session) {
       try {
         if (!session || typeof session !== "object") return;
@@ -669,6 +677,8 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
           const parsed = loader !== undefined ? parseRequestedAssetName(data.arguments) : undefined;
           if (callId !== undefined) {
             const key = sessionCallKey(sessionId, callId);
+            starts.set(key, Date.now());
+            if (starts.size > MAX_PENDING_CALLS) starts.delete(starts.keys().next().value!);
             pendingSessionCalls.delete(key);
             pendingSessionCalls.set(key, {
               name,
@@ -816,6 +826,11 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
         }
         const callId = typeof exec.callId === "string" && exec.callId.length > 0 ? exec.callId : undefined;
         if (callId !== undefined) {
+          if (state && sessionId && result && state.activity.totals.requests) {
+            const key = sessionCallKey(sessionId, callId);
+            try { state.activity.result(exec, { ...result, isError }, starts.get(key)); } catch { /* best effort */ }
+            starts.delete(key);
+          }
           const pending = pendingByCallId.get(callId);
           if (pending) {
             const outcome: DshTraceFileResult = isError ? "error" : "ok";
@@ -970,6 +985,7 @@ export function createDshTraceRecorder(options: DshTraceRecorderOptions): DshTra
           headerSubagent: state.headerSubagent,
           ...(state.provider !== undefined ? { provider: state.provider } : {}),
           tools: {
+            ...(state.activity.totals.requests && { activity: state.activity.totals }),
             total: state.totalTools,
             errors: state.errorTools,
             byName: [...state.byName.entries()]

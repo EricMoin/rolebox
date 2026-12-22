@@ -167,8 +167,8 @@ supported feature denials to native-agent settings and enforces attributed-role
 restrictions on rolebox MCP calls; arbitrary native per-tool policies remain
 unsupported. See the mapping below.
 
-In a DSH session with an active top-level role, an explicit denial in `tools`
-blocks that role's own calls, even if the host still lists the tool. A graph
+In a DSH session with a resolved role, including a role-bound child outside a graph,
+an explicit denial in `tools` blocks that role's own calls, even if the host still lists the tool. A graph
 node uses the role selected by its `agent`. Host registration, scope, approvals
 and sandbox limits still apply. See [Worker tool presentation](orchestration.md#worker-tool-presentation).
 
@@ -259,6 +259,11 @@ A malformed list produces a warning and uses the default. Both presets skip
 unavailable or denied tools and resolve a Rolebox name to its registered
 alias after a collision. Other presets and hosts keep their own presentation.
 Reload the role definitions after editing.
+
+For workspace inventories, include `hashline_read` in the list or describe it
+with the session's discovery tool. Native DSH `read` reads files only. See
+[Directory discovery](runtime.md#directory-discovery). On a DSH host without
+a discovery preset, `tool_preload` does not reduce the native catalog.
 
 Both presets use the role's memory settings and tool permissions to inject saved
 summaries and recall entries even when the corresponding tools are deferred.

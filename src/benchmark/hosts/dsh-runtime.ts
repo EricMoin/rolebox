@@ -239,6 +239,7 @@ export interface DshStreamOptions {
   sessionId?: string;
   purpose?: string;
   system?: string;
+  tools?: Array<{ name: string; deferLoading?: boolean }>;
   messages?: Array<{ role?: string; content?: unknown }>;
 }
 

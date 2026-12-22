@@ -362,7 +362,13 @@ export function createBrowsePageBuffers(): BrowsePageBuffers {
 /** Which Playwright engine a session drives. */
 export type BrowseEngine = "chromium" | "firefox" | "webkit";
 
-/** A CSS-pixel viewport for a new browser context. */
+/** Media and viewport settings for a single open page. */
+export interface BrowseEmulation {
+  viewport?: BrowseViewport;
+  colorScheme?: "light" | "dark";
+  reducedMotion?: "reduce" | "no-preference";
+}
+
 export interface BrowseViewport {
   width: number;
   height: number;
@@ -401,6 +407,7 @@ export interface DriverStatus {
   browsersPath?: string;
   /** Whether a Chromium build is present under {@link browsersPath}. */
   chromiumInstalled?: boolean;
+  chromiumSource?: string;
   /** The command that fixes an unavailable driver. */
   guidance?: string;
 }
@@ -573,6 +580,7 @@ export type LoadState = "load" | "domcontentloaded" | "networkidle" | "commit";
  */
 export interface BrowsePageDriver {
   /** Navigate and wait for the requested lifecycle event. */
+  emulate?(settings: BrowseEmulation): Promise<void>;
   goto(url: string, options?: NavigateOptions): Promise<NavigationResult>;
   back(options?: NavigateOptions): Promise<NavigationResult>;
   forward(options?: NavigateOptions): Promise<NavigationResult>;

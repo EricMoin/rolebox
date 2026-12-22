@@ -69,7 +69,7 @@ export function createBrowseOpenTool(runtime: BrowseRuntime): CanonicalToolDef {
       "The page defaults to the session's active page, initially main. " +
       "A missing page is created, an existing page is reused, and navigation only happens when url is given. " +
       "browser defaults to chromium, headless to true, wait_until to domcontentloaded and viewport to 1440x900; " +
-      "browser, headless, cdp_url, allow_remote and viewport only apply before this session's browser has launched, so close the session first to change them. " +
+      "Reuse the page to change viewport, color_scheme or reduced_motion without reloading. Browser, headless and CDP settings apply at launch. " +
       "cdp_url only accepts ws, wss, http or https endpoints; it must be loopback unless allow_remote is true. " +
       "Call browse_snapshot after open to read the page and get element refs. " +
       "The local browser can reach localhost development servers.",
@@ -110,7 +110,9 @@ export function createBrowseOpenTool(runtime: BrowseRuntime): CanonicalToolDef {
           height: z.number().int().min(1).max(10_000).describe("Viewport height in CSS pixels"),
         })
         .optional()
-        .describe("Viewport for a new browser (default 1440x900); applied only before the browser launches"),
+        .describe("Viewport for this page, including existing pages"),
+      color_scheme: z.enum(["light", "dark"]).optional(),
+      reduced_motion: z.enum(["reduce", "no-preference"]).optional(),
       timeout_ms: timeoutArg(BROWSE_NAVIGATION_TIMEOUT_MS),
       wait_until: z
         .enum(["load", "domcontentloaded", "networkidle", "commit"])
@@ -155,6 +157,11 @@ export function createBrowseOpenTool(runtime: BrowseRuntime): CanonicalToolDef {
 
         const activeName = info.active ?? "";
         let navigation: NavigationResult | null = null;
+        if (args.color_scheme || args.reduced_motion || (args.viewport && (current.engine || cdpUrl))) {
+          await abortable(context.abort, manager.run(session, page => page.emulate({
+            viewport: args.viewport, colorScheme: args.color_scheme, reducedMotion: args.reduced_motion,
+          }), { page: activeName, signal: context.abort }));
+        }
         if (targetUrl !== undefined) {
           navigation = await abortable(context.abort, manager.run(session, page => page.goto(targetUrl, {
             timeoutMs,
@@ -184,6 +191,7 @@ export function createBrowseOpenTool(runtime: BrowseRuntime): CanonicalToolDef {
             headless: args.headless,
             attached: info.attached,
             created,
+            launched: !current.engine && !info.attached,
             navigated: navigation !== null,
             status: navigation?.status ?? null,
             wait_until: args.wait_until,

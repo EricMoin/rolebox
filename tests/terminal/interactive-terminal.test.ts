@@ -3,7 +3,7 @@ import {
   createInteractiveTerminalTool,
   decodeKeystrokeEscapes,
 } from "../../src/terminal/interactive-terminal-tool.js";
-import { __resetForTests } from "../../src/terminal/session-registry.js";
+import { __resetForTests, listSessions, releaseTerminalOwner } from "../../src/terminal/session-registry.js";
 import {
   MAX_SCREEN_CELLS,
   MAX_TERMINAL_COLS,
@@ -31,6 +31,37 @@ function textOf(r: unknown): string {
 
 describe("interactive_terminal tool", () => {
   afterEach(() => __resetForTests());
+
+  it("runs one approved command, separates output and releases the handle", async () => {
+    const tool = createInteractiveTerminalTool();
+    const c = ctx();
+    const ask = vi.spyOn(c, "ask");
+    const args = { action: "run" as const, command: process.execPath, args: ["-e", "console.log(1); console.error(2); process.exitCode=3"] };
+    const result = JSON.parse(textOf(await tool.execute(args, c)));
+    expect(result).toMatchObject({ stdout: "1\n", stderr: "2\n", exitCode: 3, timedOut: false });
+    expect(result.durationMs).toBeGreaterThan(0);
+    expect(ask).toHaveBeenCalledOnce();
+    ask.mockRejectedValueOnce(new Error("blocked"));
+    expect(textOf(await tool.execute(args, c))).toContain("denied");
+    expect(listSessions(c.sessionID)).toEqual([]);
+  });
+
+  it("terminates timed out and cancelled commands and only releases the specified owner", async () => {
+    const tool = createInteractiveTerminalTool();
+    const c = ctx();
+    const args = { action: "run" as const, command: process.execPath, args: ["-e", "setInterval(()=>{},1000)"] };
+    expect(JSON.parse(textOf(await tool.execute({ ...args, timeout_ms: 100 }, c))).timedOut).toBe(true);
+    const abort = new AbortController();
+    const pending = tool.execute(args, { ...c, abort: abort.signal });
+    setTimeout(() => abort.abort(), 100);
+    await expect(pending).rejects.toThrow();
+    expect(listSessions(c.sessionID)).toHaveLength(0);
+    await tool.execute({ ...args, action: "open", backend: "pipe" }, c);
+    await releaseTerminalOwner("other");
+    expect(listSessions(c.sessionID)[0]?.alive).toBe(true);
+    await releaseTerminalOwner(c.sessionID);
+    expect(listSessions(c.sessionID)).toHaveLength(0);
+  });
 
   it("open → write → read → close round-trip against `cat`", async () => {
     const tool = createInteractiveTerminalTool();

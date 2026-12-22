@@ -310,6 +310,32 @@ describe("dsh browse-use gate — registration", () => {
     disposer();
   });
 
+  it.each(["completed", "error", "cancelled", "timeout"])("releases the ending worker on %s and waits on shutdown", async stopReason => {
+    const { ctx } = createFakeCtx();
+    const close = vi.spyOn(BrowseSessionManager.prototype, "close");
+    const barrier = Promise.withResolvers<void>();
+    close.mockReturnValue(barrier.promise);
+    const listeners: Array<(...args: unknown[]) => unknown> = [];
+    ctx.on = (event, listener) => {
+      if (event === "subagent/end") listeners.push(listener);
+      return () => {};
+    };
+    const dispose = await boot(ctx, { roleboxDir: tmpDir, browseUse: true } as DshPluginConfig);
+    try {
+      for (const listener of listeners) listener({ id: "worker", stopReason });
+      expect(close).toHaveBeenCalledWith("worker");
+      let drained = false;
+      const shutdown = Promise.resolve(dispose()).then(() => { drained = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(drained).toBe(false);
+      barrier.resolve();
+      await shutdown;
+    } finally {
+      barrier.resolve();
+      close.mockRestore();
+    }
+  });
+
   it("installs both family guards and releases them, closing browse sessions, on dispose", async () => {
     writeRoleYaml("tester", SIMPLE_ROLE);
     const { ctx, guards } = createFakeCtx();

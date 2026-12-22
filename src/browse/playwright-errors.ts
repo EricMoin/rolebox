@@ -159,7 +159,7 @@ export function mapLaunchError(error: unknown, engine: BrowseEngine): BrowseErro
     return browseError(
       "browser_launch_failed",
       `could not start ${engine}: ${firstSentence(message)}`,
-      "This host may forbid the browser's own sandbox or require a display; check its permissions, or retry with chromium_sandbox=false only where that risk is acceptable.",
+      "This host may forbid the browser's own sandbox or require a display; check its permissions and display settings.",
       error,
     );
   }

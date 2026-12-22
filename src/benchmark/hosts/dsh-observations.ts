@@ -861,6 +861,7 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
         }
       }
       tools = {
+        ...(info.tools.activity && { activity: info.tools.activity }),
         total: nonNegativeInt(info.tools.total),
         errors: nonNegativeInt(info.tools.errors),
         byName: countNamesFrom(byName.entries(), MAX_SESSION_TOOL_NAMES),

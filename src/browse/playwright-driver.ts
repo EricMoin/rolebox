@@ -34,6 +34,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { convertHtmlToMarkdown } from "../web/html-to-markdown.ts";
+import { chromiumSource, chromiumOptions } from "./chromium.ts";
 import { detectPlaywright } from "./availability.ts";
 import type {
   BrowseDriver,
@@ -109,7 +110,7 @@ function resolvedModuleVersion(resolvedPath: string | undefined): string | undef
 /**
  * The default driver factory.
  *
- * `status()` resolves the module without loading it and reads the installed
+ * `status()` probes executables without launching and reads the installed
  * version from the package manifest; `launch()` is the only place a browser
  * process is created.
  */
@@ -117,14 +118,16 @@ export const playwrightDriverFactory: BrowseDriverFactory = {
   status(): DriverStatus {
     const availability = detectPlaywright();
     const version = resolvedModuleVersion(availability.resolvedPath);
+    const source = availability.available ? chromiumSource() : undefined;
     return {
       available: availability.available,
       resolvedPath: availability.resolvedPath,
       ...(version === undefined ? {} : { version }),
       reason: availability.reason,
       browsersPath: availability.browsersPath,
-      chromiumInstalled: availability.chromiumInstalled,
-      guidance: availability.guidance,
+      chromiumInstalled: !!source,
+      chromiumSource: source?.source,
+      guidance: source ? undefined : availability.guidance ?? "Install Playwright Chromium or a system Chrome browser.",
     };
   },
   launch(options?: BrowseLaunchOptions): Promise<BrowseDriver> {
@@ -135,7 +138,7 @@ export const playwrightDriverFactory: BrowseDriverFactory = {
 /**
  * Launch a browser (or attach to one over CDP) and return its driver.
  *
- * Playwright is imported here, at the boundary, and only here. A missing module
+ * The launch boundary loads Playwright lazily. A missing module
  * or browser is a {@link BrowseError} with the install command as its hint.
  */
 export async function launchPlaywrightDriver(options: BrowseLaunchOptions = {}): Promise<BrowseDriver> {
@@ -222,7 +225,7 @@ export async function launchPlaywrightDriver(options: BrowseLaunchOptions = {}):
       ...(engine === "chromium" ? { args: [AUTOMATION_CONTROLLED_ARG] } : {}),
       // Playwright's own Chromium default is no sandbox; this family keeps it on
       // unless a host explicitly opts out for a constrained environment.
-      ...(engine === "chromium" ? { chromiumSandbox: options.chromiumSandbox !== false } : {}),
+      ...(engine === "chromium" ? { ...chromiumOptions(options.headless !== false), chromiumSandbox: options.chromiumSandbox !== false } : {}),
       timeout: launchTimeout,
       viewport,
     });

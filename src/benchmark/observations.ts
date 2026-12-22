@@ -251,6 +251,17 @@ export const observationSchema = z.object({
       total: counter,
       errors: counter,
       byName: boundedRecord(counter, 32),
+      activity: z.object({
+        requests: counter, schemaChars: counter, systemChars: counter, inputChars: counter, outputChars: counter,
+        repeatedReads: counter, repeatedChars: counter, repeatedFailures: counter,
+        browserLaunches: counter, browserReuses: counter, terminal: boundedRecord(counter, 7),
+        cacheReadTokens: counter, metered: counter,
+        samples: z.array(z.object({
+          name: label, images: counter, request: counter, durationMs: counter.optional(), input: counter, output: counter,
+          repeat: z.boolean(), visible: z.enum(["initial", "later", "absent", "unknown"]),
+          status: z.enum(["ok", "error", "denied", "unavailable", "missing", "timeout"]),
+        }).strict()).max(16),
+      }).strict().optional(),
     }).strict(),
     files: z.object(traceFileCounts).strict(),
     assets: z.object({

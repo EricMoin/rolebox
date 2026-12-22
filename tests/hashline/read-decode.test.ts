@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -104,17 +104,29 @@ describe("file byte decoding compatibility", () => {
     }
   });
 
-  it("retains missing-file and directory behavior", async () => {
+  it("guides missing reads to bounded, ignored and symlink-safe workspace listings", async () => {
     const tool = createHashlineReadTool();
-    const filePath = join(directory, "missing.txt");
-    expect(await tool.execute({ filePath }, makeToolContext(directory))).toBe(
-      `Error: File not found: ${filePath}`,
-    );
-    const expected = await readFile(directory, "utf8").then(
-      (text) => formatReadOutput(text, directory),
-      (error: Error) => `Error reading file: ${error.message}`,
-    );
-    expect(await tool.execute({ filePath: directory }, makeToolContext(directory))).toBe(expected);
+    const ctx = makeToolContext(directory);
+    const read = (filePath: string, options = {}) => tool.execute({ filePath, ...options }, ctx);
+    expect(await read("missing")).toContain("List the parent directory");
+    await mkdir(join(directory, "docs"));
+    await writeFile(join(directory, ".gitignore"), "*.tmp");
+    await writeFile(join(directory, "docs", ".gitignore"), "private.md");
+    for (const name of ["theme.css", "terminal.md", "private.md", "ignored.tmp"]) {
+      await writeFile(join(directory, "docs", name), "first");
+    }
+    await symlink(tmpdir(), join(directory, "link"), "junction");
+    expect(await read(".")).toBe('dir "docs"\nfile "docs/terminal.md"\nfile "docs/theme.css"');
+    expect(await read(".", { depth: 1 })).toBe('dir "docs"');
+    expect(await read(".", { glob: "**/*.css" })).toBe('file "docs/theme.css"');
+    expect(await read("docs", { limit: 1 })).toContain("Next offset: 2");
+    expect(await read("docs", { offset: 2 })).toBe('file "theme.css"');
+    for (const target of ["link", ".."]) expect(await read(target)).toMatch(/^Error:/);
+    const file = "docs/theme.css";
+    const version = String(await read(file)).split("\n")[0]!.slice(9);
+    expect(await read(file, { if_version: version })).toContain("Unchanged");
+    await writeFile(join(directory, file), "second");
+    expect(await read(file, { if_version: version })).toContain("second");
   });
 
   it.skipIf(!hasTar() || !existsSync("/dev/null"))("reads a device whose size is zero", async () => {

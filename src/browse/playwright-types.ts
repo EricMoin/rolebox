@@ -97,6 +97,8 @@ export interface PlaywrightContextLike {
 }
 
 export interface PlaywrightPageLike {
+  setViewportSize(viewport: BrowseViewport): Promise<void>;
+  emulateMedia(options: { colorScheme?: "light" | "dark"; reducedMotion?: "reduce" | "no-preference" }): Promise<void>;
   goto(url: string, options?: { waitUntil?: string; timeout?: number }): Promise<PlaywrightResponseLike | null>;
   goBack(options?: { waitUntil?: string; timeout?: number }): Promise<PlaywrightResponseLike | null>;
   goForward(options?: { waitUntil?: string; timeout?: number }): Promise<PlaywrightResponseLike | null>;

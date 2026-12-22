@@ -103,14 +103,14 @@ describe("hashline tool file observations", () => {
     const expected = join(root, "missing", "absent.txt");
 
     const output = await read.execute({ filePath: "missing/absent.txt" }, context);
-    expect(output).toBe("Error: File not found: " + expected);
+    expect(output).toContain("Error: File not found: " + expected);
     expect(events).toHaveLength(1);
     expectBareObservation(events[0]!, expected, "absent");
     // An absent observation carries no version to fabricate.
     expect(events[0]).not.toHaveProperty("version");
   });
 
-  it("reports nothing for a non-ENOENT read failure such as a directory", async () => {
+  it("does not grant a file observation from directory discovery", async () => {
     const root = await temporaryDirectory();
     const directory = join(root, "not-a-file");
     await mkdir(directory);
@@ -118,8 +118,7 @@ describe("hashline tool file observations", () => {
     const { context, events } = observingContext(root);
 
     const output = await read.execute({ filePath: "not-a-file" }, context);
-    expect(output).toMatch(/^Error reading file:/);
-    // The read failed for a reason that proves neither presence nor absence.
+    expect(output).toBe("No matching entries.");
     expect(events).toEqual([]);
   });
 

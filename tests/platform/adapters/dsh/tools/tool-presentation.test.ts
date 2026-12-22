@@ -102,7 +102,7 @@ describe("DSH presentation metadata with the installed tool runtime", () => {
     const closed = await call({ action: "close", id });
     const correction = await call({});
 
-    for (const result of [opened, written, read, idleRead, resized, listed, closed, correction]) {
+    for (const result of [opened, written, read, idleRead, resized, listed, closed]) {
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
     }
     expect(opened.meta).toMatchObject({ metadata: { id, backend: "pipe", alive: true } });
@@ -110,7 +110,8 @@ describe("DSH presentation metadata with the installed tool runtime", () => {
     expect(read.content).toEqual([{ type: "text", text: expect.stringContaining("hello") }]);
     expect(idleRead.meta).toMatchObject({ metadata: { matched: null, exitCode: null } });
     expect(def.presentResult!({}, read)).toEqual({ card: "generic", title: `terminal ${id} output` });
-    for (const result of [written, resized, closed, correction]) expect(result.meta).toBeNull();
+    for (const result of [written, resized, closed]) expect(result.meta).toBeNull();
+    expect(correction.isError).toBe(true);
     expect(correction.content).toEqual([{ type: "text", text: expect.stringContaining("action") }]);
   });
 });

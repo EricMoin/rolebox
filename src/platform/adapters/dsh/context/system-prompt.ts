@@ -77,6 +77,7 @@ export interface DshSystemPromptAdapterOptions {
   memoryContext?: (ctx: DshSystemPromptContext) => string;
   computerContext?: (ctx: DshSystemPromptContext) => string;
   /** The browse workflow block for the tools this session actually registered. */
+  filesContext?: (ctx: DshSystemPromptContext) => string;
   browseContext?: (ctx: DshSystemPromptContext) => string;
   /** Memories retrieved from the session's latest user prompt, per turn. */
   recallContext?: (ctx: DshSystemPromptContext) => string;
@@ -118,6 +119,7 @@ export class DshSystemPromptAdapter {
   private readonly recallContext?: (ctx: DshSystemPromptContext) => string;
   private readonly functionsContext?: (ctx: DshSystemPromptContext) => string;
   private readonly computerContext?: (ctx: DshSystemPromptContext) => string;
+  private readonly filesContext?: DshSystemPromptAdapterOptions["filesContext"];
   private readonly browseContext?: (ctx: DshSystemPromptContext) => string;
   private readonly focusContext?: (ctx: DshSystemPromptContext) => string;
   /** Registry disposers returned by `section()`/`context()` — released by `dispose()`. */
@@ -138,6 +140,7 @@ export class DshSystemPromptAdapter {
     this.recallContext = options.recallContext;
     this.functionsContext = options.functionsContext;
     this.computerContext = options.computerContext;
+    this.filesContext = options.filesContext;
     this.browseContext = options.browseContext;
     this.focusContext = options.focusContext;
     this._log = createSubLogger("dsh-system-prompt");
@@ -198,6 +201,7 @@ export class DshSystemPromptAdapter {
         { name: "rolebox:memory", order: 10, text: this.memoryContext },
         { name: "rolebox:focus", order: 15, text: this.focusContext },
         { name: "rolebox:computer", order: 20, text: this.computerContext },
+        { name: "rolebox:files", order: 25, text: this.filesContext },
         { name: "rolebox:browse", order: 30, text: this.browseContext },
       ];
       for (const entry of optionalContexts) {

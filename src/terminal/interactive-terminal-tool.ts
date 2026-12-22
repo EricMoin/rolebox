@@ -7,6 +7,7 @@
  * calls so the model can send input and read evolving output.
  *
  * Actions:
+ *   run    — start one approved command, wait and release its pipes.
  *   open   — start or reconnect to a terminal. Starting a process requires context.ask().
  *   write  — send input/keystrokes to a session.
  *   read   — read output: raw stream, or (pty) the rendered screen snapshot.
@@ -22,6 +23,7 @@ import { z } from "zod";
 import { createSubLogger } from "../logger.ts";
 import { MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS } from "./screen-buffer.ts";
 import {
+  runCommand,
   openSession,
   openOrReuseSession,
   getOwned,
@@ -165,7 +167,7 @@ function describe(sess: TerminalSession): Record<string, unknown> {
 class TerminalOpenDenied extends Error {}
 
 type TerminalToolArgs = {
-  action: "open" | "write" | "read" | "resize" | "close" | "list";
+  action: "run" | "open" | "write" | "read" | "resize" | "close" | "list";
   id?: string;
   reuse_key?: string;
   command?: string;
@@ -222,6 +224,19 @@ async function openTerminalAction(
   let sess: TerminalSession;
   let reused = false;
   try {
+    if (input.action === "run") {
+      if (!input.command?.trim() || input.id !== undefined || input.reuse_key !== undefined) {
+        throw new Error("run requires command and does not accept id or reuse_key");
+      }
+      const result = await runCommand(owner, { ...options, cwd: input.cwd || context.directory },
+        askToStart, context.abort, input.timeout_ms);
+      const error = result.timedOut || !!result.signal || result.exitCode !== 0;
+      return {
+        title: "Command result", output: JSON.stringify(result),
+        metadata: { action: "run", error, exitCode: result.exitCode, durationMs: result.durationMs,
+          ...(error && { code: result.timedOut ? "timeout" : "command_failed" }) },
+      };
+    }
     if (input.reuse_key !== undefined) {
       ({ session: sess, reused } = await openOrReuseSession(owner, input.reuse_key, options, askToStart, context.directory));
     } else {
@@ -387,19 +402,19 @@ function listTerminalsAction(context: CanonicalToolContext): ToolResult {
 export function createInteractiveTerminalTool() {
   return defineTool({
     description:
-      "Keep a shell, REPL or TUI running across turns. Use bash for independent commands. " +
+      "Keep a shell, REPL or TUI running across turns. Use bash for independent commands when available, otherwise action=run with command returns stdout, stderr, exitCode and durationMs in one call and closes automatically. " +
       "For ongoing work, open once with a reuse_key and write to the returned id on later turns. " +
       "Add until or wait_ms to write to receive output in the same call. " +
       "Recover a handle with list or open with the same key. Close when you want to terminate the process. " +
       "The PTY backend supports full-screen tools. The pipe backend supports line-oriented programs.",
     args: {
-      action: z.enum(["open", "write", "read", "resize", "close", "list"]),
+      action: z.enum(["run", "open", "write", "read", "resize", "close", "list"]),
       id: z.string().optional().describe("Returned terminal handle for write/read/resize/close. On open, requests an id with a suffix on collision."),
       reuse_key: z.string().trim().min(1).max(128).optional().describe(
         "Stable name in this conversation (open). Reconnects to the live terminal or starts one with the supplied options. Omit for a new independent process.",
       ),
       // open
-      command: z.string().optional().describe("Program to run (open). Defaults to $SHELL."),
+      command: z.string().optional().describe("Executable (run/open). Only open defaults to $SHELL."),
       args: z.array(z.string()).optional().describe("Program arguments (open)."),
       shell: z.boolean().optional().describe("Run `command` through the system shell (open)."),
       backend: z.enum(["auto", "pty", "pipe"]).optional().describe(
@@ -434,7 +449,7 @@ export function createInteractiveTerminalTool() {
       ),
       wait_ms: z.number().int().nonnegative().optional().describe("Wait for this many milliseconds of quiet output (read or write)."),
       until: z.string().optional().describe("Wait for this regex in the ANSI-stripped stream or screen (read or write). A write waits for fresh output."),
-      timeout_ms: z.number().int().positive().optional().describe("Overall wait budget for a blocking read."),
+      timeout_ms: z.number().int().positive().optional().describe("Budget for a blocking read or run (run defaults to 30000, max 600000)."),
       from_start: z.boolean().optional().describe("Return the whole retained buffer, not just new output (read, stream view)."),
       strip_ansi: z.boolean().optional().describe("Strip ANSI escape sequences from stream output (read, default true)."),
       // close
@@ -442,6 +457,7 @@ export function createInteractiveTerminalTool() {
     },
     async execute(input, context) {
       switch (input.action) {
+        case "run":
         case "open":
           return openTerminalAction(input, context);
         case "read":

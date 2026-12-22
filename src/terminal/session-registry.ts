@@ -99,6 +99,8 @@ async function loadPty(): Promise<Record<string, unknown> | null> {
 // ── Session model ──────────────────────────────────────────────────────────────
 
 export interface OpenOptions {
+  /** One-shot pipe commands have closed stdin and separately capped output. */
+  capture?: (stream: "stdout" | "stderr", text: string) => void;
   command?: string;
   args?: string[];
   shell?: boolean;
@@ -186,7 +188,15 @@ export interface TerminalSession {
 }
 
 const sessions = new Map<string, TerminalSession>();
+let supervisedGroup = false;
+
+/** Dedicated workers must leave children in the group their supervisor can reap on hard timeout. */
+export function keepTerminalProcessGroup(): void {
+  supervisedGroup = true;
+}
 interface OpeningReservation {
+  cancelled?: boolean;
+  startup?: Promise<TerminalSession>;
   readonly owner: string;
 }
 // Reserve an ID and quota slot while a backend is starting, before it can be listed or used.
@@ -580,7 +590,8 @@ async function makeBackend(sess: TerminalSession, opts: OpenOptions): Promise<Pr
   }
 
   // Pipe fallback.
-  const cp = cpSpawn(file, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  const grouped = !supervisedGroup && process.platform !== "win32";
+  const cp = cpSpawn(file, args, { cwd, env, detached: grouped, stdio: ["pipe", "pipe", "pipe"] });
   const spawnReady = new Promise<void>((resolve) => {
     cp.once("spawn", () => resolve());
     cp.once("error", () => resolve());
@@ -588,9 +599,21 @@ async function makeBackend(sess: TerminalSession, opts: OpenOptions): Promise<Pr
   sess.backend = "pipe";
   cp.stdout?.setEncoding("utf8");
   cp.stderr?.setEncoding("utf8");
-  cp.stdout?.on("data", (d: string) => appendOutput(sess, d));
-  cp.stderr?.on("data", (d: string) => appendOutput(sess, d));
-  cp.on("exit", (code, signal) => onExit(sess, code ?? 0, signal ?? null));
+  if (opts.capture) cp.stdin?.end();
+  for (const stream of ["stdout", "stderr"] as const) {
+    cp[stream]?.on("data", (data: string) => {
+      opts.capture?.(stream, data);
+      appendOutput(sess, data);
+    });
+  }
+  // Drain both pipes before reporting completion. A shell may have left
+  // descendants holding a pipe open even though the leader has exited.
+  cp.on("exit", () => {
+    if (grouped && cp.pid) {
+      try { process.kill(-cp.pid, "SIGKILL"); } catch { /* group already empty */ }
+    }
+  });
+  cp.on("close", (code, signal) => onExit(sess, code ?? -1, signal ?? null));
   cp.on("error", (err) => {
     sess.spawnError = (err as Error).message;
     appendOutput(sess, `\n[interactive_terminal] spawn error: ${(err as Error).message}\n`);
@@ -624,7 +647,9 @@ async function makeBackend(sess: TerminalSession, opts: OpenOptions): Promise<Pr
       /* pipe backend has no TTY to resize — no-op */
     },
     kill: (s) => {
-      cp.kill((s as NodeJS.Signals) ?? "SIGTERM");
+      const signal = (s as NodeJS.Signals) ?? "SIGTERM";
+      if (grouped && cp.pid) process.kill(-cp.pid, signal);
+      else cp.kill(signal);
     },
   };
   return spawnReady;
@@ -671,11 +696,18 @@ export async function openSession(owner: string, opts: OpenOptions, beforeOpen?:
   const { id, reservation } = reserveId(owner, opts.requestedId);
   try {
     if (beforeOpen) await beforeOpen();
-    if (disposing || currentGeneration !== generation) throw new Error("The terminal registry has been disposed.");
+    if (reservation.cancelled || disposing || currentGeneration !== generation) throw new Error("The terminal registry has been disposed.");
     const startup = startSession(id, owner, opts, currentGeneration);
+    reservation.startup = startup;
     startups.add(startup);
     try {
-      return await startup;
+      const session = await startup;
+      if (reservation.cancelled) {
+        await terminateSession(session);
+        if (sessions.get(id) === session) sessions.delete(id);
+        throw new Error("Terminal owner was disposed.");
+      }
+      return session;
     } finally {
       startups.delete(startup);
     }
@@ -728,7 +760,7 @@ async function startSession(id: string, owner: string, opts: OpenOptions, curren
 
   // Give the program a moment to print its first prompt/banner so open()
   // can return meaningful initial output. Output/exit wakes this immediately.
-  await waitForSessionUpdate(sess, OPEN_FIRST_OUTPUT_MS);
+  if (!opts.capture) await waitForSessionUpdate(sess, OPEN_FIRST_OUTPUT_MS);
   if (currentGeneration !== generation) {
     await terminateSession(sess);
     throw new Error("The terminal registry has been disposed.");
@@ -852,10 +884,51 @@ export function resizeSession(sess: TerminalSession, cols: number, rows: number)
   touch(sess);
 }
 
-/**
- * Close a session gracefully: send the signal (default SIGTERM), wait a grace
- * period, then escalate to SIGKILL if the process is still alive.
- */
+/** Revocation also covers a pending approval or a backend still starting up. */
+export async function releaseTerminalOwner(owner: string): Promise<void> {
+  const pending = [];
+  for (const reservation of openingIds.values()) {
+    if (reservation.owner !== owner) continue;
+    reservation.cancelled = true;
+    if (reservation.startup) pending.push(reservation.startup.then(session => terminateSession(session)));
+  }
+  await Promise.allSettled([...pending, ...listSessions(owner).map(session => closeSession(owner, session.id))]);
+}
+
+export async function runCommand(
+  owner: string, options: OpenOptions, authorize: () => Promise<void>, abort: AbortSignal, timeoutMs = 30_000,
+) {
+  const output = { stdout: "", stderr: "", truncated: false };
+  let start = 0;
+  const session = await openSession(owner, {
+    ...options, backend: "pipe", idleTimeoutMs: MAX_READ_TIMEOUT_MS + CLOSE_GRACE_MS,
+    capture(stream, data) {
+      const text = output[stream] + data;
+      if (text.length > MAX_READ_CHARS) output.truncated = true;
+      output[stream] = text.slice(-MAX_READ_CHARS);
+    },
+  }, async () => {
+    abort.throwIfAborted();
+    await authorize();
+    abort.throwIfAborted();
+    start = Date.now();
+  });
+  const deadline = start + Math.min(timeoutMs, MAX_READ_TIMEOUT_MS);
+  const cancel = () => { void terminateSession(session); };
+  abort.addEventListener("abort", cancel, { once: true });
+  let timedOut = false;
+  try {
+    abort.throwIfAborted();
+    timedOut = !await waitForExit(session, Math.max(0, deadline - Date.now()));
+  } finally {
+    abort.removeEventListener("abort", cancel);
+    await terminateSession(session);
+    if (sessions.get(session.id) === session) sessions.delete(session.id);
+  }
+  abort.throwIfAborted();
+  return { ...output, exitCode: session.exitCode, signal: session.exitSignal, timedOut, durationMs: Date.now() - start };
+}
+
 export async function closeSession(
   owner: string,
   id: string,

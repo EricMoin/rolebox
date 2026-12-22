@@ -49,6 +49,9 @@ export function buildBrowseContext(options: BrowseContextOptions): string {
         (tools.has("browse_snapshot") ? ", then browse_snapshot to read the page and its element refs." : "."),
     );
   }
+  if (tools.has("browse_eval")) {
+    instructions.push("Measure several viewport, color scheme and reduced motion scenarios in one browse_eval call on the same page.");
+  }
   if (tools.has("browse_snapshot")) {
     instructions.push(
       "Act only on refs from the latest browse_snapshot: a ref becomes stale after navigation or a DOM change, so re-snapshot instead of retrying it, "

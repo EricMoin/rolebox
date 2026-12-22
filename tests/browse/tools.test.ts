@@ -272,6 +272,14 @@ describe("browse_status", () => {
     expect(result.metadata?.dialog).toBeNull();
   });
 
+  it("distinguishes an installed module from a missing default executable", async () => {
+    const harness = makeHarness({ available: true, chromiumInstalled: false });
+    const result = await harness.call("browse_status");
+    expect(result.metadata).toMatchObject({ driver_available: true, available: false, chromium_installed: false });
+    expect(result.output).toContain("default Chromium unavailable");
+    expect(harness.factory.launchCount).toBe(0);
+  });
+
   it("reports an unavailable driver with its install guidance", async () => {
     const harness = makeHarness({
       available: false,

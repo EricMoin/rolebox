@@ -1074,3 +1074,27 @@ describe("DshToolFactory asset-load descriptors", () => {
     expect(first).not.toBe(DSH_TOOL_PRESENTATION.load_role_skill?.presentationMeta?.({}, value));
   });
 });
+
+describe("DSH repeated failure feedback", () => {
+  it("still executes retries, isolates agents and resets after success", async () => {
+    let attempts = 0;
+    const tools = new DshToolFactory().compileAll({
+      hashline_read: {
+        description: "read",
+        args: {},
+        async execute() { return ++attempts === 4 ? "changed" : "Error: missing"; },
+      },
+    }) as Record<string, DshToolDefinition>;
+    const exec = {
+      signal: new AbortController().signal, callId: "call", agent: { id: "worker" },
+      deferContext() {}, concludeTurn() {},
+    };
+    const read = () => tools.hashline_read.execute({}, exec);
+    await expect(read()).rejects.toThrow(/^Error: missing$/);
+    await expect(read()).rejects.toThrow("Same request failed again");
+    await expect(tools.hashline_read.execute({}, { ...exec, agent: { id: "review" } })).rejects.toThrow(/^Error: missing$/);
+    expect(await read()).toBe("changed");
+    await expect(read()).rejects.toThrow(/^Error: missing$/);
+    expect(attempts).toBe(5);
+  });
+});

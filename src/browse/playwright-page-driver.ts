@@ -294,6 +294,13 @@ export class PlaywrightPageDriver implements BrowsePageDriver {
 
   // ── Navigation ──
 
+  async emulate({ viewport, ...media }: import("./types.ts").BrowseEmulation): Promise<void> {
+    await this.run("update page emulation", async () => {
+      if (viewport) await this.page.setViewportSize(viewport);
+      if (media.colorScheme || media.reducedMotion) await this.page.emulateMedia(media);
+    });
+  }
+
   async goto(url: string, options?: NavigateOptions): Promise<NavigationResult> {
     this.assertReady("navigate");
     if (url.trim() === "") {

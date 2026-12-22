@@ -142,6 +142,28 @@ async function openHome(turn: LiveTurn): Promise<string> {
 // ── The suite ────────────────────────────────────────────────────────────────
 
 describe.skipIf(!live)("browse_* live end to end", () => {
+  it("reuses one page across a failed measurement, viewport, theme and motion changes", async () => {
+    await withBrowse(async turn => {
+      ok(await turn.call("browse_open", { url: site.baseUrl }), "open");
+      ok(await turn.call("browse_eval", { expression: "window.marker = 7" }), "marker");
+      const result = ok(await turn.call("browse_eval", {
+        scenarios: [
+          { viewport: { width: 320, height: 600 } },
+          { viewport: { width: 800, height: 600 }, color_scheme: "dark", reduced_motion: "reduce" },
+        ],
+        expression: `(() => {
+          if (innerWidth === 320) throw new Error("first measurement");
+          return [innerWidth, window.marker, matchMedia("(prefers-color-scheme: dark)").matches,
+            matchMedia("(prefers-reduced-motion: reduce)").matches];
+        })()`,
+      }), "scenarios");
+      const rows = JSON.parse(result.output);
+      expect(rows[0]).toMatchObject({ ok: false, code: "script_error" });
+      expect(JSON.parse(rows[1].output)).toEqual([800, 7, true, true]);
+      expect(turn.manager.sessionCount).toBe(1);
+    });
+  }, 30_000);
+
   it("reports availability, opens the fixture and closes the session", async () => {
     await withBrowse(async turn => {
       const before = ok(await turn.call("browse_status"), "browse_status before");

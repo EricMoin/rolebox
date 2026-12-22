@@ -230,6 +230,29 @@ describe("dsh benchmark runtime resolution", () => {
 });
 
 describe.skipIf(!available)("dsh benchmark with a real host and scripted provider (requires installed dsh runtime)", () => {
+  it.each(["native", "discover", "preload"])("exposes native utilities to the primary and granted graph worker (%s)", async mode => {
+    const live = process.env.ROLEBOX_BROWSE_LIVE === "1";
+    const result = await execute("trace-utilities", {
+      config: { live, presentation: mode }, roleLines: ["tool_preload: []"],
+      workspaceFiles: { "docs/theme.css": "body{}", "index.html": "<title>Fixture</title>" },
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.finalReply?.output).toBe("UTILITIES_DONE");
+    const worker = result.observations?.sessions.find(session => !session.primary);
+    expect(worker?.tools.errors).toBe(1);
+    const activity = worker?.tools.activity;
+    expect(activity).toMatchObject({ repeatedReads: 1, terminal: { run: 1 }, browserLaunches: live ? 1 : 0 });
+    expect(activity?.samples.find(s => s.name === "browse_open")).toMatchObject({
+      status: "error", visible: mode === "discover" ? "later" : "initial",
+    });
+    expect(activity?.samples[0]).toMatchObject({ name: "hashline_read", visible: "initial" });
+    if (live) {
+      expect(activity?.browserReuses).toBe(1);
+      expect(activity?.samples.find(s => s.name === "browse_screenshot")?.images).toBe(0);
+    }
+    expect(JSON.stringify(activity)).not.toContain("theme.css");
+  }, 45_000);
+
   it("activates the primary role and observes its actual route, prompt, usage and terminal event", async () => {
     const result = await execute("success");
     expect(result.status, result.diagnostic).toBe("completed");
@@ -424,7 +447,7 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
       primary: true, kind: "primary", relation: "primary", parent: null,
       roleId: "fixture", roleSource: "primary-role", agent: "fixture", agentSource: "primary-role",
       lineageSource: "primary",
-      tools: { total: 10, errors: 0, byName: { edit: 1, hashline_edit: 2, hashline_read: 6, read: 1 } },
+      tools: { total: 10, errors: 2, byName: { edit: 1, hashline_edit: 2, hashline_read: 6, read: 1 } },
       files: {
         reads: 7, writes: 2, deletes: 0, repeatedReads: 3, changedReads: 2,
         freshReads: 4, independentReads: 0, finalReads: 2, errors: 1,
@@ -483,7 +506,7 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
       assetEvents: { total: 0, stored: 0 },
     });
     expect(observations.tools.total).toBe(10);
-    expect(observations.tools.errors).toBe(0);
+    expect(observations.tools.errors).toBe(2);
     expect(observations.tools.byName).toEqual({ edit: 1, hashline_edit: 2, hashline_read: 6, read: 1 });
     // The former blind spot is closed: the hashline_edit writes are primary
     // source writes, and hashline reads feed the repeat/fresh/final metrics.

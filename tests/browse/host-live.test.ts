@@ -76,7 +76,7 @@ describe.skipIf(!live)("host adapters with real Chromium", () => {
       expect(hasPngSignature(readFileSync(String(shot.metadata?.path)))).toBe(true);
       expect(tools.browse_screenshot.output.render({}, shot)[0]).toMatchObject({ type: "text" });
       expect(manager.sessionCount).toBe(1);
-      expect((await call("browse_eval", { expression: "new Promise(() => {})", timeout_ms: 30 })).metadata?.code).toBe("timeout");
+      await expect(call("browse_eval", { expression: "new Promise(() => {})", timeout_ms: 30 })).rejects.toThrow("[timeout]");
       expect((await call("browse_open", { url: site.baseUrl })).metadata?.error).toBeUndefined();
       expect((await call("browse_read")).output).toContain("Fixture home");
       await call("browse_close");

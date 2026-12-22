@@ -42,7 +42,8 @@ describe("DSH role tool rules", () => {
     expect(call("rb_memory_read")).toContain("rb_memory_read");
     expect(call("role_tools")).toContain("role_tools");
     expect(call("rb_role_tools")).toBeUndefined();
-    for (const id of ["attempt", "child", "base"]) expect(call("format", id)).toBeUndefined();
+    expect(call("rb_format", "child")).toContain("rb_format");
+    for (const id of ["attempt", "base"]) expect(call("format", id)).toBeUndefined();
     expect(evaluate({ name: "format" })).toBeUndefined();
     for (const name of ["browse_click", "computer_screenshot", "memory_read"]) expect(call(name)).toBeUndefined();
     guard?.();
