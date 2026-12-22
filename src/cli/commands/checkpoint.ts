@@ -8,10 +8,11 @@
  */
 
 import { defineCommand } from "citty";
+import { withSubcommandDispatch } from "../command-dispatch.ts";
 import { listCommand } from "./checkpoint/checkpoint-list.ts";
 import { cleanCommand } from "./checkpoint/checkpoint-clean.ts";
 
-export default defineCommand({
+export default withSubcommandDispatch(defineCommand({
   meta: {
     name: "checkpoint",
     description: "Manage dispatch checkpoints",
@@ -20,4 +21,4 @@ export default defineCommand({
     list: listCommand,
     clean: cleanCommand,
   },
-});
+}));
