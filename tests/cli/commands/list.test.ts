@@ -1,6 +1,6 @@
 import { beforeEach as resetBeforeEach } from "vitest";
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
@@ -205,6 +205,204 @@ describe("list", () => {
     run();
 
     expect(logs.some((c) => c.includes("Installed roles:"))).toBe(false);
+  });
+});
+
+describe("list local roles", () => {
+  it("lists registered local roles with source info in human and JSON output", async () => {
+    const localPath = join(tmpDir, "authored", "local-role");
+    mkdirSync(localPath, { recursive: true });
+    writeFileSync(join(localPath, "role.yaml"), "name: Local Role\n", "utf-8");
+    const localNoDate = join(tmpDir, "authored", "local-no-date");
+    await createLockFile([
+      {
+        role: "software-architect",
+        registry: "oh-my-role",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-abc",
+      },
+      {
+        role: "local-role",
+        source: "local",
+        sourcePath: localPath,
+        installedAt: "2025-02-02T00:00:00Z",
+      },
+      {
+        role: "local-no-date",
+        source: "local",
+        sourcePath: localNoDate,
+      },
+    ]);
+
+    const { list } = await importList();
+    const jsonCapture = captureLogs(() => list(true));
+    jsonCapture.run();
+    expect(JSON.parse(jsonCapture.logs[0]!)).toEqual([
+      {
+        role: "software-architect",
+        source: "registry",
+        managed: true,
+        registry: "oh-my-role",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-abc",
+      },
+      {
+        role: "local-role",
+        source: "local",
+        managed: true,
+        sourcePath: localPath,
+        installedAt: "2025-02-02T00:00:00Z",
+      },
+      {
+        role: "local-no-date",
+        source: "local",
+        managed: true,
+        sourcePath: localNoDate,
+      },
+    ]);
+
+    const humanCapture = captureLogs(() => list(false));
+    humanCapture.run();
+    expect(humanCapture.logs[0]).toBe("Installed roles:");
+    const localLine = humanCapture.logs.find((line) => line.includes("local-role"))!;
+    expect(localLine).toContain("(local)");
+    expect(localLine).toContain(localPath);
+    const registryLine = humanCapture.logs.find((line) => line.includes("software-architect"))!;
+    expect(registryLine).toContain("1.0.0");
+    expect(registryLine).toContain("(oh-my-role)");
+  });
+
+  it("shows unmanaged harness roles read-only in human and JSON output", async () => {
+    const roleDir = join(tmpDir, "opencode", "rolebox", "unmanaged-role");
+    mkdirSync(roleDir, { recursive: true });
+    writeFileSync(join(roleDir, "role.yaml"), "name: Unmanaged\n", "utf-8");
+    writeFileSync(join(roleDir, "NOTES.md"), "keep\n", "utf-8");
+    expect(existsSync(lockPath())).toBe(false);
+
+    const { list } = await importList();
+    const humanCapture = captureLogs(() => list(false));
+    humanCapture.run();
+    const line = humanCapture.logs.find((entry) => entry.includes("unmanaged-role"))!;
+    expect(line).toContain("(opencode, unmanaged)");
+    expect(line).toContain(roleDir);
+    expect(existsSync(lockPath())).toBe(false);
+
+    const jsonCapture = captureLogs(() => list(true));
+    jsonCapture.run();
+    expect(JSON.parse(jsonCapture.logs[0]!)).toEqual([{
+      role: "unmanaged-role",
+      source: "local",
+      managed: false,
+      sourcePath: roleDir,
+      location: "opencode",
+    }]);
+    expect(readFileSync(join(roleDir, "NOTES.md"), "utf-8")).toBe("keep\n");
+    expect(readFileSync(join(roleDir, "role.yaml"), "utf-8")).toBe("name: Unmanaged\n");
+    expect(existsSync(lockPath())).toBe(false);
+  });
+
+  it("excludes sync --relink backup directories from unmanaged discovery while keeping other roles", async () => {
+    const stamp = "2026-12-21T12-34-56-789Z";
+    const harnessRolebox = join(tmpDir, "opencode", "rolebox");
+    mkdirSync(harnessRolebox, { recursive: true });
+    for (const name of [`alpha.backup-${stamp}`, `alpha.backup-${stamp}-1`, "alpha", "beta.backup-notes"]) {
+      const dir = join(harnessRolebox, name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "role.yaml"), `name: ${name}\n`, "utf-8");
+    }
+    const savedCwd = process.cwd();
+    const workspace = join(tmpDir, "workspace");
+    const workspaceRolebox = join(workspace, "rolebox");
+    mkdirSync(join(workspaceRolebox, `gamma.backup-${stamp}`), { recursive: true });
+    writeFileSync(
+      join(workspaceRolebox, `gamma.backup-${stamp}`, "role.yaml"),
+      "name: backup\n",
+      "utf-8",
+    );
+    const gammaDir = join(workspaceRolebox, "gamma");
+    mkdirSync(gammaDir, { recursive: true });
+    writeFileSync(join(gammaDir, "role.yaml"), "name: gamma\n", "utf-8");
+    process.chdir(workspace);
+    try {
+      const { list } = await importList();
+      const capture = captureLogs(() => list(true));
+      capture.run();
+      expect(JSON.parse(capture.logs[0]!)).toEqual([
+        {
+          role: "alpha",
+          source: "local",
+          managed: false,
+          sourcePath: join(harnessRolebox, "alpha"),
+          location: "opencode",
+        },
+        {
+          role: "beta.backup-notes",
+          source: "local",
+          managed: false,
+          sourcePath: join(harnessRolebox, "beta.backup-notes"),
+          location: "opencode",
+        },
+        {
+          role: "gamma",
+          source: "local",
+          managed: false,
+          sourcePath: gammaDir,
+          location: "workspace",
+        },
+      ]);
+      expect(existsSync(lockPath())).toBe(false);
+    } finally {
+      process.chdir(savedCwd);
+    }
+  });
+
+  it("shows unmanaged workspace roles with location workspace without registering them", async () => {
+    const savedCwd = process.cwd();
+    const workspace = join(tmpDir, "workspace");
+    const roleDir = join(workspace, "rolebox", "workspace-role");
+    mkdirSync(roleDir, { recursive: true });
+    writeFileSync(join(roleDir, "role.yaml"), "name: Workspace Role\n", "utf-8");
+    process.chdir(workspace);
+    try {
+      const { list } = await importList();
+      const capture = captureLogs(() => list(true));
+      capture.run();
+      expect(JSON.parse(capture.logs[0]!)).toEqual([{
+        role: "workspace-role",
+        source: "local",
+        managed: false,
+        sourcePath: roleDir,
+        location: "workspace",
+      }]);
+      expect(existsSync(lockPath())).toBe(false);
+    } finally {
+      process.chdir(savedCwd);
+    }
+  });
+
+  it("does not list a registered local role twice when its directory sits in a harness target", async () => {
+    const roleDir = join(tmpDir, "opencode", "rolebox", "managed-role");
+    mkdirSync(roleDir, { recursive: true });
+    writeFileSync(join(roleDir, "role.yaml"), "name: Managed\n", "utf-8");
+    await createLockFile([{
+      role: "managed-role",
+      source: "local",
+      sourcePath: roleDir,
+      installedAt: "2025-01-01T00:00:00Z",
+    }]);
+
+    const { list } = await importList();
+    const capture = captureLogs(() => list(true));
+    capture.run();
+    expect(JSON.parse(capture.logs[0]!)).toEqual([{
+      role: "managed-role",
+      source: "local",
+      managed: true,
+      sourcePath: roleDir,
+      installedAt: "2025-01-01T00:00:00Z",
+    }]);
   });
 });
 

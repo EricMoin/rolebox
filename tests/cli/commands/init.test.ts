@@ -11,7 +11,7 @@ import {
   statSync,
   chmodSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { load } from "js-yaml";
 import { runCommand } from "citty";
@@ -24,6 +24,49 @@ import {
 import type { InitConfig, TemplateType, TemplateFile } from "../../../src/cli/templates/index.ts";
 import { templates } from "../../../src/cli/templates/index.ts";
 import { DEFAULT_FUNCTIONS } from "../../../src/constants.ts";
+import { isolatedCliEnv, runRoleboxCli } from "../../helpers/cli-process.ts";
+
+// ===========================================================================
+// Isolation
+// ===========================================================================
+
+const INIT_ENV_KEYS = [
+  "HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "PI_CODING_AGENT_DIR",
+  "DSH_HOME",
+  "CODEX_HOME",
+  "ANTIGRAVITY_CONFIG_DIR",
+  "ROLEBOX_CONFIG_DIR",
+  "ROLEBOX_DATA_DIR",
+] as const;
+
+let initEnvRoot: string;
+let savedInitEnv: Record<string, string | undefined>;
+
+beforeEach(() => {
+  initEnvRoot = mkdtempSync(join(tmpdir(), "rolebox-init-env-"));
+  savedInitEnv = Object.fromEntries(INIT_ENV_KEYS.map((key) => [key, process.env[key]]));
+  process.env.HOME = join(initEnvRoot, "home");
+  process.env.XDG_CONFIG_HOME = join(initEnvRoot, "xdg-config");
+  process.env.XDG_DATA_HOME = join(initEnvRoot, "xdg-data");
+  process.env.PI_CODING_AGENT_DIR = join(initEnvRoot, "pi");
+  process.env.DSH_HOME = join(initEnvRoot, "dsh");
+  process.env.CODEX_HOME = join(initEnvRoot, "codex");
+  process.env.ANTIGRAVITY_CONFIG_DIR = join(initEnvRoot, "antigravity");
+  delete process.env.ROLEBOX_CONFIG_DIR;
+  delete process.env.ROLEBOX_DATA_DIR;
+});
+
+afterEach(() => {
+  for (const key of INIT_ENV_KEYS) {
+    const value = savedInitEnv[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  rmSync(initEnvRoot, { recursive: true, force: true });
+});
 
 // ===========================================================================
 // Helpers
@@ -486,6 +529,96 @@ describe("init CLI (--yes mode)", () => {
 
     expect(logs.some((l) => l.includes("Created"))).toBe(true);
     expect(logs.some((l) => l.includes("rolebox sync"))).toBe(true);
+    expect(logs.join("\n")).not.toContain("already active");
+  });
+
+  it("registers the authored directory as a local lock entry without moving it", async () => {
+    const { init } = await import("../../../src/cli/commands/init.ts");
+    await init("registered-role", true, "minimal");
+
+    const roleDir = join(tmpDir, "registered-role");
+    expect(existsSync(join(roleDir, "role.yaml"))).toBe(true);
+    expect(existsSync(join(roleDir, "PROMPT.md"))).toBe(true);
+
+    const lockPath = join(process.env.XDG_CONFIG_HOME!, "rolebox", "rolebox.lock");
+    const raw = load(readFileSync(lockPath, "utf-8")) as {
+      version: number;
+      roles: Array<Record<string, unknown>>;
+    };
+    expect(raw).toEqual({
+      version: 1,
+      roles: [{
+        role: "registered-role",
+        source: "local",
+        sourcePath: resolve(roleDir),
+        installedAt: expect.any(String),
+      }],
+    });
+    expect(Number.isNaN(Date.parse(raw.roles[0]!.installedAt as string))).toBe(false);
+  });
+
+  it("reports an active harness rolebox directory instead of the sync hint", async () => {
+    const activeDir = join(process.env.XDG_CONFIG_HOME!, "opencode", "rolebox");
+    mkdirSync(activeDir, { recursive: true });
+    process.chdir(activeDir);
+
+    const { init } = await import("../../../src/cli/commands/init.ts");
+    const { logs, run } = captureLogs(async () => {
+      await init("harness-active", true, "minimal");
+    });
+    await run();
+
+    const output = logs.join("\n");
+    expect(output).toContain(
+      "Role is already active in the opencode rolebox directory; no sync needed.",
+    );
+    expect(output).not.toContain("Run `rolebox sync` to deploy");
+
+    const lockPath = join(process.env.XDG_CONFIG_HOME!, "rolebox", "rolebox.lock");
+    const raw = load(readFileSync(lockPath, "utf-8")) as {
+      roles: Array<Record<string, unknown>>;
+    };
+    expect(raw.roles[0]).toMatchObject({
+      role: "harness-active",
+      source: "local",
+      sourcePath: resolve(join(activeDir, "harness-active")),
+    });
+  });
+
+  it("reports an active workspace rolebox directory with workspace guidance", async () => {
+    const workspaceRolebox = join(tmpDir, "rolebox");
+    mkdirSync(workspaceRolebox, { recursive: true });
+    process.chdir(workspaceRolebox);
+
+    const { init } = await import("../../../src/cli/commands/init.ts");
+    const { logs, run } = captureLogs(async () => {
+      await init("workspace-active", true, "minimal");
+    });
+    await run();
+
+    const output = logs.join("\n");
+    expect(output).toContain(
+      `Role is already active in the workspace rolebox directory (${workspaceRolebox}); no sync needed for this workspace. Run \`rolebox sync <target>\` to deploy it outside this workspace too.`,
+    );
+    expect(output).not.toContain("Run `rolebox sync` to deploy");
+  });
+
+  it("keeps the created role files and reports the lock failure when registration fails", async () => {
+    const configFile = join(tmpDir, "config-is-a-file");
+    writeFileSync(configFile, "not a directory\n", "utf-8");
+    const previous = process.env.ROLEBOX_CONFIG_DIR;
+    process.env.ROLEBOX_CONFIG_DIR = configFile;
+    try {
+      const { init } = await import("../../../src/cli/commands/init.ts");
+      await expect(init("lock-fail", true, "minimal")).rejects.toThrow(
+        /Role files were created at .*lock-fail.*registering the local role failed/,
+      );
+    } finally {
+      if (previous === undefined) delete process.env.ROLEBOX_CONFIG_DIR;
+      else process.env.ROLEBOX_CONFIG_DIR = previous;
+    }
+    expect(existsSync(join(tmpDir, "lock-fail", "role.yaml"))).toBe(true);
+    expect(existsSync(join(tmpDir, "lock-fail", "PROMPT.md"))).toBe(true);
   });
 
   it("respects --template flag for minimal template", async () => {
@@ -951,6 +1084,347 @@ describe("init --yes --subagents (M11)", () => {
     await expect(init(name, true, template, subagents)).rejects.toThrow(pattern);
     expect(existsSync(join(tmpDir, name))).toBe(false);
     expect(readdirSync(tmpDir)).toEqual([]);
+  });
+});
+
+// ===========================================================================
+// Group 9: interactive template selection drives the scaffold
+// ===========================================================================
+describe("init CLI (interactive template selection)", () => {
+  let originalCwd: string;
+  let tmpDir: string;
+  let origIsTTY: boolean | undefined;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "rolebox-init-template-"));
+    originalCwd = process.cwd();
+    process.chdir(tmpDir);
+    origIsTTY = (process.stdin as any).isTTY;
+    Object.defineProperty(process.stdin, "isTTY", {
+      value: true,
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    rmSync(tmpDir, { recursive: true, force: true });
+    if (origIsTTY === undefined) {
+      delete (process.stdin as any).isTTY;
+    } else {
+      Object.defineProperty(process.stdin, "isTTY", {
+        value: origIsTTY,
+        configurable: true,
+      });
+    }
+  });
+
+  interface PromptCall {
+    readonly kind: "select" | "text" | "confirm";
+    readonly message: string;
+    readonly defaultValue?: unknown;
+  }
+
+  function mockWizardPrompts(handlers: {
+    readonly select: (options: { message: string }) => string;
+    readonly text: (options: { message: string; defaultValue?: unknown }) => string;
+    readonly calls: PromptCall[];
+  }): void {
+    vi.doMock("@clack/prompts", () => ({
+      intro: () => {},
+      outro: () => {},
+      note: () => {},
+      select: async (options: any) => {
+        handlers.calls.push({ kind: "select", message: options.message });
+        return handlers.select(options);
+      },
+      text: async (options: any) => {
+        handlers.calls.push({
+          kind: "text",
+          message: options.message,
+          defaultValue: options.defaultValue,
+        });
+        return handlers.text(options);
+      },
+      confirm: async () => {
+        handlers.calls.push({ kind: "confirm", message: "Create this role?" });
+        return true;
+      },
+      isCancel: () => false,
+      cancel: () => {},
+    }));
+  }
+
+  it("scaffolds the minimal template selected in the wizard", async () => {
+    const calls: PromptCall[] = [];
+    mockWizardPrompts({
+      calls,
+      select: (options) => {
+        if (options.message === "Select a template:") return "minimal";
+        if (options.message === "Select default model:") return "gpt-4o";
+        throw new Error(`unexpected select prompt: ${options.message}`);
+      },
+      text: (options) => {
+        if (options.message.startsWith("Role name")) return "Minimal Wizard";
+        if (options.message.startsWith("Short description")) return "A minimal wizard role";
+        throw new Error(`unexpected text prompt: ${options.message}`);
+      },
+    });
+
+    const { logs, run } = captureLogs(async () => {
+      const { init } = await import("../../../src/cli/commands/init.ts");
+      await init("wizard-minimal", false, undefined);
+    });
+    await run();
+
+    const roleDir = join(tmpDir, "wizard-minimal");
+    expect(readdirSync(roleDir).sort()).toEqual(["PROMPT.md", "role.yaml"]);
+    const yaml = load(readFileSync(join(roleDir, "role.yaml"), "utf-8")) as Record<string, any>;
+    expect(yaml.name).toBe("Minimal Wizard");
+    expect(yaml.description).toBe("A minimal wizard role");
+    expect(yaml.model).toBe("gpt-4o");
+    expect(yaml.functions).toBeUndefined();
+    expect(yaml.skills).toBeUndefined();
+    expect(yaml.subagents).toBeUndefined();
+    expect(logs.some((line) => String(line).includes("Created minimal role"))).toBe(true);
+    expect(calls.filter((call) => call.kind === "select").map((call) => call.message)).toEqual([
+      "Select a template:",
+      "Select default model:",
+    ]);
+  });
+
+  it("scaffolds the subagents template with the subagent names chosen in the wizard", async () => {
+    const calls: PromptCall[] = [];
+    mockWizardPrompts({
+      calls,
+      select: (options) => {
+        if (options.message === "Select a template:") return "subagents";
+        if (options.message === "Select default model:") return "claude-3.5-sonnet";
+        throw new Error(`unexpected select prompt: ${options.message}`);
+      },
+      text: (options) => {
+        if (options.message.startsWith("Role name")) return "Wizard Team";
+        if (options.message.startsWith("Short description")) return "Coordinates wizard subagents";
+        if (options.message.startsWith("Number of subagents")) return "2";
+        if (options.message.startsWith("Subagent 1 name")) return "Researcher";
+        if (options.message.startsWith("Subagent 2 name")) return "Reviewer";
+        throw new Error(`unexpected text prompt: ${options.message}`);
+      },
+    });
+
+    const { logs, run } = captureLogs(async () => {
+      const { init } = await import("../../../src/cli/commands/init.ts");
+      await init("wizard-team", false, undefined);
+    });
+    await run();
+
+    const roleDir = join(tmpDir, "wizard-team");
+    const doc = load(readFileSync(join(roleDir, "role.yaml"), "utf-8")) as Record<string, any>;
+    expect(doc.name).toBe("Wizard Team");
+    expect(doc.model).toBe("claude-3.5-sonnet");
+    expect(doc.functions).toEqual(DEFAULT_FUNCTIONS);
+    expect(doc.subagents.map((subagent: any) => subagent.name)).toEqual(["Researcher", "Reviewer"]);
+
+    for (const [normalized, display] of [["researcher", "Researcher"], ["reviewer", "Reviewer"]] as const) {
+      const childDir = join(roleDir, "subagents", normalized);
+      expect(existsSync(join(childDir, "role.yaml"))).toBe(true);
+      expect(existsSync(join(childDir, "PROMPT.md"))).toBe(true);
+      const child = load(readFileSync(join(childDir, "role.yaml"), "utf-8")) as Record<string, any>;
+      expect(child.name).toBe(display);
+      expect(child.prompt_file).toBe("PROMPT.md");
+    }
+
+    const textMessages = calls.filter((call) => call.kind === "text").map((call) => call.message);
+    expect(textMessages.some((message) => message.startsWith("Number of subagents"))).toBe(true);
+    expect(textMessages.some((message) => message.startsWith("Subagent 1 name"))).toBe(true);
+    expect(textMessages.some((message) => message.startsWith("Subagent 2 name"))).toBe(true);
+    expect(logs.some((line) => String(line).includes("Created subagents role"))).toBe(true);
+  });
+
+  it("does not ask for a template when init receives an explicit template", async () => {
+    const calls: PromptCall[] = [];
+    mockWizardPrompts({
+      calls,
+      select: (options) => {
+        if (options.message === "Select a template:") {
+          throw new Error("template prompt must be skipped");
+        }
+        if (options.message === "Select default model:") return "gpt-4o";
+        throw new Error(`unexpected select prompt: ${options.message}`);
+      },
+      text: (options) => {
+        if (options.message.startsWith("Role name")) return "Explicit Minimal";
+        if (options.message.startsWith("Short description")) return "Explicit minimal role";
+        throw new Error(`unexpected text prompt: ${options.message}`);
+      },
+    });
+
+    const { logs, run } = captureLogs(async () => {
+      const { init } = await import("../../../src/cli/commands/init.ts");
+      await init("explicit-minimal", false, "minimal");
+    });
+    await run();
+
+    const roleDir = join(tmpDir, "explicit-minimal");
+    expect(readdirSync(roleDir).sort()).toEqual(["PROMPT.md", "role.yaml"]);
+    const yaml = load(readFileSync(join(roleDir, "role.yaml"), "utf-8")) as Record<string, any>;
+    expect(yaml.name).toBe("Explicit Minimal");
+    expect(yaml.functions).toBeUndefined();
+    expect(calls.filter((call) => call.kind === "select").map((call) => call.message)).toEqual([
+      "Select default model:",
+    ]);
+    expect(logs.some((line) => String(line).includes("Created minimal role"))).toBe(true);
+  });
+
+  it.each(["--template", "-t"])(
+    "passes %s through citty without re-asking and prefills --subagents in the wizard",
+    async (templateFlag) => {
+      const calls: PromptCall[] = [];
+      mockWizardPrompts({
+        calls,
+        select: (options) => {
+          if (options.message === "Select a template:") {
+            throw new Error("template prompt must be skipped");
+          }
+          if (options.message === "Select default model:") return "gpt-4o";
+          throw new Error(`unexpected select prompt: ${options.message}`);
+        },
+        text: (options) => {
+          if (options.message.startsWith("Role name")) return "CLI Team";
+          if (options.message.startsWith("Short description")) return "Explicit template team";
+          if (options.message.startsWith("Number of subagents")) {
+            expect(options.defaultValue).toBe("2");
+            return "2";
+          }
+          if (options.message.startsWith("Subagent 1 name")) {
+            expect(options.defaultValue).toBe("Alpha");
+            return "Alpha";
+          }
+          if (options.message.startsWith("Subagent 2 name")) {
+            expect(options.defaultValue).toBe("Beta");
+            return "Beta";
+          }
+          throw new Error(`unexpected text prompt: ${options.message}`);
+        },
+      });
+
+      const { logs, run } = captureLogs(async () => {
+        const { default: initCommand } = await import("../../../src/cli/commands/init.ts");
+        await runCommand(initCommand, {
+          rawArgs: ["explicit-cli", templateFlag, "subagents", "--subagents", "Alpha, Beta"],
+        });
+      });
+      await run();
+
+      const roleDir = join(tmpDir, "explicit-cli");
+      const doc = load(readFileSync(join(roleDir, "role.yaml"), "utf-8")) as Record<string, any>;
+      expect(doc.subagents.map((subagent: any) => subagent.name)).toEqual(["Alpha", "Beta"]);
+      for (const normalized of ["alpha", "beta"]) {
+        expect(existsSync(join(roleDir, "subagents", normalized, "role.yaml"))).toBe(true);
+      }
+      expect(calls.filter((call) => call.kind === "select").map((call) => call.message)).toEqual([
+        "Select default model:",
+      ]);
+      expect(logs.some((line) => String(line).includes("Created subagents role"))).toBe(true);
+    },
+  );
+});
+
+describe("init TTY gate", () => {
+  let originalCwd: string;
+  let root: string;
+  let savedStdinIsTTY: PropertyDescriptor | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "rolebox-init-tty-"));
+    originalCwd = process.cwd();
+    process.chdir(root);
+    savedStdinIsTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", {
+      value: false,
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    vi.doUnmock("@clack/prompts");
+    process.chdir(originalCwd);
+    rmSync(root, { recursive: true, force: true });
+    if (savedStdinIsTTY) {
+      Object.defineProperty(process.stdin, "isTTY", savedStdinIsTTY);
+    } else {
+      delete (process.stdin as { isTTY?: boolean }).isTTY;
+    }
+  });
+
+  it("rejects interactive init directly on non-TTY stdin without scaffolding", async () => {
+    const { init } = await import("../../../src/cli/commands/init.ts");
+    let caught: unknown;
+    try {
+      await init("new-role", false, undefined);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).name).toBe("TtyRequiredError");
+    expect((caught as Error).message).toBe(
+      "Interactive prompts require a TTY. Use --yes for non-interactive mode.",
+    );
+    expect(existsSync(join(root, "new-role"))).toBe(false);
+  });
+
+  it("leaves the target untouched when the TTY wizard is cancelled", async () => {
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    const cancelSymbol = Symbol("clack.cancel");
+    const cancels: string[] = [];
+    vi.doMock("@clack/prompts", () => ({
+      intro: () => {},
+      outro: () => {},
+      note: () => {},
+      select: async () => cancelSymbol,
+      text: async () => {
+        throw new Error("text prompt must not run after cancel");
+      },
+      confirm: async () => {
+        throw new Error("confirm prompt must not run after cancel");
+      },
+      isCancel: (value: unknown) => value === cancelSymbol,
+      cancel: (message?: string) => {
+        cancels.push(message ?? "");
+      },
+    }));
+
+    const { init } = await import("../../../src/cli/commands/init.ts");
+    await expect(init("cancelled-role", false, undefined)).resolves.toBeUndefined();
+    expect(cancels).toEqual(["Operation cancelled."]);
+    expect(existsSync(join(root, "cancelled-role"))).toBe(false);
+  });
+
+  it("CLI process non-TTY exits 1 with one clean Error line, while --yes still scaffolds", () => {
+    const env = isolatedCliEnv(root);
+    const blocked = runRoleboxCli(["init", "new-role"], { cwd: root, env });
+
+    expect(blocked.exitCode).toBe(1);
+    expect(blocked.stdout).toBe("");
+    expect(blocked.stderr.trim()).toBe(
+      "Error: Interactive prompts require a TTY. Use --yes for non-interactive mode.",
+    );
+    expect(blocked.stderr).not.toContain("[cause]");
+    expect(blocked.stderr).not.toMatch(/\n\s+at /);
+    expect(existsSync(join(root, "new-role"))).toBe(false);
+
+    const yes = runRoleboxCli(["init", "cli-yes", "--yes", "--template", "minimal"], {
+      cwd: root,
+      env,
+    });
+    expect(yes.exitCode, yes.stderr).toBe(0);
+    expect(yes.stdout).toContain("Created minimal role");
+    expect(yes.stderr).toBe("");
+    const roleDir = join(root, "cli-yes");
+    expect(existsSync(join(roleDir, "role.yaml"))).toBe(true);
+    expect(existsSync(join(roleDir, "PROMPT.md"))).toBe(true);
+    const yaml = load(readFileSync(join(roleDir, "role.yaml"), "utf-8")) as Record<string, unknown>;
+    expect(yaml.functions).toBeUndefined();
   });
 });
 

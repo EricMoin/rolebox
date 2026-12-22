@@ -1,17 +1,30 @@
 import { defineCommand } from "citty";
-import * as clack from "@clack/prompts";
 import { existsSync } from "node:fs";
 import { join, relative } from "node:path";
+import { findLocalInLock, loadLock } from "../config.ts";
+import { findDiscoveredLocalRoles } from "../local-roles.ts";
 import { assertSafePathSegment, getSyncTarget } from "../paths.ts";
 import { samePath } from "../../utils/paths.ts";
-import { SyncTarget, SYNC_TARGET_VALUES } from "../../constants.ts";
+import { SyncTarget } from "../../constants.ts";
+import { PLATFORM_REGISTRY } from "../../platform/registry.ts";
 import { scanModelsForTarget } from "../../platform/model-catalog/index.ts";
 import { scanRoleModels, updateRoleModelFiles, validateModelId } from "../role-models.ts";
 import { escapeForDisplay } from "../display-safety.ts";
-import { assertInteractiveContext, pickSyncedRole, pickTarget } from "../pick.ts";
-import type { PromptApi } from "../pick.ts";
+import { pickSyncedRole, pickTarget } from "../pick.ts";
+import { reportFailureLine } from "../support/errors.ts";
+import { writeStdoutLine } from "../support/output.ts";
+import {
+  assertInteractiveContext,
+  fullPrompts,
+  realPrompts,
+  requireInteractive,
+  type ConfigPrompts,
+  type PromptApi,
+} from "../support/prompt.ts";
 import type { ModelOption } from "../../platform/model-catalog/index.ts";
 import type { RoleModelEntry } from "../role-models.ts";
+
+export type { ConfigPrompts } from "../support/prompt.ts";
 
 // ── Constants ─────────────────────────────────────────────────────
 
@@ -19,6 +32,7 @@ const KEEP_CURRENT = "__keep__";
 const CUSTOM = "__custom__";
 const CONFIGURE_INDIVIDUALLY = "__individual__";
 const APPLY_ALL = "__apply_all__";
+const SYNC_TARGET_IDS = PLATFORM_REGISTRY.map((platform) => platform.id);
 
 // ── Helpers ───────────────────────────────────────────────────────
 
@@ -132,15 +146,10 @@ export function partitionRoleEntries(
   return { primary, subagents };
 }
 
-/**
- * The clack surface the interactive flow needs: the shared {@link PromptApi}
- * plus `text` and the full `log` namespace. Defaults to the real module; tests
- * inject a scripted fake (same seam as {@link configInteractive}).
+/*
+ * ConfigPrompts is re-exported from the shared prompt layer above; tests
+ * inject a scripted fake through the same seam as configInteractive.
  */
-export type ConfigPrompts = Omit<PromptApi, "log"> & {
-  text: typeof clack.text;
-  log: typeof clack.log;
-};
 
 interface ModelUpdate {
   name: string;
@@ -166,7 +175,7 @@ function displayPath(path: string, projectDir: string): string {
 export async function runInteractive(
   roleDir: string,
   target: string,
-  prompts: ConfigPrompts = clack,
+  prompts: ConfigPrompts = fullPrompts,
   projectDir: string = process.cwd(),
 ): Promise<void> {
   const available = scanModelsForTarget(target, { projectDir });
@@ -294,9 +303,9 @@ export async function runInteractive(
  * injectable for tests.
  */
 export async function configInteractive(
-  prompts: PromptApi = clack,
+  prompts: PromptApi = realPrompts,
   hint: string = "Pass the role explicitly, e.g. `rolebox config <role>`.",
-  target: string = SYNC_TARGET_VALUES[0],
+  target: string = SyncTarget.Opencode,
 ): Promise<string | undefined> {
   assertInteractiveContext("config", hint);
   const picked = await pickSyncedRole(target, "Select a role to configure:", prompts);
@@ -312,7 +321,7 @@ export async function resolveConfigTarget(opts: {
   interactive: boolean;
   prompts?: PromptApi;
 }): Promise<string | undefined> {
-  const { explicitTarget, role, interactive, prompts = clack } = opts;
+  const { explicitTarget, role, interactive, prompts = realPrompts } = opts;
   // Reject traversal/invalid role segments before any target path is computed.
   if (role !== undefined) assertSafePathSegment(role, "role");
 
@@ -343,8 +352,7 @@ export async function runNonInteractive(
   const allEntries = scanRoleModels(roleDir);
 
   if (allEntries.length === 0) {
-    console.error(`No role.yaml files found in ${escapeForDisplay(roleDir)}.`);
-    process.exitCode = 1;
+    reportFailureLine(`No role.yaml files found in ${escapeForDisplay(roleDir)}.`, { prefix: false });
     return;
   }
 
@@ -353,8 +361,7 @@ export async function runNonInteractive(
   if (primaryOnly) {
     const { primary } = partitionRoleEntries(allEntries, roleDir);
     if (!primary) {
-      console.error(`No primary role.yaml found at ${escapeForDisplay(join(roleDir, "role.yaml"))}.`);
-      process.exitCode = 1;
+      reportFailureLine(`No primary role.yaml found at ${escapeForDisplay(join(roleDir, "role.yaml"))}.`, { prefix: false });
       return;
     }
     targets = [primary];
@@ -367,15 +374,15 @@ export async function runNonInteractive(
     .map((entry) => ({ entry, path: entry.path, model: normalizedModel }));
 
   if (updates.length === 0) {
-    console.log(`All role.yaml files already using model "${escapeForDisplay(normalizedModel)}".`);
+    writeStdoutLine(`All role.yaml files already using model "${escapeForDisplay(normalizedModel)}".`);
     return;
   }
 
   updateRoleModelFiles(updates.map((u) => ({ path: u.path, model: u.model })));
 
-  console.log(`Updated ${updates.length} role.yaml file(s) to model "${escapeForDisplay(normalizedModel)}":`);
+  writeStdoutLine(`Updated ${updates.length} role.yaml file(s) to model "${escapeForDisplay(normalizedModel)}":`);
   for (const { entry } of updates) {
-    console.log(
+    writeStdoutLine(
       `  ${escapeForDisplay(entry.name)} (${displayPath(entry.path, projectDir)}): ${escapeForDisplay(entry.model || "(none)")} → ${escapeForDisplay(normalizedModel)}`,
     );
   }
@@ -391,7 +398,8 @@ export default defineCommand({
   args: {
     role: {
       type: "positional",
-      description: "Role name to configure (must be synced). Omit for interactive selection",
+      description:
+        "Role name to configure (synced target role, registered local role, or workspace/target-located unmanaged role). Omit for interactive selection",
       required: false,
     },
     model: {
@@ -406,7 +414,7 @@ export default defineCommand({
     },
     target: {
       type: "string",
-      description: `Sync target: ${SYNC_TARGET_VALUES.join(", ")} (default: ${SYNC_TARGET_VALUES[0]})`,
+      description: `Sync target: ${SYNC_TARGET_IDS.join(", ")} (default: ${SyncTarget.Opencode})`,
       alias: "t",
     },
   },
@@ -418,7 +426,7 @@ export default defineCommand({
       explicitTarget: args.target,
       role,
       interactive: !args.model,
-      prompts: clack,
+      prompts: fullPrompts,
     });
     if (!target) return;
 
@@ -426,17 +434,34 @@ export default defineCommand({
       const hint = args.model
         ? `Pass the role explicitly, e.g. \`rolebox config <role> --model ${args.model}\`.`
         : "Pass the role explicitly, e.g. `rolebox config <role>`.";
-      role = await configInteractive(clack, hint, target);
+      role = await configInteractive(fullPrompts, hint, target);
       if (!role) return;
     }
     assertSafePathSegment(role, "role");
 
     const syncTarget = getSyncTarget(target);
-    const roleDir = join(syncTarget, role);
+    let roleDir = join(syncTarget, role);
+
+    if (!existsSync(roleDir)) {
+      // A registered local role (or a workspace-active unmanaged local role)
+      // is configurable from its authored source without a sync link.
+      const localEntry = findLocalInLock(role);
+      if (localEntry && existsSync(localEntry.sourcePath)) {
+        roleDir = localEntry.sourcePath;
+      } else {
+        const lock = loadLock();
+        const workspaceLocal = findDiscoveredLocalRoles(role, { lock }).filter(
+          (candidate) => candidate.locationKind === "workspace",
+        );
+        if (workspaceLocal.length === 1) {
+          roleDir = workspaceLocal[0]!.sourcePath;
+        }
+      }
+    }
 
     if (!existsSync(roleDir)) {
       const syncedElsewhere: SyncTarget[] = [];
-      for (const candidate of SYNC_TARGET_VALUES) {
+      for (const candidate of SYNC_TARGET_IDS) {
         if (candidate === target) continue;
         try {
           if (existsSync(join(getSyncTarget(candidate), role))) {
@@ -452,21 +477,14 @@ export default defineCommand({
         syncedElsewhere.length > 0
           ? ` It is synced to: ${syncedElsewhere.join(", ")}. Retry with \`rolebox config ${escapeForDisplay(role)} --target ${syncedElsewhere[0]}\`.`
           : " Run `rolebox sync` first.";
-      console.error(base + hint);
-      process.exitCode = 1;
+      reportFailureLine(base + hint, { prefix: false });
       return;
     }
 
     if (args.model) {
       await runNonInteractive(roleDir, args.model, args["primary-only"] ?? false, process.cwd());
     } else {
-      if (!process.stdin.isTTY) {
-        console.error(
-          "Interactive prompts require a TTY. Use --model for non-interactive mode.",
-        );
-        process.exitCode = 1;
-        return;
-      }
+      requireInteractive("Interactive prompts require a TTY. Use --model for non-interactive mode.");
       await runInteractive(roleDir, target, undefined, process.cwd());
     }
   },

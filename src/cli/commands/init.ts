@@ -1,13 +1,20 @@
 import { defineCommand } from "citty";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { checkTargetDir, deriveRoleId, validateInitRoleId, validateInitSubagentName } from "./init/init-utils.ts";
 import { assertSafePathSegment } from "../paths.ts";
+import { addToLock } from "../config.ts";
+import { findActiveRoleboxParent } from "../local-roles.ts";
 import { scaffoldRole } from "./init/init-scaffold.ts";
 import { runInteractiveWizard } from "./init/init-prompts.ts";
 import { templates } from "../templates/index.ts";
 import type { InitConfig, TemplateType } from "../templates/index.ts";
 import { ROLE_YAML } from "../../constants.ts";
-import { sanitizeTextForDisplay } from "../display-safety.ts";
+import {
+  escapeErrorForDisplay,
+  sanitizeErrorForDisplay,
+  sanitizeTextForDisplay,
+} from "../display-safety.ts";
+import { writeStdoutLine } from "../support/output.ts";
 
 const VALID_TEMPLATES = Object.keys(templates) as TemplateType[];
 
@@ -111,6 +118,7 @@ export async function init(
   // 1. Validate template type
   // -----------------------------------------------------------------------
   let templateType: TemplateType = "standard";
+  let templateExplicit = false;
 
   if (templateArg) {
     if (!(VALID_TEMPLATES as string[]).includes(templateArg)) {
@@ -119,6 +127,7 @@ export async function init(
       );
     }
     templateType = templateArg as TemplateType;
+    templateExplicit = true;
   }
 
   // -----------------------------------------------------------------------
@@ -165,13 +174,17 @@ export async function init(
   } else {
     const wizardDefaults: Partial<InitConfig> = { name: nameArg };
     if (providedSubagents !== undefined) wizardDefaults.subagentNames = providedSubagents;
-    const wizardResult = await runInteractiveWizard(wizardDefaults);
+    const wizardResult = await runInteractiveWizard(wizardDefaults, {
+      template: templateExplicit ? templateType : undefined,
+    });
 
     if (wizardResult === null) {
       return;
     }
 
-    config = wizardResult;
+    const { template: selectedTemplate, ...wizardConfig } = wizardResult;
+    config = wizardConfig;
+    templateType = selectedTemplate;
     targetDir = nameArg ? join(process.cwd(), nameArg) : process.cwd();
   }
 
@@ -192,10 +205,42 @@ export async function init(
   await scaffoldRole(targetDir, config, templateType);
 
   // -----------------------------------------------------------------------
-  // 6. Print success
+  // 6. Register the authored directory as a local lock entry
   // -----------------------------------------------------------------------
-  console.log(`\u2713 Created ${templateType} role at ${sanitizeTextForDisplay(targetDir)}`);
-  console.log(`Run \`rolebox sync\` to deploy`);
+  const sourcePath = resolve(targetDir);
+  try {
+    addToLock({
+      role: config.roleId,
+      source: "local",
+      sourcePath,
+      installedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    throw new Error(
+      `Role files were created at ${sanitizeTextForDisplay(sourcePath)}, but registering the local role failed: ${escapeErrorForDisplay(error)}`,
+      { cause: sanitizeErrorForDisplay(error) },
+    );
+  }
+
+  // -----------------------------------------------------------------------
+  // 7. Print success and the next step that matches where the role lives
+  // -----------------------------------------------------------------------
+  const activeRoot = findActiveRoleboxParent(sourcePath);
+  writeStdoutLine(`\u2713 Created ${templateType} role at ${sanitizeTextForDisplay(targetDir)}`);
+  writeStdoutLine(
+    `\u2713 Registered local role '${sanitizeTextForDisplay(config.roleId)}' (${sanitizeTextForDisplay(sourcePath)})`,
+  );
+  if (activeRoot?.locationKind === "harness") {
+    writeStdoutLine(
+      `Role is already active in the ${sanitizeTextForDisplay(activeRoot.location)} rolebox directory; no sync needed.`,
+    );
+  } else if (activeRoot?.locationKind === "workspace") {
+    writeStdoutLine(
+      `Role is already active in the workspace rolebox directory (${sanitizeTextForDisplay(activeRoot.dir)}); no sync needed for this workspace. Run \`rolebox sync <target>\` to deploy it outside this workspace too.`,
+    );
+  } else {
+    writeStdoutLine(`Run \`rolebox sync\` to deploy`);
+  }
 }
 
 export default defineCommand({

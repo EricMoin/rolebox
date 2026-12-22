@@ -49,10 +49,27 @@ File-based subagents are discovered automatically from the `subagents/` director
 `rolebox init -t subagents --subagents "Researcher,Reviewer"` generates these
 directories from validated names: the directory is the normalized role-ID slug
 (`subagents/researcher`), while the child `role.yaml` `name` keeps the display name.
-Duplicate names after normalization and names containing path separators, control
-characters, `--` or Windows-reserved path forms are refused before any file is
-written. With `--yes`, the subagents template requires `--subagents`; scaffolding is
-transactional (a failed write rolls back and leaves no partial role tree).
+In the interactive wizard, selecting the `subagents` template prompts for the
+subagent names and scaffolds that template; passing `-t subagents` on the command
+line skips the template prompt and uses the supplied template instead of
+re-asking. Duplicate names after normalization and names containing path separators,
+control characters, `--` or Windows-reserved path forms are refused before any file
+is written. With `--yes`, the subagents template requires `--subagents`; scaffolding
+is transactional (a failed write rolls back and leaves no partial role tree).
+
+A role created with `init` (including its file-based subagents) is registered as a
+local lock entry pointing at the authored directory, so the whole subtree moves
+with that source: `sync` links the parent role directory without copying it,
+`list`/`status`/`info` show the local source, and `uninstall` removes the
+registration, deployed links and host artifacts while preserving the authored
+source and its `subagents/` tree. A role directory placed directly in a
+runtime-active `rolebox/` tree without a lock entry is discovered (read-only) as
+an unmanaged local role; the CLI does not auto-register or move it, and removing
+that unmanaged tree is left to its owner. Explicit `rolebox config` may still
+rewrite only the selected `role.yaml` in place without registering or moving the
+directory, both for a workspace-active unmanaged role and for a target-located
+unmanaged role edited through its target path. See
+[CLI Reference](cli.md#local-roles-and-unmanaged-entries).
 
 ## Config inheritance
 

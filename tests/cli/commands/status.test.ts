@@ -1,6 +1,6 @@
 import { beforeEach as resetBeforeEach } from "vitest";
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { dump } from "js-yaml";
@@ -40,12 +40,15 @@ afterAll(() => {
 });
 
 let tmpDir: string;
+let origExitCode: typeof process.exitCode;
 let savedCodexHome: string | undefined;
 let savedAntigravityConfigDir: string | undefined;
 let savedHome: string | undefined;
 let savedOpencodeConfigDir: string | undefined;
 
 beforeEach(() => {
+  origExitCode = process.exitCode;
+  process.exitCode = 0;
   tmpDir = mkdtempSync(join(tmpdir(), "rolebox-status-test-"));
   process.env.XDG_CONFIG_HOME = tmpDir;
   process.env.XDG_DATA_HOME = tmpDir;
@@ -65,6 +68,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  process.exitCode = origExitCode;
   delete process.env.XDG_CONFIG_HOME;
   delete process.env.XDG_DATA_HOME;
   if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
@@ -423,6 +427,7 @@ describe("status across sources (M14)", () => {
       expect(targetB).toMatchObject({ version: "2.5.0", synced: false, symlinkValid: false });
 
       expect(fetchManifest.mock.calls.map((call: any[]) => call[0].name)).toEqual(["source-a", "source-b"]);
+      expect(process.exitCode ?? 0).toBe(0);
     } finally {
       vi.doUnmock("../../../src/cli/registry-client");
     }
@@ -665,6 +670,623 @@ describe("status damaged lock handling (H4 advisory)", () => {
         synced: false,
         symlinkValid: false,
       });
+    }
+  });
+});
+
+describe("status concurrent registry fetches", () => {
+  function deferred<T>(): {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason?: unknown) => void;
+  } {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function writeSources(): void {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(
+      join(configDir(), "config.yaml"),
+      dump({
+        registries: [
+          { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+          { name: "source-a", url: "https://github.com/example/source-a" },
+          { name: "source-b", url: "https://github.com/example/source-b" },
+          { name: "source-c", url: "https://github.com/example/source-c" },
+        ],
+      }),
+      "utf-8",
+    );
+  }
+
+  function manifestFor(
+    name: string,
+    versions: Record<string, string>,
+  ) {
+    return {
+      name,
+      description: "d",
+      url: `https://example.com/${name}`,
+      roles: Object.fromEntries(
+        Object.entries(versions).map(([roleId, version]) => [
+          roleId,
+          { version, description: roleId, tags: [] },
+        ]),
+      ),
+    };
+  }
+
+  function captureBoth(): {
+    events: Array<{ stream: "out" | "warn"; text: string }>;
+    restore: () => void;
+  } {
+    const events: Array<{ stream: "out" | "warn"; text: string }> = [];
+    const origLog = console.log;
+    const origWarn = console.warn;
+    console.log = (...args: unknown[]) => {
+      events.push({ stream: "out", text: args.map(String).join(" ") });
+    };
+    console.warn = (...args: unknown[]) => {
+      events.push({ stream: "warn", text: args.map(String).join(" ") });
+    };
+    return {
+      events,
+      restore: () => {
+        console.log = origLog;
+        console.warn = origWarn;
+      },
+    };
+  }
+
+  it("starts each unique registry fetch once concurrently and keeps out-of-order results attributed", async () => {
+    writeSources();
+    createLockFile([
+      {
+        role: "role-c1",
+        registry: "source-c",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-c1",
+      },
+      {
+        role: "role-a1",
+        registry: "source-a",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-a1",
+      },
+      {
+        role: "role-b1",
+        registry: "source-b",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-b1",
+      },
+      {
+        role: "role-a2",
+        registry: "source-a",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-a2",
+      },
+    ]);
+    const gates = new Map<string, ReturnType<typeof deferred<ReturnType<typeof manifestFor>>>>();
+    const calls: string[] = [];
+    const fetchManifest = vi.fn((registry: { name: string }) => {
+      calls.push(registry.name);
+      const gate = deferred<ReturnType<typeof manifestFor>>();
+      gates.set(registry.name, gate);
+      return gate.promise;
+    });
+    vi.doMock("../../../src/cli/registry-client", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../../../src/cli/registry-client.ts")>()),
+      fetchRegistryManifest: fetchManifest,
+    }));
+    const capture = captureBoth();
+    try {
+      const { status } = await importStatus();
+      const pending = status(true, true);
+      await Promise.resolve();
+      expect(calls).toEqual(["source-c", "source-a", "source-b"]);
+      expect(fetchManifest).toHaveBeenCalledTimes(3);
+
+      gates.get("source-b")!.resolve(manifestFor("source-b", { "role-b1": "9.0.0" }));
+      await Promise.resolve();
+      gates.get("source-c")!.resolve(manifestFor("source-c", { "role-c1": "7.0.0" }));
+      await Promise.resolve();
+      gates
+        .get("source-a")!
+        .resolve(manifestFor("source-a", { "role-a1": "8.0.0", "role-a2": "8.5.0" }));
+      await pending;
+    } finally {
+      capture.restore();
+      vi.doUnmock("../../../src/cli/registry-client");
+    }
+
+    expect(process.exitCode ?? 0).toBe(0);
+    expect(capture.events.filter((event) => event.stream === "warn")).toEqual([]);
+    const stdout = capture.events
+      .filter((event) => event.stream === "out")
+      .map((event) => event.text)
+      .join("\n");
+    const parsed = JSON.parse(stdout);
+    const latest = Object.fromEntries(
+      parsed.roles.map((role: { registry: string; role: string; latestVersion?: string }) => [
+        `${role.registry}:${role.role}`,
+        role.latestVersion,
+      ]),
+    );
+    expect(latest).toEqual({
+      "source-c:role-c1": "7.0.0",
+      "source-a:role-a1": "8.0.0",
+      "source-b:role-b1": "9.0.0",
+      "source-a:role-a2": "8.5.0",
+    });
+  });
+
+  it("emits update-check warnings in first-appearance source order despite out-of-order failures", async () => {
+    writeSources();
+    createLockFile([
+      {
+        role: "role-a1",
+        registry: "source-a",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-a1",
+      },
+      {
+        role: "role-b1",
+        registry: "source-b",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-b1",
+      },
+      {
+        role: "role-a2",
+        registry: "source-a",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-a2",
+      },
+    ]);
+    const gateA = deferred<ReturnType<typeof manifestFor>>();
+    const calls: string[] = [];
+    const fetchManifest = vi.fn((registry: { name: string }) => {
+      calls.push(registry.name);
+      if (registry.name === "source-a") return gateA.promise;
+      return Promise.reject(new Error("source-b down"));
+    });
+    vi.doMock("../../../src/cli/registry-client", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../../../src/cli/registry-client.ts")>()),
+      fetchRegistryManifest: fetchManifest,
+    }));
+    const capture = captureBoth();
+    try {
+      const { status } = await importStatus();
+      const pending = status(true, true);
+      await Promise.resolve();
+      expect(calls).toEqual(["source-a", "source-b"]);
+
+      // source-b rejects immediately; source-a rejects afterwards. Warnings
+      // must still follow lock first-appearance order (source-a, source-b).
+      gateA.reject(new Error("source-a down"));
+      await pending;
+    } finally {
+      capture.restore();
+      vi.doUnmock("../../../src/cli/registry-client");
+    }
+
+    expect(process.exitCode).toBe(1);
+    const warnings = capture.events
+      .filter((event) => event.stream === "warn")
+      .map((event) => event.text);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("source-a down");
+    expect(warnings[1]).toContain("source-b down");
+    const stdout = capture.events
+      .filter((event) => event.stream === "out")
+      .map((event) => event.text)
+      .join("\n");
+    const parsed = JSON.parse(stdout);
+    expect(parsed.roles).toHaveLength(3);
+    expect(parsed.roles.every((role: { latestVersion?: string }) => role.latestVersion === undefined)).toBe(true);
+  });
+});
+
+describe("status --check-updates exit codes", () => {
+  function writeConfig(registries: Array<{ name: string; url: string; default?: boolean }>): void {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(join(configDir(), "config.yaml"), dump({ registries }), "utf-8");
+  }
+
+  function captureWarns<T>(fn: () => Promise<T>): { warnings: string[]; run: () => Promise<T> } {
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    return {
+      warnings,
+      run: async () => {
+        try {
+          return await fn();
+        } finally {
+          console.warn = origWarn;
+        }
+      },
+    };
+  }
+
+  const cases: Array<{
+    name: string;
+    setup: () => void;
+    warning: RegExp;
+  }> = [
+    {
+      name: "a lock entry whose source is not configured",
+      setup: () => {
+        writeConfig([{ name: "oh-my-role", url: "https://example.com/registry.yaml" }]);
+        createLockFile([{
+          role: "orphan-role",
+          registry: "missing-source",
+          version: "1.0.0",
+          installedAt: "2024-01-01T00:00:00Z",
+          integrity: "sha256-a",
+        }]);
+      },
+      warning: /could not check registry 'missing-source'.*source is not configured/,
+    },
+    {
+      name: "a configured source whose check fails",
+      setup: () => {
+        writeConfig([{ name: "oh-my-role", url: "not-a-url" }]);
+        createLockFile([{
+          role: "checked-role",
+          registry: "oh-my-role",
+          version: "1.0.0",
+          installedAt: "2024-01-01T00:00:00Z",
+          integrity: "sha256-a",
+        }]);
+      },
+      warning: /could not check oh-my-role for role updates/,
+    },
+  ];
+
+  it.each(cases)("exits 1 while printing JSON for $name", async ({ setup, warning }) => {
+    setup();
+    const { status } = await importStatus();
+    const { logs, run } = captureLogs(() => status(true, true));
+    const { warnings, run: withWarn } = captureWarns(run);
+    await withWarn();
+
+    expect(process.exitCode).toBe(1);
+    expect(warnings.some((line) => warning.test(line))).toBe(true);
+    const parsed = JSON.parse(logs.join("\n"));
+    expect(Array.isArray(parsed.roles)).toBe(true);
+    expect(parsed.roles).toHaveLength(1);
+  });
+
+  it.each(cases)("exits 1 while printing human output for $name", async ({ setup, warning }) => {
+    setup();
+    process.exitCode = 0;
+    const { status } = await importStatus();
+    const { logs, run } = captureLogs(() => status(true, false));
+    const { warnings, run: withWarn } = captureWarns(run);
+    await withWarn();
+
+    expect(process.exitCode).toBe(1);
+    expect(warnings.some((line) => warning.test(line))).toBe(true);
+    expect(logs.join("\n")).toContain("Installed Roles");
+    expect(logs.join("\n")).toContain("Rolebox");
+  });
+
+  it("keeps exit code 0 when every requested update check succeeds", async () => {
+    writeConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true }]);
+    createLockFile([{
+      role: "shared-role",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      installedAt: "2024-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    vi.doMock("../../../src/cli/registry-client", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../../../src/cli/registry-client.ts")>()),
+      fetchRegistryManifest: vi.fn(async () => ({
+        name: "oh-my-role",
+        description: "d",
+        url: "https://example.com",
+        roles: { "shared-role": { version: "2.0.0", description: "shared", tags: [] } },
+      })),
+    }));
+    try {
+      const { status } = await importStatus();
+      const { logs, run } = captureLogs(() => status(true, true));
+      await run();
+      expect(process.exitCode ?? 0).toBe(0);
+      const parsed = JSON.parse(logs.join("\n"));
+      expect(parsed.roles[0].latestVersion).toBe("2.0.0");
+    } finally {
+      vi.doUnmock("../../../src/cli/registry-client");
+    }
+  });
+});
+
+describe("status --check-updates --no-cache", () => {
+  function writeConfig(registries: Array<{ name: string; url: string; default?: boolean }>): void {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(join(configDir(), "config.yaml"), dump({ registries }), "utf-8");
+  }
+
+  it("passes noCache to each unique source fetch while preserving default behavior", async () => {
+    writeConfig([
+      { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+      { name: "custom", url: "https://github.com/custom/registry" },
+    ]);
+    createLockFile([
+      {
+        role: "role-a",
+        registry: "oh-my-role",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-a",
+      },
+      {
+        role: "role-b",
+        registry: "custom",
+        version: "1.0.0",
+        installedAt: "2024-01-01T00:00:00Z",
+        integrity: "sha256-b",
+      },
+    ]);
+    const fetchMock = vi.fn(async (
+      registry: { name: string },
+      _ref?: string,
+      _options?: { noCache?: boolean },
+    ) => ({
+      name: registry.name,
+      description: `${registry.name} registry`,
+      url: "https://example.com/registry.yaml",
+      roles: {
+        "role-a": { version: "2.0.0", description: "A", tags: [] },
+        "role-b": { version: "2.0.0", description: "B", tags: [] },
+      },
+    }));
+    vi.doMock("../../../src/cli/registry-client", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../../../src/cli/registry-client.ts")>()),
+      fetchRegistryManifest: fetchMock,
+    }));
+    try {
+      const { status } = await importStatus();
+
+      const defaultJson = captureLogs(() => status(true, true));
+      await defaultJson.run();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      for (const call of fetchMock.mock.calls) {
+        expect(call[2]).toBeUndefined();
+      }
+      expect(JSON.parse(defaultJson.logs.join("\n")).roles).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: "role-a", latestVersion: "2.0.0" }),
+        expect.objectContaining({ role: "role-b", latestVersion: "2.0.0" }),
+      ]));
+
+      fetchMock.mockClear();
+      process.exitCode = 0;
+      const noCacheJson = captureLogs(() => status(true, true, true));
+      await noCacheJson.run();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls.map((call) => call[0].name)).toEqual(["oh-my-role", "custom"]);
+      for (const call of fetchMock.mock.calls) {
+        expect(call[2]).toEqual({ noCache: true });
+      }
+      expect(JSON.parse(noCacheJson.logs.join("\n")).roles[0].latestVersion).toBe("2.0.0");
+
+      fetchMock.mockClear();
+      process.exitCode = 0;
+      const human = captureLogs(() => status(true, false, true));
+      await human.run();
+      expect(human.logs.join("\n")).toContain("2.0.0 available");
+      for (const call of fetchMock.mock.calls) {
+        expect(call[2]).toEqual({ noCache: true });
+      }
+    } finally {
+      vi.doUnmock("../../../src/cli/registry-client");
+    }
+  });
+});
+
+describe("status local roles", () => {
+  function makeLocalRoleDir(name: string, parent: string): string {
+    const dir = join(parent, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "role.yaml"), dump({ name, description: "Local role" }), "utf-8");
+    return dir;
+  }
+
+  it("reports a synced registered local role with source info in JSON and human output", async () => {
+    const roleDir = makeLocalRoleDir("local-role", join(tmpDir, "authored"));
+    createLockFile([{
+      role: "local-role",
+      source: "local",
+      sourcePath: roleDir,
+      installedAt: "2025-01-01T00:00:00Z",
+    }]);
+    createSyncSymlink("local-role", roleDir);
+
+    const { status } = await importStatus();
+    const json = captureLogs(() => status(false, true));
+    await json.run();
+    const parsed = JSON.parse(json.logs.join("\n"));
+    expect(parsed.roles).toEqual([{
+      role: "local-role",
+      source: "local",
+      managed: true,
+      sourcePath: roleDir,
+      installedAt: "2025-01-01T00:00:00Z",
+      synced: true,
+      symlinkValid: true,
+    }]);
+    const opencode = parsed.targets.find((target: { target: string }) => target.target === "opencode");
+    expect(opencode.roles).toEqual([{
+      role: "local-role",
+      source: "local",
+      managed: true,
+      sourcePath: roleDir,
+      synced: true,
+      symlinkValid: true,
+    }]);
+    expect(opencode.syncedCount).toBe(1);
+    expect(opencode.totalCount).toBe(1);
+
+    const human = captureLogs(() => status(false, false));
+    await human.run();
+    const output = human.logs.join("\n");
+    expect(output).toContain("local-role");
+    expect(output).toContain("(local)");
+    expect(output).toContain("synced");
+    expect(output).toContain(roleDir);
+  });
+
+  it("reports an active local source equal to the target role path", async () => {
+    const roleDir = makeLocalRoleDir("active-local", syncTarget());
+    createLockFile([{
+      role: "active-local",
+      source: "local",
+      sourcePath: roleDir,
+      installedAt: "2025-01-01T00:00:00Z",
+    }]);
+
+    const { status } = await importStatus();
+    const json = captureLogs(() => status(false, true));
+    await json.run();
+    const parsed = JSON.parse(json.logs.join("\n"));
+    expect(parsed.roles[0]).toMatchObject({
+      role: "active-local",
+      source: "local",
+      managed: true,
+      sourcePath: roleDir,
+      synced: true,
+      symlinkValid: false,
+      active: true,
+    });
+    const opencode = parsed.targets.find((target: { target: string }) => target.target === "opencode");
+    expect(opencode.roles[0]).toMatchObject({
+      role: "active-local",
+      source: "local",
+      managed: true,
+      sourcePath: roleDir,
+      synced: true,
+      symlinkValid: false,
+      active: true,
+    });
+    expect(opencode.syncedCount).toBe(1);
+
+    const human = captureLogs(() => status(false, false));
+    await human.run();
+    const output = human.logs.join("\n");
+    expect(output).toContain("(local)");
+    expect(output).toContain("active");
+    expect(output).toContain(roleDir);
+  });
+
+  it("shows discovered harness roles with location and without registering them", async () => {
+    const roleDir = makeLocalRoleDir("unmanaged-role", syncTarget());
+    createLockFile([]);
+    const before = readFileSync(lockPath(), "utf-8");
+
+    const { status } = await importStatus();
+    const json = captureLogs(() => status(false, true));
+    await json.run();
+    const parsed = JSON.parse(json.logs.join("\n"));
+    expect(parsed.roles).toHaveLength(1);
+    expect(parsed.roles[0]).toMatchObject({
+      role: "unmanaged-role",
+      source: "local",
+      managed: false,
+      sourcePath: roleDir,
+      location: "opencode",
+      active: true,
+    });
+    expect(parsed.roles[0]).not.toHaveProperty("installedAt");
+    const opencode = parsed.targets.find((target: { target: string }) => target.target === "opencode");
+    expect(opencode.roles).toContainEqual(expect.objectContaining({
+      role: "unmanaged-role",
+      source: "local",
+      managed: false,
+      sourcePath: roleDir,
+      active: true,
+    }));
+    expect(opencode.syncedCount).toBe(1);
+
+    const human = captureLogs(() => status(false, false));
+    await human.run();
+    expect(human.logs.join("\n")).toContain("(local, unmanaged: opencode)");
+    expect(readFileSync(lockPath(), "utf-8")).toBe(before);
+  });
+
+  it("shows discovered workspace roles in the top-level role list without registering them", async () => {
+    const savedCwd = process.cwd();
+    const workspace = join(tmpDir, "workspace");
+    const roleDir = makeLocalRoleDir("workspace-role", join(workspace, "rolebox"));
+    process.chdir(workspace);
+    try {
+      createLockFile([]);
+      const before = readFileSync(lockPath(), "utf-8");
+      const { status } = await importStatus();
+      const json = captureLogs(() => status(false, true));
+      await json.run();
+      const parsed = JSON.parse(json.logs.join("\n"));
+      expect(parsed.roles).toHaveLength(1);
+      expect(parsed.roles[0]).toMatchObject({
+        role: "workspace-role",
+        source: "local",
+        managed: false,
+        sourcePath: roleDir,
+        location: "workspace",
+        active: true,
+      });
+      expect(readFileSync(lockPath(), "utf-8")).toBe(before);
+    } finally {
+      process.chdir(savedCwd);
+    }
+  });
+
+  it("does not fetch registries when --check-updates only has local entries", async () => {
+    const roleDir = makeLocalRoleDir("local-only", join(tmpDir, "authored"));
+    createLockFile([{
+      role: "local-only",
+      source: "local",
+      sourcePath: roleDir,
+      installedAt: "2025-01-01T00:00:00Z",
+    }]);
+    const fetchManifest = vi.fn(async () => {
+      throw new Error("local entries must not fetch registries");
+    });
+    vi.doMock("../../../src/cli/registry-client", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../../../src/cli/registry-client.ts")>()),
+      fetchRegistryManifest: fetchManifest,
+    }));
+    try {
+      const { status } = await importStatus();
+      const json = captureLogs(() => status(true, true));
+      await json.run();
+      expect(fetchManifest).not.toHaveBeenCalled();
+      expect(process.exitCode ?? 0).toBe(0);
+      const parsed = JSON.parse(json.logs.join("\n"));
+      expect(parsed.roles[0]).toMatchObject({
+        role: "local-only",
+        source: "local",
+        managed: true,
+        sourcePath: roleDir,
+      });
+      expect(parsed.roles[0]).not.toHaveProperty("latestVersion");
+    } finally {
+      vi.doUnmock("../../../src/cli/registry-client");
     }
   });
 });

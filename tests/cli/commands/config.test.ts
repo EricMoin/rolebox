@@ -1,13 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { tmpdir } from "node:os";
-import { load as parseYaml } from "js-yaml";
+import { dump as dumpYaml, load as parseYaml } from "js-yaml";
 import {
   runInteractive,
   runNonInteractive,
   type ConfigPrompts,
 } from "../../../src/cli/commands/config.ts";
+import { isolatedCliEnv, runRoleboxCli } from "../../helpers/cli-process.ts";
 
 interface SelectOption { value: string; label: string; hint?: string }
 interface SelectOptions { message: string; options: SelectOption[] }
@@ -314,5 +315,187 @@ describe("config non-interactive flow (M12)", () => {
     expect(output).not.toContain("\u001b");
     expect(output).toContain("Bad\\x1BName");
     expect(modelOf(root)).toBe("provider/new");
+  });
+});
+
+describe("config TTY gate through the real CLI process", () => {
+  function setupSyncedRole(): {
+    root: string;
+    env: NodeJS.ProcessEnv;
+    roleFile: string;
+  } {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-config-cli-"));
+    const env = isolatedCliEnv(root);
+    const roleFile = join(env.XDG_CONFIG_HOME!, "opencode", "rolebox", "my-role", "role.yaml");
+    mkdirSync(dirname(roleFile), { recursive: true });
+    writeFileSync(roleFile, "name: My Role\nmodel: old/model\n", "utf-8");
+    return { root, env, roleFile };
+  }
+
+  it("non-TTY without a role, target or model exits 1 naming --target and --model", () => {
+    const { root, env } = setupSyncedRole();
+    try {
+      const result = runRoleboxCli(["config"], { cwd: root, env });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr.trim()).toBe(
+        "Error: Interactive role selection for `rolebox config` requires a TTY. Pass --target explicitly, or use --model for non-interactive mode.",
+      );
+      expect(result.stderr).not.toContain("[cause]");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("non-TTY --model without a role exits 1 naming the explicit-role form", () => {
+    const { root, env } = setupSyncedRole();
+    try {
+      const result = runRoleboxCli(["config", "--model", "provider/model"], {
+        cwd: root,
+        env,
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr.trim()).toBe(
+        "Error: Interactive role selection for `rolebox config` requires a TTY. Pass the role explicitly, e.g. `rolebox config <role> --model provider/model`.",
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("non-TTY role with explicit target but no --model requires an interactive terminal", () => {
+    const { root, env, roleFile } = setupSyncedRole();
+    try {
+      const result = runRoleboxCli(["config", "my-role", "--target", "opencode"], {
+        cwd: root,
+        env,
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr.trim()).toBe(
+        "Error: Interactive prompts require a TTY. Use --model for non-interactive mode.",
+      );
+      expect(readFileSync(roleFile, "utf-8")).toContain("model: old/model");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("explicit role, target and --model configure without a TTY", () => {
+    const { root, env, roleFile } = setupSyncedRole();
+    try {
+      const result = runRoleboxCli(
+        ["config", "my-role", "--target", "opencode", "--model", "provider/model"],
+        { cwd: root, env },
+      );
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).toContain('Updated 1 role.yaml file(s) to model "provider/model":');
+      expect(result.stderr).toBe("");
+      expect(readFileSync(roleFile, "utf-8")).toContain("model: provider/model");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("config local role sources", () => {
+  function localCliEnv(root: string): NodeJS.ProcessEnv {
+    return isolatedCliEnv(root, {
+      PI_CODING_AGENT_DIR: join(root, "pi-agent"),
+      DSH_HOME: join(root, "dsh-home"),
+      CODEX_HOME: join(root, "codex-home"),
+      ANTIGRAVITY_CONFIG_DIR: join(root, "antigravity-config"),
+    });
+  }
+
+  it("edits a registered local role from its authored sourcePath without a sync link", () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-config-local-"));
+    try {
+      const env = localCliEnv(root);
+      const sourceDir = join(root, "authored", "local-role");
+      const roleFile = join(sourceDir, "role.yaml");
+      mkdirSync(sourceDir, { recursive: true });
+      writeFileSync(roleFile, "name: Local Role\nmodel: old/model\n", "utf-8");
+      const lockPath = join(root, "config", "rolebox.lock");
+      writeFileSync(
+        lockPath,
+        dumpYaml({
+          version: 1,
+          roles: [{
+            role: "local-role",
+            source: "local",
+            sourcePath: sourceDir,
+            installedAt: "2025-01-01T00:00:00Z",
+          }],
+        }),
+        "utf-8",
+      );
+      const lockBefore = readFileSync(lockPath, "utf-8");
+
+      const result = runRoleboxCli(
+        ["config", "local-role", "--model", "provider/local"],
+        { cwd: root, env },
+      );
+
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).toContain('Updated 1 role.yaml file(s) to model "provider/local":');
+      expect(result.stderr).toBe("");
+      expect(modelOf(roleFile)).toBe("provider/local");
+      expect(readFileSync(lockPath, "utf-8")).toBe(lockBefore);
+      expect(existsSync(join(env.XDG_CONFIG_HOME!, "opencode", "rolebox", "local-role"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("edits a workspace-active unmanaged role from <workspace>/rolebox without registering it", () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-config-workspace-local-"));
+    try {
+      const env = localCliEnv(root);
+      const workspace = join(root, "workspace");
+      const roleFile = join(workspace, "rolebox", "workspace-role", "role.yaml");
+      mkdirSync(dirname(roleFile), { recursive: true });
+      writeFileSync(roleFile, "name: Workspace Role\nmodel: old/model\n", "utf-8");
+
+      const result = runRoleboxCli(
+        ["config", "workspace-role", "--model", "provider/workspace"],
+        { cwd: workspace, env },
+      );
+
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).toContain('Updated 1 role.yaml file(s) to model "provider/workspace":');
+      expect(result.stderr).toBe("");
+      expect(modelOf(roleFile)).toBe("provider/workspace");
+      expect(existsSync(join(root, "config", "rolebox.lock"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("edits a target-located unmanaged role through its target path without registering it", () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-config-target-local-"));
+    try {
+      const env = localCliEnv(root);
+      const roleDir = join(env.XDG_CONFIG_HOME!, "opencode", "rolebox", "target-local");
+      const roleFile = join(roleDir, "role.yaml");
+      mkdirSync(roleDir, { recursive: true });
+      writeFileSync(roleFile, "name: Target Local\nmodel: old/model\n", "utf-8");
+      writeFileSync(join(roleDir, "NOTES.md"), "keep\n", "utf-8");
+
+      const result = runRoleboxCli(
+        ["config", "target-local", "--model", "provider/target"],
+        { cwd: root, env },
+      );
+
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).toContain('Updated 1 role.yaml file(s) to model "provider/target":');
+      expect(result.stderr).toBe("");
+      expect(modelOf(roleFile)).toBe("provider/target");
+      expect(readFileSync(join(roleDir, "NOTES.md"), "utf-8")).toBe("keep\n");
+      expect(existsSync(join(root, "config", "rolebox.lock"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

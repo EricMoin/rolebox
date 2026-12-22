@@ -1,41 +1,67 @@
-import * as clack from '@clack/prompts';
 import { templates } from '../../templates/index.ts';
 import type { InitConfig, TemplateType } from '../../templates/index.ts';
 import { validateInitRoleId, validateInitSubagentName } from './init-utils.ts';
 import { escapeForDisplay } from '../../display-safety.ts';
+import { fullPrompts, requireInteractive } from '../../support/prompt.ts';
+import { SyncTarget } from '../../../constants.ts';
+import { scanModelsForTarget, type ModelOption } from '../../../platform/model-catalog/index.ts';
+import { validateModelId } from '../../role-models.ts';
+
+const clack = fullPrompts;
+const CUSTOM_MODEL = '__custom__';
+
+function modelLabel(model: ModelOption): string {
+  return model.provider.length > 0 ? `${model.name} (${model.provider})` : model.name;
+}
+
+/** Interactive wizard options supplied by the command line. */
+export interface InteractiveWizardOptions {
+  /** Template already selected on the CLI; skips the template prompt. */
+  readonly template?: TemplateType;
+}
+
+/** Result of the interactive wizard: the InitConfig plus selected template. */
+export interface InteractiveWizardResult extends InitConfig {
+  readonly template: TemplateType;
+}
 
 /**
  * Interactive wizard for `rolebox init` — collects role configuration via
  * a series of @clack/prompts steps.
  *
  * @param defaults - Pre-populated values (e.g. from CLI flags).
- * @returns A complete InitConfig, or `null` if the user cancelled.
+ * @param options - Template already chosen on the command line, if any.
+ * @returns The selected template and complete InitConfig, or `null` if the
+ *   user cancelled.
  */
 export async function runInteractiveWizard(
   defaults: Partial<InitConfig>,
-): Promise<InitConfig | null> {
-  if (!process.stdin.isTTY) {
-    throw new Error(
-      'Interactive prompts require a TTY. Use --yes for non-interactive mode.',
-    );
-  }
+  options: InteractiveWizardOptions = {},
+): Promise<InteractiveWizardResult | null> {
+  requireInteractive('Interactive prompts require a TTY. Use --yes for non-interactive mode.');
 
   clack.intro('rolebox init');
 
-  const templateOrder: TemplateType[] = ['standard', 'minimal', 'subagents'];
-  const template = await clack.select({
-    message: 'Select a template:',
-    options: templateOrder.map((type) => ({
-      value: type,
-      label: templates[type].label,
-      hint: templates[type].description,
-    })),
-    initialValue: 'standard',
-  });
+  let template: TemplateType;
+  if (options.template !== undefined) {
+    template = options.template;
+  } else {
+    const templateOrder: TemplateType[] = ['standard', 'minimal', 'subagents'];
+    const selected = await clack.select({
+      message: 'Select a template:',
+      options: templateOrder.map((type) => ({
+        value: type,
+        label: templates[type].label,
+        hint: templates[type].description,
+      })),
+      initialValue: 'standard',
+    });
 
-  if (clack.isCancel(template)) {
-    clack.cancel('Operation cancelled.');
-    return null;
+    if (clack.isCancel(selected)) {
+      clack.cancel('Operation cancelled.');
+      return null;
+    }
+    template = selected as TemplateType;
   }
 
   const name = await clack.text({
@@ -71,21 +97,34 @@ export async function runInteractiveWizard(
     return null;
   }
 
-  const MODEL_OPTIONS: { value: string; label: string; hint?: string }[] = [
-    { value: 'gpt-4o', label: 'GPT-4o' },
-    { value: 'gpt-4', label: 'GPT-4' },
-    { value: 'claude-3.5-sonnet', label: 'Claude 3.5 Sonnet' },
-    { value: 'claude-3-sonnet', label: 'Claude 3 Sonnet' },
-    { value: 'claude-opus', label: 'Claude Opus' },
-    { value: 'gemini-pro', label: 'Gemini Pro' },
-    { value: 'deepseek', label: 'DeepSeek' },
-    { value: '__custom__', label: 'Custom...', hint: 'Enter any model name' },
-  ];
+  const availableModels = scanModelsForTarget(SyncTarget.Opencode, {
+    projectDir: process.cwd(),
+  });
+  const modelOptions: { value: string; label: string; hint?: string }[] = availableModels.map((entry) => ({
+    value: entry.id,
+    label: escapeForDisplay(modelLabel(entry)),
+  }));
+  if (
+    defaults.model !== undefined &&
+    defaults.model.length > 0 &&
+    !modelOptions.some((option) => option.value === defaults.model)
+  ) {
+    modelOptions.unshift({
+      value: defaults.model,
+      label: escapeForDisplay(defaults.model),
+    });
+  }
+  modelOptions.push({
+    value: CUSTOM_MODEL,
+    label: 'Custom...',
+    hint: 'Enter any model name',
+  });
+  const initialModel = defaults.model ?? availableModels[0]?.id ?? CUSTOM_MODEL;
 
   const modelChoice = await clack.select({
     message: 'Select default model:',
-    options: MODEL_OPTIONS,
-    initialValue: defaults.model ?? 'gpt-4o',
+    options: modelOptions,
+    initialValue: initialModel,
   });
 
   if (clack.isCancel(modelChoice)) {
@@ -93,21 +132,39 @@ export async function runInteractiveWizard(
     return null;
   }
 
+  const selectedModel = typeof modelChoice === 'string' ? modelChoice : String(modelChoice);
   let model: string | undefined;
 
-  if (modelChoice === '__custom__') {
+  if (selectedModel === CUSTOM_MODEL) {
     const customModel = await clack.text({
       message: 'Enter custom model name:',
       placeholder: 'e.g. llama-3-70b',
+      validate(value = "") {
+        const result = validateModelId(value);
+        return result.ok ? undefined : result.error;
+      },
     });
 
     if (clack.isCancel(customModel)) {
       clack.cancel('Operation cancelled.');
       return null;
     }
-    model = customModel.trim() || undefined;
+    const rawModel = typeof customModel === 'string' ? customModel : String(customModel);
+    const validation = validateModelId(rawModel);
+    if (!validation.ok) {
+      throw new Error(
+        `Invalid model identifier '${escapeForDisplay(rawModel)}': ${escapeForDisplay(validation.error)}`,
+      );
+    }
+    model = validation.value;
   } else {
-    model = modelChoice;
+    const validation = validateModelId(selectedModel);
+    if (!validation.ok) {
+      throw new Error(
+        `Invalid model identifier '${escapeForDisplay(selectedModel)}': ${escapeForDisplay(validation.error)}`,
+      );
+    }
+    model = validation.value;
   }
 
   let subagentNames: string[] | undefined;
@@ -206,5 +263,5 @@ export async function runInteractiveWizard(
   if (model) config.model = model;
   if (subagentNames?.length) config.subagentNames = subagentNames;
 
-  return config;
+  return { ...config, template };
 }

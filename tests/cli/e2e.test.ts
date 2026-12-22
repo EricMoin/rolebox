@@ -4,7 +4,7 @@ import {
   mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync,
   readFileSync, readlinkSync, lstatSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { dump, load } from "js-yaml";
 import type { RegistryManifest } from "../../src/cli/types.ts";
@@ -167,6 +167,61 @@ describe("CLI E2E", () => {
       const { logs: lf, run: rf } = captureOutput(async () => { list(false); });
       await rf();
       expect(lf.some((l) => l.includes("No roles installed"))).toBe(true);
+    });
+  });
+
+  describe("local role lifecycle: init → sync → uninstall", () => {
+    it("registers the authored directory and syncs it as a symlink without moving the source", async () => {
+      const workspace = mkdtempSync(join(tmpdir(), "rolebox-e2e-local-"));
+      const savedCwd = process.cwd();
+      process.chdir(workspace);
+      try {
+        const { init } = await import("../../src/cli/commands/init.ts");
+        const initCapture = captureOutput(async () => {
+          await init("local-e2e-role", true, "minimal");
+        });
+        await initCapture.run();
+
+        const sourcePath = resolve(join(workspace, "local-e2e-role"));
+        expect(lstatSync(sourcePath).isDirectory()).toBe(true);
+        expect(lstatSync(sourcePath).isSymbolicLink()).toBe(false);
+        const lockPath = join(configDir, "rolebox", "rolebox.lock");
+        expect(load(readFileSync(lockPath, "utf-8"))).toEqual({
+          version: 1,
+          roles: [{
+            role: "local-e2e-role",
+            source: "local",
+            sourcePath,
+            installedAt: expect.any(String),
+          }],
+        });
+
+        const { sync } = await import("../../src/cli/commands/sync.ts");
+        const syncCapture = captureOutput(async () => {
+          await sync("opencode");
+        });
+        await syncCapture.run();
+
+        const targetPath = join(configDir, "opencode", "rolebox", "local-e2e-role");
+        expect(lstatSync(targetPath).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(targetPath)).toBe(sourcePath);
+        expect(lstatSync(sourcePath).isDirectory()).toBe(true);
+        expect(existsSync(join(sourcePath, "role.yaml"))).toBe(true);
+        expect(syncCapture.logs.some((line) => line.includes("Synced 1 roles"))).toBe(true);
+
+        const { uninstall } = await import("../../src/cli/commands/uninstall.ts");
+        const uninstallCapture = captureOutput(async () => {
+          await uninstall("local-e2e-role");
+        });
+        await uninstallCapture.run();
+
+        expect(existsSync(join(sourcePath, "role.yaml"))).toBe(true);
+        expect(existsSync(targetPath)).toBe(false);
+        expect(load(readFileSync(lockPath, "utf-8"))).toEqual({ version: 1, roles: [] });
+      } finally {
+        process.chdir(savedCwd);
+        rmSync(workspace, { recursive: true, force: true });
+      }
     });
   });
 
@@ -335,21 +390,29 @@ describe("CLI E2E", () => {
       expect(c.warns.some((w) => w.includes("regular directory"))).toBe(true);
     });
 
-    it("sync cleans up broken symlinks", async () => {
+    it("sync cleans up only rolebox-owned broken symlinks", async () => {
       const targetDir = join(configDir, "opencode", "rolebox");
       mkdirSync(targetDir, { recursive: true });
-      // Dangling link: the target is an absolute path that does not exist.
-      // On Windows junctions require an absolute drive-path target, so build it
-      // from tmpdir (absolute on both platforms) rather than a POSIX literal.
+      // Dangling link whose stored destination resolves inside rolebox's
+      // installed-role store: a leftover from a removed/upgraded install and
+      // therefore rolebox-owned. On Windows junctions require an absolute
+      // drive-path target, so derive both paths from tmpdir.
+      createDirSymlink(
+        join(dataDir, "rolebox", "roles", "oh-my-role", "removed-role@1.0.0"),
+        join(targetDir, "owned-broken-link"),
+      );
+      // Dangling link whose destination is outside the roles store: unrelated
+      // to rolebox ownership and must be preserved.
       createDirSymlink(
         join(targetDir, "dead-target-does-not-exist"),
-        join(targetDir, "broken-link"),
+        join(targetDir, "unrelated-broken-link"),
       );
 
       const { sync } = await import("../../src/cli/commands/sync.ts");
       const c = captureOutput(async () => { await sync("opencode"); });
       await c.run();
-      expect(existsSync(join(targetDir, "broken-link"))).toBe(false);
+      expect(() => lstatSync(join(targetDir, "owned-broken-link"))).toThrow();
+      expect(lstatSync(join(targetDir, "unrelated-broken-link")).isSymbolicLink()).toBe(true);
       expect(c.logs.some((l) => l.includes("1 cleaned"))).toBe(true);
     });
   });
