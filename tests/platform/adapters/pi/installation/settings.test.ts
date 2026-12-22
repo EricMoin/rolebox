@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -24,6 +25,7 @@ import {
   piSettingsPath,
   readPiSettings,
   registerPiExtension,
+  unregisterPiExtension,
 } from "../../../../../src/platform/adapters/pi/installation/settings.ts";
 
 const PACKAGE_ROOT = resolve(import.meta.dirname, "../../../../..");
@@ -744,5 +746,99 @@ describe("findRoleboxPiRegistration", () => {
     const roundTrip = JSON.parse(JSON.stringify(detection)) as typeof detection;
     expect(roundTrip.registered).toBe(true);
     expect(roundTrip.invalid).toBe(false);
+  });
+});
+
+describe("unregisterPiExtension", () => {
+  it("removes canonical and relative rolebox extension entries while preserving packages, other entries and mode", () => {
+    const configDir = temporaryConfig();
+    const settingsPath = writeSettings(configDir, {
+      theme: "dark",
+      packages: ["npm:rolebox", "npm:other-package"],
+      extensions: [
+        ENTRY_PATH,
+        `./${relative(configDir, ENTRY_PATH)}`,
+        "/opt/user-extension.ts",
+        "builtin:mcp",
+        "!./excluded/*.ts",
+      ],
+      nested: { keep: true },
+    });
+    if (process.platform !== "win32") chmodSync(settingsPath, 0o640);
+
+    const result = unregisterPiExtension(configDir, ENTRY_PATH);
+
+    expect(result).toEqual({
+      changed: true,
+      removed: 2,
+      settingsPath,
+      invalid: false,
+    });
+    const parsed = JSON.parse(readFileSync(settingsPath, "utf-8")) as Record<string, unknown>;
+    expect(parsed).toEqual({
+      theme: "dark",
+      packages: ["npm:rolebox", "npm:other-package"],
+      extensions: ["/opt/user-extension.ts", "builtin:mcp", "!./excluded/*.ts"],
+      nested: { keep: true },
+    });
+    if (process.platform !== "win32") {
+      expect(statSync(settingsPath).mode & 0o777).toBe(0o640);
+    }
+
+    const beforeSecond = readFileSync(settingsPath, "utf-8");
+    expect(unregisterPiExtension(configDir, ENTRY_PATH)).toEqual({
+      changed: false,
+      removed: 0,
+      settingsPath,
+      invalid: false,
+    });
+    expect(readFileSync(settingsPath, "utf-8")).toBe(beforeSecond);
+  });
+
+  it("deletes the extensions key when rolebox was its only entry", () => {
+    const configDir = temporaryConfig();
+    const settingsPath = writeSettings(configDir, {
+      theme: "dark",
+      extensions: [ENTRY_PATH],
+    });
+
+    const result = unregisterPiExtension(configDir, ENTRY_PATH);
+
+    expect(result.changed).toBe(true);
+    expect(result.removed).toBe(1);
+    expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual({ theme: "dark" });
+  });
+
+  it("leaves missing, invalid or non-array settings untouched", () => {
+    const missingDir = temporaryConfig();
+    const missingPath = piSettingsPath(missingDir);
+    expect(unregisterPiExtension(missingDir, ENTRY_PATH)).toEqual({
+      changed: false,
+      removed: 0,
+      settingsPath: missingPath,
+      invalid: false,
+    });
+    expect(existsSync(missingPath)).toBe(false);
+
+    const invalidDir = temporaryConfig();
+    const invalidPath = writeSettings(invalidDir, "{ broken json");
+    expect(unregisterPiExtension(invalidDir, ENTRY_PATH)).toEqual({
+      changed: false,
+      removed: 0,
+      settingsPath: invalidPath,
+      invalid: true,
+    });
+    expect(readFileSync(invalidPath, "utf-8")).toBe("{ broken json");
+
+    const nonArrayDir = temporaryConfig();
+    const nonArrayPath = writeSettings(nonArrayDir, { extensions: "./not-an-array.ts" });
+    const original = readFileSync(nonArrayPath, "utf-8");
+    expect(unregisterPiExtension(nonArrayDir, ENTRY_PATH)).toEqual({
+      changed: false,
+      removed: 0,
+      settingsPath: nonArrayPath,
+      invalid: false,
+    });
+    expect(readFileSync(nonArrayPath, "utf-8")).toBe(original);
   });
 });

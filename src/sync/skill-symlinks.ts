@@ -1,5 +1,14 @@
 import path from "node:path";
-import { mkdirSync, rmdirSync, readdirSync, unlinkSync, lstatSync, existsSync, readlinkSync } from "node:fs";
+import {
+  mkdirSync,
+  rmdirSync,
+  readdirSync,
+  unlinkSync,
+  lstatSync,
+  existsSync,
+  readlinkSync,
+  realpathSync,
+} from "node:fs";
 import type { ResolvedRole, ResolvedSkill } from "../types.ts";
 import { SkillScope, ROLEBOX_SKILL_PREFIX, SKILL_MD } from "../constants.ts";
 import { createSubLogger, formatError } from "../logger.ts";
@@ -122,6 +131,89 @@ function createSkillEntry(entryPath: string, filePath: string): void {
   } catch (err) {
     log.warn("Failed to create skill symlink", { entryPath, filePath, error: formatError(err) });
   }
+}
+
+/** Strip the `\\?\` prefix Windows junctions store in front of an absolute target. */
+function stripWindowsPrefix(target: string): string {
+  return target.startsWith("\\\\?\\") ? target.slice(4) : target;
+}
+
+function isSameOrInside(candidate: string, parent: string): boolean {
+  const normalizedParent = parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`;
+  return candidate === parent || candidate.startsWith(normalizedParent);
+}
+
+/** Whether a symlink's destination is the role directory or lies inside it. */
+function linkTargetsRole(linkPath: string, rolePath: string): boolean {
+  let roleCanonical = path.resolve(rolePath);
+  try {
+    roleCanonical = realpathSync(rolePath);
+  } catch {
+    // The role directory may already be gone; compare against its stored path.
+  }
+  try {
+    const target = realpathSync(linkPath);
+    return isSameOrInside(target, roleCanonical) || isSameOrInside(target, path.resolve(rolePath));
+  } catch {
+    // Dangling or unreadable link: fall back to the stored destination.
+  }
+  try {
+    const stored = stripWindowsPrefix(readlinkSync(linkPath));
+    const resolved = path.resolve(path.dirname(linkPath), stored);
+    return isSameOrInside(resolved, roleCanonical) || isSameOrInside(resolved, path.resolve(rolePath));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove rolebox-managed skill links that expose skills from `rolePath` (a
+ * directory link, or a single-file wrapper whose `SKILL.md` link points inside
+ * it). Links belonging to other roles and built-in skill links (whose target
+ * is the packaged skill source) are left untouched. Best-effort and idempotent:
+ * missing directories and already-removed entries are no-ops.
+ */
+export function removeRoleSkillSymlinks(
+  globalSkillsDir: string,
+  rolePath: string,
+  report?: (line: string, level?: "info" | "warn") => void,
+): number {
+  let entries: string[];
+  try {
+    entries = readdirSync(globalSkillsDir);
+  } catch (error) {
+    if (!isEnoent(error)) {
+      report?.(`Warning: Failed to read skills directory ${globalSkillsDir}`, "warn");
+    }
+    return 0;
+  }
+
+  let removed = 0;
+  for (const entry of entries) {
+    const entryPath = path.join(globalSkillsDir, entry);
+    try {
+      const stat = lstatSync(entryPath);
+      if (stat.isSymbolicLink()) {
+        if (!linkTargetsRole(entryPath, rolePath)) continue;
+        unlinkSync(entryPath);
+        removed++;
+        continue;
+      }
+      if (!stat.isDirectory()) continue;
+      const names = readdirSync(entryPath);
+      if (names.length !== 1 || names[0] !== SKILL_MD) continue;
+      const inner = path.join(entryPath, SKILL_MD);
+      if (!lstatSync(inner).isSymbolicLink()) continue;
+      if (!linkTargetsRole(inner, rolePath)) continue;
+      unlinkSync(inner);
+      rmdirSync(entryPath);
+      removed++;
+    } catch (error) {
+      if (isEnoent(error)) continue;
+      report?.(`Warning: Failed to clean up role skill link ${entryPath}`, "warn");
+    }
+  }
+  return removed;
 }
 
 /** Validate a rolebox-scoped skill and return its existing file path. */

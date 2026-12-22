@@ -26,12 +26,14 @@ export {
   mapAntigravityNativeTools,
   collectAntigravityAgentDescriptors,
   renderAntigravityAgent,
+  removeAntigravityAgentForRole,
   syncAntigravityAgents,
 } from "./installation/agents.ts";
 export type {
   AntigravityNativeTool,
   AntigravityAgentDescriptor,
   AntigravityAgentMappings,
+  RemoveAntigravityAgentResult,
   SyncAntigravityAgentsOptions,
   SyncAntigravityAgentsResult,
 } from "./installation/agents.ts";
@@ -41,6 +43,7 @@ export {
   antigravityEntryWarnings,
 } from "./installation/sync.ts";
 export type { SyncAntigravityTargetOptions } from "./installation/sync.ts";
+export { cleanupAntigravityRole } from "./installation/cleanup.ts";
 
 export {
   antigravityConfigToolAllowed,

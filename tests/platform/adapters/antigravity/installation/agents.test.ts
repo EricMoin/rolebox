@@ -7,6 +7,7 @@ import {
   antigravityAgentName,
   collectAntigravityAgentDescriptors,
   mapAntigravityNativeTools,
+  removeAntigravityAgentForRole,
   renderAntigravityAgent,
   syncAntigravityAgents,
 } from "../../../../../src/platform/adapters/antigravity/installation/agents.ts";
@@ -231,5 +232,57 @@ describe("Antigravity native agent generation and sync", () => {
     expect(webTools).toEqual(["search_web"]);
     expect(antigravityRoleToolAllowed([wildcardAllowRole], "webonly", "search_web")).toBe(true);
     expect(antigravityRoleToolAllowed([wildcardAllowRole], "webonly", "read_file")).toBe(false);
+  });
+});
+
+describe("removeAntigravityAgentForRole", () => {
+  it("removes one managed plugin-bundle agent and its manifest entry, leaves other roles, and is idempotent", () => {
+    const synced = syncAntigravityAgents(
+      [makeRole({ id: "reviewer" }), makeRole({ id: "helper" })],
+      { configDir },
+    );
+    const reviewerPath = join(synced.agentDir, "rolebox--reviewer.md");
+    const helperPath = join(synced.agentDir, "rolebox--helper.md");
+    expect(synced.agentDir).toBe(join(configDir, "plugins", "rolebox", "agents"));
+    expect(existsSync(reviewerPath)).toBe(true);
+
+    const first = removeAntigravityAgentForRole("reviewer", { configDir });
+    expect(first).toMatchObject({
+      removed: true,
+      preserved: null,
+      remainingFiles: 1,
+      agentPath: reviewerPath,
+      manifestPath: synced.manifestPath,
+    });
+    expect(existsSync(reviewerPath)).toBe(false);
+    expect(existsSync(helperPath)).toBe(true);
+    const manifest = JSON.parse(readFileSync(synced.manifestPath, "utf-8")) as {
+      files: Array<{ name: string }>;
+    };
+    expect(manifest.files.map((file) => file.name)).toEqual(["rolebox--helper.md"]);
+
+    const second = removeAntigravityAgentForRole("reviewer", { configDir });
+    expect(second).toMatchObject({ removed: false, preserved: null, remainingFiles: 1 });
+    expect(existsSync(helperPath)).toBe(true);
+    expect(JSON.parse(readFileSync(synced.manifestPath, "utf-8"))).toEqual(manifest);
+  });
+
+  it("preserves a locally edited managed agent and reports the remaining manifest entry", () => {
+    const synced = syncAntigravityAgents([makeRole({ id: "reviewer" })], { configDir });
+    const agentPath = join(synced.agentDir, "rolebox--reviewer.md");
+    writeFileSync(agentPath, `${readFileSync(agentPath, "utf-8")}\nLocal edit\n`, "utf-8");
+
+    const result = removeAntigravityAgentForRole("reviewer", { configDir });
+
+    expect(result).toMatchObject({
+      removed: false,
+      preserved: "rolebox--reviewer.md",
+      remainingFiles: 1,
+    });
+    expect(readFileSync(agentPath, "utf-8")).toContain("Local edit");
+    const manifest = JSON.parse(readFileSync(synced.manifestPath, "utf-8")) as {
+      files: Array<{ name: string }>;
+    };
+    expect(manifest.files.map((file) => file.name)).toEqual(["rolebox--reviewer.md"]);
   });
 });

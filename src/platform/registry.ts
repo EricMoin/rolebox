@@ -34,7 +34,7 @@ import {
 // Path resolution is defined alongside the pure path builders in utils and
 // re-exported here for existing callers.
 export { resolvePlatformPaths } from "../utils/platform-paths.ts";
-import { PLUGIN_ID } from "../constants.ts";
+import { PLUGIN_ID, SyncTarget, SYNC_TARGET_VALUES } from "../constants.ts";
 import { getOpencodeConfigPaths, loadOpencodeConfig } from "./opencode-config.ts";
 import {
   opencodeCapabilities,
@@ -47,10 +47,15 @@ import {
 } from "./capabilities.ts";
 import { createSubLogger } from "../logger.ts";
 import { syncCodexTarget } from "./adapters/codex/installation/sync.ts";
+import { cleanupCodexRole } from "./adapters/codex/installation/cleanup.ts";
 import { syncAntigravityTarget } from "./adapters/antigravity/installation/sync.ts";
+import { cleanupAntigravityRole } from "./adapters/antigravity/installation/cleanup.ts";
 import { detectPiIntegration } from "./adapters/pi/installation/settings.ts";
 import { syncPiTarget } from "./adapters/pi/installation/sync.ts";
+import { cleanupPiRole } from "./adapters/pi/installation/cleanup.ts";
+import { removeRoleSkillSymlinks } from "../sync/skill-symlinks.ts";
 import { parseJsonc } from "../utils/jsonc.ts";
+import { MCP_ENTRY_LOADERS } from "./mcp-targets.ts";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -78,7 +83,7 @@ export interface PlatformIntegration {
  */
 export interface PlatformDescriptor {
   /** Sync-target id — matches a `SyncTarget` value (e.g. "opencode", "pi", "dsh"). */
-  id: string;
+  id: SyncTarget;
   /** Human-readable label for CLI output (e.g. "OpenCode", "pi", "dsh"). */
   label: string;
   /** Resolve this platform's directory layout. */
@@ -111,6 +116,48 @@ export interface PlatformDescriptor {
     /** Emit one user-facing line; the CLI owns console output. */
     report: (line: string, level?: "info" | "warn") => void;
   }) => Promise<void>;
+  /**
+   * Host-owned uninstall cleanup step, run by `rolebox uninstall` while the
+   * role directory still exists.
+   *
+   * A host that created derived artifacts during `postSync` (native agents,
+   * plugin bundles/registration, settings entries, role skill links)
+   * implements their idempotent cleanup here, removing only this role's
+   * artifacts and shared host integration once no other roles remain. Omitted
+   * = the generic role-symlink/directory cleanup is the whole step.
+   */
+  postUninstall?: (ctx: UninstallRoleContext) => Promise<void> | void;
+  /**
+   * Load this platform's stdio MCP server entry, when the host has one.
+   * `rolebox mcp` derives the supported harness list by filtering descriptors
+   * on this hook, so an MCP-capable host is added on the descriptor alone.
+   */
+  mcpEntry?: () => Promise<{ main: () => Promise<void> }>;
+}
+
+/** Context passed to a platform descriptor's {@link PlatformDescriptor.postUninstall}. */
+export interface UninstallRoleContext {
+  /** Role ID of the lock entry being removed. */
+  roleId: string;
+  /** Absolute installed role directory about to be removed. */
+  rolePath: string;
+  /**
+   * Role IDs still installed after this uninstall (empty when this was the
+   * last installed role). Shared host registration is removed only when empty.
+   */
+  remainingRoleIds: readonly string[];
+  /**
+   * Workspace roots whose project-scope host artifacts belong to this role
+   * (for example a local role authored in `<workspace>/rolebox/<role>` or a
+   * role present in the current workspace's `rolebox/` tree).
+   */
+  workspaceDirs?: readonly string[];
+  /** Emit one user-facing line; the CLI owns sanitization and output streams. */
+  report: (line: string, level?: "info" | "warn") => void;
+}
+
+function cleanupPlatformSkillLinks(paths: PlatformPaths, ctx: UninstallRoleContext): void {
+  removeRoleSkillSymlinks(paths.skillsDir, ctx.rolePath, ctx.report);
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────────────
@@ -265,6 +312,7 @@ const opencodeDescriptor: PlatformDescriptor = {
   label: "OpenCode",
   paths: defaultPlatformPaths,
   capabilities: opencodeCapabilities,
+  postUninstall: (ctx) => cleanupPlatformSkillLinks(defaultPlatformPaths(), ctx),
   detectIntegration() {
     const configDir = defaultPlatformPaths().configDir;
     const registered = isOpencodePluginRegistered(configDir);
@@ -290,6 +338,7 @@ const piDescriptor: PlatformDescriptor = {
   // local package/repo path). Missing/malformed settings report unregistered
   // without throwing.
   postSync: syncPiTarget,
+  postUninstall: cleanupPiRole,
   detectIntegration() {
     const configDir = piPlatformPaths().configDir;
     const status = detectPiIntegration(configDir);
@@ -315,6 +364,7 @@ const dshDescriptor: PlatformDescriptor = {
   label: "dsh",
   paths: dshPlatformPaths,
   capabilities: dshCapabilities,
+  postUninstall: (ctx) => cleanupPlatformSkillLinks(dshPlatformPaths(), ctx),
   // dsh registration is a cordis profile bundle reconciled by `dsh plugin`;
   // not inspectable from a single file rolebox owns. No detection yet.
   detectIntegration: () => null,
@@ -328,6 +378,7 @@ const codexDescriptor: PlatformDescriptor = {
   // Codex is extended through a local plugin marketplace, not role symlinks
   // alone: this hook writes the bundle and registers it in `config.toml`.
   postSync: syncCodexTarget,
+  postUninstall: cleanupCodexRole,
   // Codex registration is detected in `<codexHome>/config.toml`: the local
   // marketplace table and the plugin enablement table that `rolebox sync codex`
   // writes, or an `[mcp_servers.rolebox]` table registering the same server
@@ -431,6 +482,7 @@ const antigravityDescriptor: PlatformDescriptor = {
   paths: antigravityPlatformPaths,
   capabilities: antigravityCapabilities,
   postSync: syncAntigravityTarget,
+  postUninstall: cleanupAntigravityRole,
   detectIntegration() {
     const configDir = antigravityPlatformPaths().configDir;
     const status = detectAntigravityRegistration(configDir);
@@ -454,14 +506,27 @@ const antigravityDescriptor: PlatformDescriptor = {
 
 // ── Registry ─────────────────────────────────────────────────────────────────
 
-/** Every host platform rolebox can target. Order = CLI display order. */
-export const PLATFORM_REGISTRY: readonly PlatformDescriptor[] = [
-  opencodeDescriptor,
-  piDescriptor,
-  dshDescriptor,
-  codexDescriptor,
-  antigravityDescriptor,
-];
+/** Every host platform's descriptor, exhaustive by SyncTarget. */
+const PLATFORM_DESCRIPTORS: Record<SyncTarget, PlatformDescriptor> = {
+  [SyncTarget.Opencode]: opencodeDescriptor,
+  [SyncTarget.Pi]: piDescriptor,
+  [SyncTarget.Dsh]: dshDescriptor,
+  [SyncTarget.Codex]: codexDescriptor,
+  [SyncTarget.Antigravity]: antigravityDescriptor,
+};
+
+/**
+ * Every host platform rolebox can target. Order = CLI display order, derived
+ * from the canonical target list so the registry cannot omit a target. The
+ * MCP entrypoint loader is attached from {@link MCP_ENTRY_LOADERS} so the
+ * descriptor and static help metadata share one source.
+ */
+export const PLATFORM_REGISTRY: readonly PlatformDescriptor[] =
+  SYNC_TARGET_VALUES.map((id) => {
+    const descriptor = PLATFORM_DESCRIPTORS[id];
+    const mcpEntry = MCP_ENTRY_LOADERS[id];
+    return mcpEntry === undefined ? descriptor : { ...descriptor, mcpEntry };
+  });
 
 /**
  * Look up a platform descriptor by id. Throws with the supported-id list when

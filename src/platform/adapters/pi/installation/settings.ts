@@ -1164,3 +1164,79 @@ export function registerPiExtension(
     entryPath,
   };
 }
+
+/** Result of {@link unregisterPiExtension}. */
+export interface UnregisterPiExtensionResult {
+  /** True when settings.json was rewritten to drop rolebox extension entries. */
+  changed: boolean;
+  /** Number of rolebox extension entries removed. */
+  removed: number;
+  settingsPath: string;
+  /** True when settings.json exists but could not be read/parsed; left untouched. */
+  invalid: boolean;
+}
+
+function isRoleboxExtensionEntryTarget(targetPath: string): boolean {
+  if (isRoleboxExtensionFile(targetPath)) return true;
+  try {
+    if (!statSync(targetPath).isDirectory()) return false;
+    return readPackageManifest(targetPath)?.name === PLUGIN_ID || roleboxDirectoryCandidates(targetPath).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove rolebox extension entries appended by `rolebox sync pi` from the
+ * top-level `extensions` array. Package registrations (`packages`) are
+ * user-managed and preserved; all other keys, entries, modes and strict JSON
+ * semantics match {@link registerPiExtension}. Missing, invalid or unrelated
+ * settings are left untouched, and repeated calls are no-ops.
+ */
+export function unregisterPiExtension(
+  configDir: string,
+  entryPath?: string,
+): UnregisterPiExtensionResult {
+  const state = readPiSettings(configDir);
+  if (state.status === "invalid") {
+    return { changed: false, removed: 0, settingsPath: state.settingsPath, invalid: true };
+  }
+  if (state.status === "missing") {
+    return { changed: false, removed: 0, settingsPath: state.settingsPath, invalid: false };
+  }
+  const extensions = state.settings.extensions;
+  if (!Array.isArray(extensions)) {
+    return { changed: false, removed: 0, settingsPath: state.settingsPath, invalid: false };
+  }
+
+  const kept: unknown[] = [];
+  let removed = 0;
+  for (const raw of extensions) {
+    if (typeof raw !== "string") {
+      kept.push(raw);
+      continue;
+    }
+    const entry = raw.trim();
+    if (entry === "" || isExtensionPatternEntry(entry) || entry.startsWith("builtin:")) {
+      kept.push(raw);
+      continue;
+    }
+    const target = resolveResourcePath(entry, configDir);
+    const matchesEntry =
+      target !== undefined && entryPath !== undefined && samePath(target, entryPath);
+    if (target !== undefined && (matchesEntry || isRoleboxExtensionEntryTarget(target))) {
+      removed++;
+      continue;
+    }
+    kept.push(raw);
+  }
+
+  if (removed === 0) {
+    return { changed: false, removed: 0, settingsPath: state.settingsPath, invalid: false };
+  }
+  const nextSettings: Record<string, unknown> = { ...state.settings };
+  if (kept.length === 0) delete nextSettings.extensions;
+  else nextSettings.extensions = kept;
+  writePiSettingsAtomically(state.settingsPath, nextSettings, state.mode);
+  return { changed: true, removed, settingsPath: state.settingsPath, invalid: false };
+}

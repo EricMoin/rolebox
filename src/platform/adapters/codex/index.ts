@@ -48,12 +48,15 @@ export {
   codexAgentName,
   collectCodexAgentDescriptors,
   renderCodexAgent,
+  removeCodexAgentForRole,
   syncCodexAgents,
 } from "./installation/agents.ts";
 export type {
   CodexAgentDescriptor,
   CodexAgentMappingOptions,
   CodexAgentMappings,
+  RemoveCodexAgentResult,
   SyncCodexAgentsOptions,
   SyncCodexAgentsResult,
 } from "./installation/agents.ts";
+export { cleanupCodexRole } from "./installation/cleanup.ts";

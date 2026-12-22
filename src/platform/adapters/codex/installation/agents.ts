@@ -284,3 +284,59 @@ export function syncCodexAgents(
   if (readOptional(manifestPath) !== manifest) writeFileAtomic(manifestPath, manifest);
   return result;
 }
+
+export interface RemoveCodexAgentResult {
+  /** Whether a managed agent file was removed. */
+  removed: boolean;
+  /** Managed file name preserved because it had local edits, when applicable. */
+  preserved: string | null;
+  agentPath: string;
+  manifestPath: string;
+}
+
+function writeCodexAgentManifest(manifestPath: string, files: ManagedAgentFile[]): void {
+  if (files.length === 0) {
+    try {
+      unlinkSync(manifestPath);
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+    }
+    return;
+  }
+  const manifest = `${JSON.stringify({ version: 1, files: [...files].sort((a, b) => a.name.localeCompare(b.name)) }, null, 2)}\n`;
+  if (readOptional(manifestPath) !== manifest) writeFileAtomic(manifestPath, manifest);
+}
+
+/**
+ * Remove the native agent generated for one role. Only a fingerprinted managed
+ * file is deleted; a locally edited or unmanaged file is preserved (and left
+ * in the manifest). Missing files/manifests and repeated calls are no-ops.
+ */
+export function removeCodexAgentForRole(
+  roleId: string,
+  options: { codexHome: string; projectDir?: string },
+): RemoveCodexAgentResult {
+  const configDir = options.projectDir === undefined
+    ? options.codexHome
+    : join(options.projectDir, ".codex");
+  const agentDir = join(configDir, "agents");
+  const manifestPath = join(configDir, MANIFEST_NAME);
+  const fileName = `${codexAgentName(roleId)}.toml`;
+  const agentPath = join(agentDir, fileName);
+  const previous = readManifest(manifestPath);
+  const prior = previous.find((file) => file.name === fileName);
+  if (prior === undefined) {
+    return { removed: false, preserved: null, agentPath, manifestPath };
+  }
+  const stat = statOptional(agentPath);
+  if (!stat) {
+    writeCodexAgentManifest(manifestPath, previous.filter((file) => file.name !== fileName));
+    return { removed: false, preserved: null, agentPath, manifestPath };
+  }
+  if (!sameManagedFile(agentPath, prior)) {
+    return { removed: false, preserved: fileName, agentPath, manifestPath };
+  }
+  unlinkSync(agentPath);
+  writeCodexAgentManifest(manifestPath, previous.filter((file) => file.name !== fileName));
+  return { removed: true, preserved: null, agentPath, manifestPath };
+}

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import {
   codexAgentName,
   collectCodexAgentDescriptors,
+  removeCodexAgentForRole,
   renderCodexAgent,
   syncCodexAgents,
 } from "../../../../../src/platform/adapters/codex/installation/agents.ts";
@@ -297,5 +298,52 @@ describe("syncCodexAgents", () => {
     }));
     expect(() => syncCodexAgents([role()], { codexHome })).toThrow(/manifest entry/);
     expect(existsSync(join(codexHome, "agents"))).toBe(false);
+  });
+});
+
+describe("removeCodexAgentForRole", () => {
+  it("removes one managed agent and its manifest entry, leaves other roles, and is idempotent", () => {
+    const codexHome = temporaryDirectory();
+    const synced = syncCodexAgents([role("reviewer"), role("builder")], { codexHome });
+    const reviewerPath = join(synced.agentDir, "rolebox--reviewer.toml");
+    const builderPath = join(synced.agentDir, "rolebox--builder.toml");
+
+    const first = removeCodexAgentForRole("reviewer", { codexHome });
+    expect(first).toMatchObject({
+      removed: true,
+      preserved: null,
+      agentPath: reviewerPath,
+      manifestPath: synced.manifestPath,
+    });
+    expect(existsSync(reviewerPath)).toBe(false);
+    expect(existsSync(builderPath)).toBe(true);
+    const manifest = JSON.parse(readFileSync(synced.manifestPath, "utf-8")) as {
+      files: Array<{ name: string }>;
+    };
+    expect(manifest.files.map((file) => file.name)).toEqual(["rolebox--builder.toml"]);
+
+    const second = removeCodexAgentForRole("reviewer", { codexHome });
+    expect(second).toMatchObject({ removed: false, preserved: null });
+    expect(existsSync(builderPath)).toBe(true);
+    expect(JSON.parse(readFileSync(synced.manifestPath, "utf-8"))).toEqual(manifest);
+  });
+
+  it("preserves a locally edited managed agent and keeps it in the manifest", () => {
+    const codexHome = temporaryDirectory();
+    const synced = syncCodexAgents([role("reviewer")], { codexHome });
+    const agentPath = join(synced.agentDir, "rolebox--reviewer.toml");
+    writeFileSync(agentPath, `${readFileSync(agentPath, "utf-8")}# user edit\n`, "utf-8");
+
+    const result = removeCodexAgentForRole("reviewer", { codexHome });
+
+    expect(result).toMatchObject({
+      removed: false,
+      preserved: "rolebox--reviewer.toml",
+    });
+    expect(readFileSync(agentPath, "utf-8")).toContain("# user edit");
+    const manifest = JSON.parse(readFileSync(synced.manifestPath, "utf-8")) as {
+      files: Array<{ name: string }>;
+    };
+    expect(manifest.files.map((file) => file.name)).toEqual(["rolebox--reviewer.toml"]);
   });
 });

@@ -345,3 +345,80 @@ export function syncAntigravityAgents(
 
   return result;
 }
+
+export interface RemoveAntigravityAgentResult {
+  /** Whether a managed agent file was removed. */
+  removed: boolean;
+  /** Managed file name preserved because it had local edits, when applicable. */
+  preserved: string | null;
+  /** Managed agent entries still recorded in the manifest after this removal. */
+  remainingFiles: number;
+  agentPath: string;
+  manifestPath: string;
+}
+
+function writeAntigravityAgentManifest(manifestPath: string, files: ManagedAgentFile[]): void {
+  if (files.length === 0) {
+    try {
+      unlinkSync(manifestPath);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    }
+    return;
+  }
+  const manifest = `${JSON.stringify(
+    { version: 1, files: [...files].sort((a, b) => a.name.localeCompare(b.name)) },
+    null,
+    2,
+  )}\n`;
+  if (!existsSync(manifestPath) || readFileSync(manifestPath, "utf-8") !== manifest) {
+    writeFileAtomic(manifestPath, manifest);
+  }
+}
+
+/**
+ * Remove one role's generated native Antigravity agent. Locally edited or
+ * unmanaged files are preserved, as in sync; missing files/manifests and
+ * repeated calls are no-ops.
+ */
+export function removeAntigravityAgentForRole(
+  roleId: string,
+  options: { configDir: string; projectDir?: string },
+): RemoveAntigravityAgentResult {
+  const baseDir = options.projectDir === undefined
+    ? join(options.configDir, "plugins", PLUGIN_ID)
+    : join(options.projectDir, ".agents");
+  const agentDir = join(baseDir, "agents");
+  const manifestPath = join(baseDir, MANIFEST_NAME);
+  const fileName = `${antigravityAgentName(roleId)}.md`;
+  const agentPath = join(agentDir, fileName);
+  const previous = readManifest(manifestPath);
+  const prior = previous.find((file) => file.name === fileName);
+  if (prior === undefined) {
+    return {
+      removed: false,
+      preserved: null,
+      remainingFiles: previous.length,
+      agentPath,
+      manifestPath,
+    };
+  }
+  if (!pathExists(agentPath)) {
+    const next = previous.filter((file) => file.name !== fileName);
+    writeAntigravityAgentManifest(manifestPath, next);
+    return { removed: false, preserved: null, remainingFiles: next.length, agentPath, manifestPath };
+  }
+  if (!sameManagedFile(agentPath, prior)) {
+    return {
+      removed: false,
+      preserved: fileName,
+      remainingFiles: previous.length,
+      agentPath,
+      manifestPath,
+    };
+  }
+  unlinkSync(agentPath);
+  const next = previous.filter((file) => file.name !== fileName);
+  writeAntigravityAgentManifest(manifestPath, next);
+  return { removed: true, preserved: null, remainingFiles: next.length, agentPath, manifestPath };
+}

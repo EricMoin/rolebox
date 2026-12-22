@@ -2,9 +2,10 @@ import { describe, it, expect, afterEach } from "vitest";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { syncSkillSymlinks } from "../../src/sync/skill-symlinks.ts";
+import { removeRoleSkillSymlinks, syncSkillSymlinks } from "../../src/sync/skill-symlinks.ts";
 import { SkillScope } from "../../src/constants.ts";
 import type { ResolvedRole, ResolvedSkill } from "../../src/types.ts";
+import { createDirSymlink, createFileSymlink } from "../helpers/symlink.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -183,5 +184,81 @@ describe("syncSkillSymlinks cleanup safety", () => {
 
     expect(readdirSync(global)).toEqual([]);
     expect(readFileSync(skill.filePath, "utf-8")).toBe("# Skill");
+  });
+});
+
+describe("removeRoleSkillSymlinks", () => {
+  it("removes managed role links and wrappers while preserving other roles, built-ins and unmanaged entries", () => {
+    const root = tmpDir();
+    const global = join(root, "global-skills");
+    const rolePath = join(root, "role");
+    const dirSkill = makeSkill(root, "dir-skill");
+    const singleFile = join(rolePath, "skills", "single.md");
+    mkdirSync(join(rolePath, "skills"), { recursive: true });
+    writeFileSync(singleFile, "# Single", "utf-8");
+
+    mkdirSync(global, { recursive: true });
+
+    // Managed links that point at or inside the role directory.
+    const dirLink = join(global, "rolebox--dir-skill");
+    createDirSymlink(join(rolePath, "skills", "dir-skill"), dirLink);
+    const singleWrapper = join(global, "rolebox--single");
+    mkdirSync(singleWrapper, { recursive: true });
+    createFileSymlink(singleFile, join(singleWrapper, "SKILL.md"));
+    const directFileLink = join(global, "rolebox--direct-file");
+    createFileSymlink(singleFile, directFileLink);
+    const danglingLink = join(global, "rolebox--dangling");
+    createDirSymlink(join(rolePath, "skills", "removed-skill"), danglingLink);
+
+    // Unrelated links, unmanaged directories/files and wrappers with extra notes.
+    const otherRoleSkill = join(root, "other-role", "skills", "other");
+    mkdirSync(otherRoleSkill, { recursive: true });
+    writeFileSync(join(otherRoleSkill, "SKILL.md"), "# Other", "utf-8");
+    const otherRoleLink = join(global, "rolebox--other");
+    createDirSymlink(otherRoleSkill, otherRoleLink);
+    const builtinSource = join(root, "builtin", "rolebox-config");
+    mkdirSync(builtinSource, { recursive: true });
+    writeFileSync(join(builtinSource, "SKILL.md"), "# Builtin", "utf-8");
+    const builtinLink = join(global, "rolebox--rolebox-config");
+    createDirSymlink(builtinSource, builtinLink);
+    const unmanagedDir = join(global, "rolebox--manual");
+    mkdirSync(unmanagedDir, { recursive: true });
+    writeFileSync(join(unmanagedDir, "SKILL.md"), "hand-written", "utf-8");
+    const unmanagedFile = join(global, "rolebox--notes.md");
+    writeFileSync(unmanagedFile, "personal notes", "utf-8");
+    const guardedWrapper = join(global, "rolebox--guarded");
+    mkdirSync(guardedWrapper, { recursive: true });
+    createFileSymlink(singleFile, join(guardedWrapper, "SKILL.md"));
+    writeFileSync(join(guardedWrapper, "notes.txt"), "keep", "utf-8");
+
+    expect(removeRoleSkillSymlinks(global, rolePath)).toBe(4);
+
+    expect(existsSync(dirLink)).toBe(false);
+    expect(existsSync(singleWrapper)).toBe(false);
+    expect(existsSync(directFileLink)).toBe(false);
+    expect(existsSync(danglingLink)).toBe(false);
+    expect(lstatSync(otherRoleLink).isSymbolicLink()).toBe(true);
+    expect(lstatSync(builtinLink).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(unmanagedDir, "SKILL.md"), "utf-8")).toBe("hand-written");
+    expect(readFileSync(unmanagedFile, "utf-8")).toBe("personal notes");
+    expect(existsSync(join(guardedWrapper, "notes.txt"))).toBe(true);
+    expect(lstatSync(join(guardedWrapper, "SKILL.md")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(dirSkill.filePath, "utf-8")).toBe("# Skill");
+
+    // Repeated cleanup is a no-op.
+    expect(removeRoleSkillSymlinks(global, rolePath)).toBe(0);
+    expect(existsSync(dirLink)).toBe(false);
+    expect(lstatSync(otherRoleLink).isSymbolicLink()).toBe(true);
+  });
+
+  it("treats a missing skills directory as a no-op without warnings", () => {
+    const root = tmpDir();
+    const reports: string[] = [];
+    expect(
+      removeRoleSkillSymlinks(join(root, "missing-skills"), join(root, "role"), (line) => {
+        reports.push(line);
+      }),
+    ).toBe(0);
+    expect(reports).toEqual([]);
   });
 });

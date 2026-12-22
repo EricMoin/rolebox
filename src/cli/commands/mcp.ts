@@ -1,50 +1,51 @@
 import { defineCommand } from "citty";
+import { SyncTarget } from "../../constants.ts";
+import { MCP_TARGET_IDS } from "../../platform/mcp-targets.ts";
+import { PLATFORM_REGISTRY } from "../../platform/registry.ts";
 
 /**
  * rolebox mcp — run the rolebox MCP server on stdio.
  *
  * Defaults to the Codex MCP server for backwards compatibility; pass
  * `--harness antigravity` (or positional `antigravity`) to run the Antigravity
- * MCP server. Entry modules are loaded lazily from module scope so tsc's
- * `rewriteRelativeImportExtensions` rewrites their `.ts` specifiers cleanly.
+ * MCP server. Supported harnesses come from platform descriptors that declare
+ * an `mcpEntry` hook (attached from the shared MCP target map), so adding an
+ * MCP-capable host does not require editing this command's dispatch.
  */
 
-function loadCodexEntry() {
-  return import("../../entries/codex.ts");
-}
-
-function loadAntigravityEntry() {
-  return import("../../entries/antigravity.ts");
+function mcpPlatforms() {
+  return PLATFORM_REGISTRY.filter(
+    (platform): platform is typeof platform & { mcpEntry: NonNullable<typeof platform.mcpEntry> } =>
+      platform.mcpEntry !== undefined,
+  );
 }
 
 export default defineCommand({
   meta: {
     name: "mcp",
-    description: "Run the rolebox MCP server on stdio (codex | antigravity)",
+    description: `Run the rolebox MCP server on stdio (${MCP_TARGET_IDS.join(" | ")})`,
   },
   args: {
     target: {
       type: "positional",
-      description: "Target harness: codex or antigravity (default: codex)",
+      description: `Target harness: ${MCP_TARGET_IDS.join(", ")} (default: ${SyncTarget.Codex})`,
       required: false,
     },
     harness: {
       type: "string",
-      description: "Target harness: codex or antigravity (default: codex)",
+      description: `Target harness: ${MCP_TARGET_IDS.join(", ")} (default: ${SyncTarget.Codex})`,
     },
   },
   async run({ args }) {
-    const selected = (args.harness ?? args.target ?? "codex").trim().toLowerCase();
-    if (selected === "codex") {
-      const { main } = await loadCodexEntry();
-      await main();
-      return;
+    const selected = (args.harness ?? args.target ?? SyncTarget.Codex).trim().toLowerCase();
+    const supported = mcpPlatforms();
+    const platform = supported.find((candidate) => candidate.id === selected);
+    if (platform === undefined) {
+      throw new Error(
+        `Unknown MCP harness: "${selected}". Supported: ${supported.map((candidate) => candidate.id).join(", ")}`,
+      );
     }
-    if (selected === "antigravity") {
-      const { main } = await loadAntigravityEntry();
-      await main();
-      return;
-    }
-    throw new Error(`Unknown MCP harness: "${selected}". Supported: codex, antigravity`);
+    const { main } = await platform.mcpEntry();
+    await main();
   },
 });
