@@ -35,6 +35,47 @@ export function insertMemoryRow(
   );
 }
 
+/**
+ * Normalize an imported ISO timestamp to canonical UTC so stored text ordering
+ * and cleanup cutoffs compare instants rather than timezone-dependent strings.
+ * Unparseable values are preserved for legacy/debug data.
+ */
+function canonicalTimestamp(timestamp: string): string {
+  const parsed = Date.parse(timestamp);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : timestamp;
+}
+
+/**
+ * Insert an imported entry with its original identity, timestamps and access
+ * metadata. Accepted ISO timestamps are normalized to canonical UTC. Used by
+ * administrative restore; normal writes keep generating fresh IDs and timestamps.
+ */
+export function insertImportedMemoryRow(
+  db: DatabaseDriver,
+  source: MemorySource,
+  entry: MemoryEntry,
+): void {
+  db.run(
+    `INSERT INTO ${source.schema}.memories (id, scope, role_id, category, title, content, tags, relevance, created_at, updated_at, accessed_at, access_count, session_id, source_sessions, search_text)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    entry.id,
+    entry.scope,
+    entry.role_id,
+    entry.category,
+    entry.title,
+    entry.content,
+    JSON.stringify(entry.tags ?? []),
+    entry.relevance,
+    canonicalTimestamp(entry.created_at),
+    canonicalTimestamp(entry.updated_at),
+    entry.accessed_at === null ? null : canonicalTimestamp(entry.accessed_at),
+    entry.access_count,
+    entry.session_id,
+    JSON.stringify(entry.source_sessions ?? []),
+    memorySearchText({ title: entry.title, content: entry.content, tags: entry.tags }),
+  );
+}
+
 export interface PreparedMemoryUpdate {
   readonly sql: string;
   readonly params: unknown[];

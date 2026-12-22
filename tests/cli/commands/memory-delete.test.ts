@@ -4,6 +4,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PassThrough } from "node:stream";
 import { MemoryStore } from "../../../src/memory/store.ts";
+import {
+  isolatedCliEnv,
+  runRoleboxCli,
+  runRoleboxCliWithStdinTty,
+} from "../../helpers/cli-process.ts";
 
 // ── Per-suite setup ───────────────────────────────────────────────────────
 
@@ -114,15 +119,69 @@ describe("memory delete", () => {
     }
   });
 
-  it("--yes on non-existent entry prints 'Not found'", async () => {
+  it("--yes on non-existent entry prints 'Memory not found' on stderr and sets exit code 1", async () => {
     const { deleteCommand } = await importDelete();
-    const { stdout } = await captureLogs(() =>
+    const { stdout, stderr } = await captureLogs(() =>
         invoke(deleteCommand, { id: "nonexistent-id", yes: true, _: ["nonexistent-id"] }),
     );
 
-    expect(stdout.some((l) => l.includes("Not found: nonexistent-id"))).toBe(true);
+    expect(process.exitCode).toBe(1);
+    expect(stderr.some((l) => l.includes("Memory not found: nonexistent-id"))).toBe(true);
     // Should NOT say Deleted
     expect(stdout.some((l) => l.includes("Deleted"))).toBe(false);
+  });
+
+  it("does not call process.exit on a missing entry (finally cleanup can run)", async () => {
+    const originalExit = process.exit;
+    const exitCalls: unknown[] = [];
+    process.exit = ((code?: number) => {
+      exitCalls.push(code);
+      throw new Error(`process.exit(${code})`);
+    }) as typeof process.exit;
+    try {
+      const { runDeleteCommand } = await importDelete();
+      const { stderr } = await captureLogs(() =>
+        runDeleteCommand(
+          { id: "missing-cleanup", yes: true },
+          { projectDir: tmpDir },
+        ),
+      );
+      expect(exitCalls).toEqual([]);
+      expect(process.exitCode).toBe(1);
+      expect(stderr.some((l) => l.includes("Memory not found: missing-cleanup"))).toBe(true);
+    } finally {
+      process.exit = originalExit;
+    }
+  });
+
+  it("escapes control characters and redacts credentials in confirmation and not-found messages", async () => {
+    const hostileId = "evil\u001b[31m https://u:p@e.co";
+    const { runDeleteCommand } = await importDelete();
+    const promptCapture = await captureLogs(() =>
+      runDeleteCommand(
+        { id: hostileId, yes: false },
+        { projectDir: tmpDir, isInteractive: () => true, prompt: async () => "n" },
+      ),
+    );
+    const promptOutput = promptCapture.stdout.join("\n");
+    expect(promptOutput).not.toContain("\u001b");
+    expect(promptOutput).not.toContain("u:p@e.co");
+    expect(promptOutput).toContain("evil\\x1B[31m");
+    expect(promptOutput).toContain("***@e.co");
+
+    process.exitCode = 0;
+    const notFound = await captureLogs(() =>
+      runDeleteCommand(
+        { id: hostileId, yes: true },
+        { projectDir: tmpDir },
+      ),
+    );
+    const errOutput = notFound.stderr.join("\n");
+    expect(process.exitCode).toBe(1);
+    expect(errOutput).not.toContain("\u001b");
+    expect(errOutput).not.toContain("u:p@e.co");
+    expect(errOutput).toContain("Memory not found: evil\\x1B[31m");
+    expect(errOutput).toContain("***@e.co");
   });
 
   it("without --yes shows confirmation prompt text and cancels on an empty answer", async () => {
@@ -193,16 +252,24 @@ describe("memory delete", () => {
 
   it("refuses to prompt on a non-TTY stdin", async () => {
     const entryId = await insertEntry();
-    const { runDeleteCommand } = await importDelete();
-    const { stderr } = await captureLogs(() =>
-      runDeleteCommand(
-        { id: entryId, yes: false },
-        { projectDir: tmpDir, isInteractive: () => false, prompt: async () => { throw new Error("must not prompt"); } },
-      ),
-    );
-    expect(stderr.join("\n")).toContain("interactive terminal");
-    expect(process.exitCode).toBe(1);
     process.exitCode = 0;
+    const { runDeleteCommand } = await importDelete();
+    let caught: unknown;
+    try {
+      await captureLogs(() =>
+        runDeleteCommand(
+          { id: entryId, yes: false },
+          { projectDir: tmpDir, isInteractive: () => false, prompt: async () => { throw new Error("must not prompt"); } },
+        ),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).name).toBe("TtyRequiredError");
+    expect((caught as Error).message).toContain("interactive terminal");
+    expect((caught as Error).message).toContain("--yes");
+    expect(process.exitCode).toBe(0);
 
     const store = await MemoryStore.create(tmpDir);
     try {
@@ -220,5 +287,111 @@ describe("memory delete", () => {
     input.end("y\n");
     await expect(pending).resolves.toBe("y");
     expect(output.read()?.toString() ?? "").toContain("confirm: ");
+  });
+});
+
+describe("memory delete through the real CLI process", () => {
+  it("requires --yes on non-TTY stdin and mutates nothing", async () => {
+    const entryId = await insertEntry({ title: "CLI Guard Entry" });
+    const result = runRoleboxCli(["memory", "delete", entryId], {
+      cwd: tmpDir,
+      env: isolatedCliEnv(tmpDir),
+    });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("--yes");
+    expect(result.stderr).toContain("interactive terminal");
+
+    const store = await MemoryStore.create(tmpDir);
+    try {
+      expect(store.read(entryId)).not.toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("--yes deletes an existing entry and fails cleanly for a missing one", async () => {
+    const entryId = await insertEntry({ title: "CLI Delete Entry" });
+    const env = isolatedCliEnv(tmpDir);
+
+    const deleted = runRoleboxCli(["memory", "delete", entryId, "--yes"], {
+      cwd: tmpDir,
+      env,
+    });
+    expect(deleted.exitCode, deleted.stderr).toBe(0);
+    expect(deleted.stdout).toContain(`Deleted: ${entryId}`);
+    expect(deleted.stderr).toBe("");
+
+    const store = await MemoryStore.create(tmpDir);
+    try {
+      expect(store.read(entryId)).toBeNull();
+    } finally {
+      store.close();
+    }
+
+    const missing = runRoleboxCli(["memory", "delete", entryId, "--yes"], {
+      cwd: tmpDir,
+      env,
+    });
+    expect(missing.exitCode).toBe(1);
+    expect(missing.stdout).toBe("");
+    expect(missing.stderr).toContain(`Memory not found: ${entryId}`);
+    expect(missing.stderr).not.toMatch(/\n\s+at /);
+    expect(missing.stderr).not.toContain("[cause]");
+  });
+
+  it("supports the -y alias", async () => {
+    const entryId = await insertEntry({ title: "CLI Alias Entry" });
+    const result = runRoleboxCli(["memory", "delete", entryId, "-y"], {
+      cwd: tmpDir,
+      env: isolatedCliEnv(tmpDir),
+    });
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toContain(`Deleted: ${entryId}`);
+  });
+
+  it("declines the interactive confirmation on a TTY and keeps the entry", async () => {
+    const entryId = await insertEntry({ title: "CLI Interactive Cancel" });
+    const result = await runRoleboxCliWithStdinTty(["memory", "delete", entryId], {
+      cwd: tmpDir,
+      env: isolatedCliEnv(tmpDir),
+      input: "n\n",
+    });
+
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toContain(`Delete memory ${entryId}? (y/N)`);
+    expect(result.stdout).toContain("Cancelled.");
+    expect(result.stdout).not.toContain(`Deleted: ${entryId}`);
+    expect(result.stderr).toBe("");
+
+    const store = await MemoryStore.create(tmpDir);
+    try {
+      expect(store.read(entryId)).not.toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("accepts the interactive confirmation on a TTY and deletes the entry", async () => {
+    const entryId = await insertEntry({ title: "CLI Interactive Confirm" });
+    const result = await runRoleboxCliWithStdinTty(["memory", "delete", entryId], {
+      cwd: tmpDir,
+      env: isolatedCliEnv(tmpDir),
+      input: "y\n",
+    });
+
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toContain(`Delete memory ${entryId}? (y/N)`);
+    expect(result.stdout).not.toContain("Cancelled.");
+    expect(result.stdout).toContain(`Deleted: ${entryId}`);
+    expect(result.stderr).toBe("");
+
+    const store = await MemoryStore.create(tmpDir);
+    try {
+      expect(store.read(entryId)).toBeNull();
+    } finally {
+      store.close();
+    }
   });
 });

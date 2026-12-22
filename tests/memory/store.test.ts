@@ -626,6 +626,131 @@ describe("MemoryStore failure semantics", () => {
     expect((caught as MemoryStoreError).code).toBe("query-failed");
   });
 
+  it("cleans stale project memories while preserving role entries", async () => {
+    const dir = makeTempDir();
+    const oldIso = new Date(Date.now() - 200 * 86_400_000).toISOString();
+    const recentIso = new Date(Date.now() - 86_400_000).toISOString();
+    const cutoffIso = oldIso;
+    const writer = MemoryStore.open(dir);
+    let staleLow: string;
+    let staleHigh: string;
+    let fresh: string;
+    let touched: string;
+    let boundary: string;
+    let roleEntry: string;
+    try {
+      staleLow = writer.write(makeEntry({
+        scope: "workspace",
+        role_id: "shared",
+        title: "Stale low",
+        relevance: "low",
+      }));
+      staleHigh = writer.write(makeEntry({
+        scope: "workspace_role",
+        role_id: "test-role",
+        title: "Stale high",
+        relevance: "high",
+      }));
+      fresh = writer.write(makeEntry({
+        scope: "workspace",
+        role_id: "shared",
+        title: "Fresh",
+        relevance: "low",
+      }));
+      touched = writer.write(makeEntry({
+        scope: "workspace",
+        role_id: "shared",
+        title: "Touched",
+        relevance: "low",
+      }));
+      boundary = writer.write(makeEntry({
+        scope: "workspace",
+        role_id: "shared",
+        title: "At cutoff",
+        relevance: "low",
+      }));
+      roleEntry = writer.write(makeEntry({
+        scope: "role",
+        title: "Role memory",
+        relevance: "low",
+      }));
+    } finally {
+      writer.close();
+    }
+
+    const raw = createDatabaseSync(memoryDbPath(dir));
+    try {
+      raw.run("UPDATE memories SET accessed_at = ?, access_count = 0 WHERE id = ?", recentIso, fresh);
+      raw.run("UPDATE memories SET accessed_at = ?, access_count = 3 WHERE id = ?", oldIso, touched);
+      raw.run("UPDATE memories SET accessed_at = ?, access_count = 0 WHERE id = ?", cutoffIso, boundary);
+    } finally {
+      raw.close();
+    }
+
+    const store = MemoryStore.open(dir);
+    try {
+      const preview = store.cleanupStaleMemories({ cutoffIso, minRelevance: "low", dryRun: true });
+      expect(preview.deleted).toBe(0);
+      expect(preview.candidates.map((entry) => entry.id).sort()).toEqual([staleHigh, staleLow].sort());
+      expect(store.read(staleLow, "")).not.toBeNull();
+      expect(store.read(staleHigh, "test-role")).not.toBeNull();
+
+      const highOnly = store.cleanupStaleMemories({ cutoffIso, minRelevance: "high", dryRun: true });
+      expect(highOnly.candidates.map((entry) => entry.id)).toEqual([staleHigh]);
+      expect(highOnly.candidates[0]).toMatchObject({
+        id: staleHigh,
+        title: "Stale high",
+        relevance: "high",
+        accessed_at: null,
+      });
+
+      const deletedHigh = store.cleanupStaleMemories({ cutoffIso, minRelevance: "high" });
+      expect(deletedHigh.deleted).toBe(1);
+      expect(store.read(staleHigh, "test-role")).toBeNull();
+      expect(store.read(staleLow, "")).not.toBeNull();
+
+      const deletedLow = store.cleanupStaleMemories({ cutoffIso, minRelevance: "low" });
+      expect(deletedLow.candidates.map((entry) => entry.id)).toEqual([staleLow]);
+      expect(deletedLow.deleted).toBe(1);
+      expect(store.read(staleLow, "")).toBeNull();
+      expect(store.read(fresh, "")).not.toBeNull();
+      expect(store.read(touched, "")).not.toBeNull();
+      expect(store.read(boundary, "")).not.toBeNull();
+      expect(store.read(roleEntry)).not.toBeNull();
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an unknown minimum relevance without deleting anything", () => {
+    const dir = makeTempDir();
+    const store = MemoryStore.open(dir);
+    try {
+      const id = store.write(makeEntry({
+        scope: "workspace",
+        role_id: "shared",
+        title: "Keep me",
+        relevance: "low",
+      }));
+      let caught: unknown;
+      try {
+        store.cleanupStaleMemories({
+          cutoffIso: new Date(Date.now() + 86_400_000).toISOString(),
+          minRelevance: "urgent",
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(MemoryStoreError);
+      expect((caught as MemoryStoreError).code).toBe("invalid-argument");
+      expect(store.read(id, "")).not.toBeNull();
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     "reads from a read-only checkout without attempting schema or WAL writes",
     async () => {
@@ -679,4 +804,121 @@ describe("MemoryStore failure semantics", () => {
       }
     },
   );
+});
+
+describe("MemoryStore administrative writes", () => {
+  it("refuses to change immutable scope or role identity during update", () => {
+    const dir = makeTempDir();
+    const store = MemoryStore.open(dir);
+    try {
+      const id = store.write(makeEntry({
+        scope: "workspace_role",
+        role_id: "reviewer",
+        title: "Immutable identity",
+      }));
+      const before = store.read(id);
+      expect(store.update(id, { scope: "workspace" })).toBe(false);
+      expect(store.update(id, { role_id: "other-role" })).toBe(false);
+      expect(store.update(id, { scope: "role", role_id: "other-role", title: "Changed" })).toBe(false);
+      expect(store.read(id)).toEqual(before);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("restores full exported metadata on import and rejects duplicates and invalid identities", () => {
+    const dir = makeTempDir();
+    const store = MemoryStore.open(dir);
+    const entry: MemoryEntry = {
+      id: "imported-entry",
+      scope: "workspace_role",
+      role_id: "reviewer",
+      category: "decision",
+      title: "Imported title",
+      content: "Imported searchable body",
+      tags: ["alpha", "beta"],
+      relevance: "high",
+      created_at: "2024-01-01T00:00:00.000Z",
+      updated_at: "2024-02-01T00:00:00.000Z",
+      accessed_at: "2024-03-01T00:00:00.000Z",
+      access_count: 7,
+      session_id: "sess-imported",
+      source_sessions: ["src-1", "src-2"],
+    };
+    try {
+      store.importEntry(entry);
+      expect(store.read(entry.id)).toEqual(entry);
+      expect(store.search({ query: "Imported" }).map((item) => item.id)).toContain(entry.id);
+
+      let duplicate: unknown;
+      try {
+        store.importEntry({ ...entry, title: "Different title", content: "Different content" });
+      } catch (error) {
+        duplicate = error;
+      }
+      expect(duplicate).toBeInstanceOf(MemoryStoreError);
+      expect((duplicate as MemoryStoreError).code).toBe("invalid-argument");
+      expect(store.read(entry.id)).toEqual(entry);
+
+      expect(() => store.importEntry({ ...entry, id: "bad-scope", scope: "global" })).toThrow("Unknown memory scope");
+      expect(() => store.importEntry({ ...entry, id: "" })).toThrow("requires a non-empty id");
+      expect(store.list().map((item) => item.id)).toEqual([entry.id]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes imported offset timestamps to canonical UTC and orders by instant", () => {
+    const dir = makeTempDir();
+    const store = MemoryStore.open(dir);
+    const earlier: MemoryEntry = {
+      id: "import-earlier",
+      scope: "workspace",
+      role_id: "shared",
+      category: "note",
+      title: "Earlier instant",
+      content: "Earlier content",
+      tags: [],
+      relevance: "medium",
+      created_at: "2026-03-05T01:00:00+02:00",
+      updated_at: "2026-03-05T01:00:00+02:00",
+      accessed_at: "2026-03-05T13:00:00+14:00",
+      access_count: 0,
+      session_id: null,
+      source_sessions: [],
+    };
+    const later: MemoryEntry = {
+      ...earlier,
+      id: "import-later",
+      title: "Later instant",
+      content: "Later content",
+      created_at: "2026-03-05T00:30:00Z",
+      updated_at: "2026-03-05T00:30:00Z",
+      accessed_at: "2026-03-05T00:30:00Z",
+    };
+    try {
+      store.importEntry(earlier);
+      store.importEntry(later);
+
+      expect(store.read(earlier.id)).toEqual({
+        ...earlier,
+        created_at: "2026-03-04T23:00:00.000Z",
+        updated_at: "2026-03-04T23:00:00.000Z",
+        accessed_at: "2026-03-04T23:00:00.000Z",
+      });
+      expect(store.read(later.id)).toEqual({
+        ...later,
+        created_at: "2026-03-05T00:30:00.000Z",
+        updated_at: "2026-03-05T00:30:00.000Z",
+        accessed_at: "2026-03-05T00:30:00.000Z",
+      });
+      expect(store.list().map((item) => item.id)).toEqual([later.id, earlier.id]);
+      expect(store.list({ sort: "accessed" }).map((item) => item.id)).toEqual([later.id, earlier.id]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

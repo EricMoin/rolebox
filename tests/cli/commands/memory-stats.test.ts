@@ -210,3 +210,18 @@ describe("memory stats", () => {
     expect(output).toContain("(uncategorized)");
   });
 });
+
+describe("memory stats display safety", () => {
+  it("escapes control characters in category and scope labels", async () => {
+    await insertEntry({ category: "cat\u001b[31m" });
+
+    const { statsCommand } = await importStats();
+    const { stdout } = await captureLogs(() =>
+      invoke(statsCommand, {}),
+    );
+    const output = stdout.join("\n");
+
+    expect(output).not.toContain("cat\u001b[31m");
+    expect(output).toContain("cat\\x1B[31m");
+  });
+});

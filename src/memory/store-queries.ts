@@ -110,6 +110,37 @@ export function buildListQuery(
   };
 }
 
+/** One stale workspace-scoped memory selected for cleanup. */
+export interface StaleMemoryCandidate {
+  id: string;
+  title: string;
+  category: string;
+  relevance: string;
+  accessed_at: string | null;
+}
+
+/**
+ * Build the stale-cleanup selection query for one attached project source.
+ * Only the source's own workspace scopes are queried, so role-scoped entries
+ * sharing the same database are never candidates.
+ */
+export function buildStaleMemoryQuery(
+  source: MemorySource,
+  cutoffIso: string,
+): { sql: string; params: unknown[] } {
+  const sql = `SELECT id, title, category, relevance, accessed_at
+    FROM ${source.schema}.memories
+    WHERE scope IN ${source.scopes}
+      AND access_count = 0
+      AND (accessed_at IS NULL OR accessed_at < ?)`;
+  return { sql, params: [cutoffIso] };
+}
+
+/** Build the scope-guarded delete statement for one stale-cleanup candidate. */
+export function buildStaleMemoryDelete(source: MemorySource): string {
+  return `DELETE FROM ${source.schema}.memories WHERE id = ? AND scope IN ${source.scopes}`;
+}
+
 export function memoryRowsSql(sources: readonly MemorySource[]): string {
   return sources.map(source => `SELECT * FROM ${source.schema}.memories WHERE scope IN ${source.scopes}`).join(" UNION ALL ");
 }
@@ -130,7 +161,7 @@ export function toCountRecord(
  * Return the relevance levels that satisfy a given minimum relevance filter.
  * "high" → ["high"]; "medium" → ["high", "medium"]; "low" → ["high", "medium", "low"].
  */
-function relevanceLevels(minRelevance: string): string[] {
+export function relevanceLevels(minRelevance: string): string[] {
   const order = ["high", "medium", "low"];
   const idx = order.indexOf(minRelevance);
   if (idx === -1) return [];

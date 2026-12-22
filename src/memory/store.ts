@@ -10,15 +10,36 @@ import { memoryEntryFromRow, parseJsonArray } from "./rows.ts";
 import { MemoryStoreConnection, type SourceLocation } from "./store-connection.ts";
 import {
   buildListQuery,
+  buildStaleMemoryDelete,
+  buildStaleMemoryQuery,
   memoryRowsSql,
   prepareListQuery,
+  relevanceLevels,
   toCountRecord,
   type MemoryListOptions,
+  type StaleMemoryCandidate,
 } from "./store-queries.ts";
-import { buildUpdateMemoryStatement, insertMemoryRow } from "./store-writes.ts";
+import { buildUpdateMemoryStatement, insertImportedMemoryRow, insertMemoryRow } from "./store-writes.ts";
 
-export type { MemoryListOptions } from "./store-queries.ts";
+export type { MemoryListOptions, StaleMemoryCandidate } from "./store-queries.ts";
 export type { MemorySearchOptions } from "./search.ts";
+
+/** Options for {@link MemoryStore.cleanupStaleMemories}. */
+export interface StaleMemoryCleanupOptions {
+  /** ISO cutoff: entries with no access before this instant are stale. */
+  readonly cutoffIso: string;
+  /** Minimum relevance to keep; defaults to "low" (all levels). */
+  readonly minRelevance?: string;
+  /** Select candidates without deleting them. */
+  readonly dryRun?: boolean;
+}
+
+/** Result of a stale-memory cleanup pass. */
+export interface StaleMemoryCleanupResult {
+  readonly candidates: StaleMemoryCandidate[];
+  /** Number of entries actually deleted (0 for a dry run). */
+  readonly deleted: number;
+}
 
 const log = createSubLogger("memory:store");
 
@@ -95,6 +116,42 @@ export class MemoryStore {
       throw wrapMemoryFailure("write", "write-failed", "Failed to write memory entry", error);
     }
     return id;
+  }
+
+  /**
+   * Restore a previously exported entry with its original identity, timestamps
+   * and access metadata. Accepted ISO timestamps are normalized to canonical
+   * UTC so list/export ordering and cleanup cutoffs compare instants. Normal
+   * writes keep generating fresh IDs; this separate operation exists for
+   * administrative export/import round trips. Fails when an entry with the
+   * same ID already exists.
+   */
+  importEntry(entry: MemoryEntry): void {
+    if (!MEMORY_SCOPES.some(scope => scope === entry.scope)) {
+      throw new MemoryStoreError(`Unknown memory scope: ${entry.scope}`, {
+        code: "invalid-argument",
+        operation: "import",
+      });
+    }
+    if (typeof entry.id !== "string" || entry.id.length === 0) {
+      throw new MemoryStoreError("Imported memory entry requires a non-empty id", {
+        code: "invalid-argument",
+        operation: "import",
+      });
+    }
+    if (this.read(entry.id)) {
+      throw new MemoryStoreError(`Memory entry already exists: ${entry.id}`, {
+        code: "invalid-argument",
+        operation: "import",
+      });
+    }
+    const source = this.source(entry.scope === "role" ? "roles" : "project", true)!;
+    this.assertWritable(source, "import");
+    try {
+      insertImportedMemoryRow(this.connection.database, source, entry);
+    } catch (error) {
+      throw wrapMemoryFailure("import", "write-failed", "Failed to import memory entry", error);
+    }
   }
 
   /**
@@ -240,6 +297,55 @@ export class MemoryStore {
       }, "immediate")();
     } catch (error) {
       throw wrapMemoryFailure("touch", "write-failed", "Failed to update memory access metadata", error);
+    }
+  }
+
+  // ── Cleanup ─────────────────────────────────────────────────────────────
+
+  /**
+   * Find stale entries in the project's workspace scopes (`workspace`,
+   * `workspace_role`) and, unless `dryRun` is set, delete them in one
+   * transaction. Role-scoped entries in a shared database are never touched.
+   */
+  cleanupStaleMemories(options: StaleMemoryCleanupOptions): StaleMemoryCleanupResult {
+    const source = this.source("project", false);
+    if (!source) return { candidates: [], deleted: 0 };
+
+    let candidates: StaleMemoryCandidate[];
+    try {
+      const minRelevance = options.minRelevance ?? "low";
+      const allowedLevels = relevanceLevels(minRelevance);
+      if (allowedLevels.length === 0) {
+        throw new MemoryStoreError(`Unknown minimum relevance: ${minRelevance}`, {
+          code: "invalid-argument",
+          operation: "clean",
+        });
+      }
+      const query = buildStaleMemoryQuery(source, options.cutoffIso);
+      const rows = this.connection.database.query(query.sql).all(...query.params) as StaleMemoryCandidate[];
+      candidates = rows.filter((entry) => allowedLevels.includes(entry.relevance));
+    } catch (error) {
+      log.warn("memory stale cleanup query failed", { error: String(error) });
+      throw wrapMemoryFailure("clean", "query-failed", "Memory cleanup query failed", error);
+    }
+
+    if (options.dryRun === true || candidates.length === 0) {
+      return { candidates, deleted: 0 };
+    }
+
+    try {
+      this.assertWritable(source, "clean");
+      const deleteSql = buildStaleMemoryDelete(source);
+      const deleted = this.connection.database.transaction(() => {
+        for (const candidate of candidates) {
+          this.connection.database.run(deleteSql, candidate.id);
+        }
+        return candidates.length;
+      }, "immediate")();
+      return { candidates, deleted };
+    } catch (error) {
+      log.warn("memory stale cleanup delete failed", { error: String(error) });
+      throw wrapMemoryFailure("clean", "write-failed", "Failed to clean stale memory entries", error);
     }
   }
 

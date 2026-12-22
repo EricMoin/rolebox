@@ -6,6 +6,11 @@ import { tmpdir } from "node:os";
 import { createDatabaseSync, type DatabaseDriver } from "../../../src/memory/db-driver.ts";
 import { memoryDbPath } from "../../../src/utils/state-paths.ts";
 import { ensureMemorySchema } from "../../../src/memory/schema.ts";
+import {
+  isolatedCliEnv,
+  runRoleboxCli,
+  runRoleboxCliWithStdinTty,
+} from "../../helpers/cli-process.ts";
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -27,8 +32,6 @@ interface EntryOverrides {
 let tmpDir: string;
 let origCwd: typeof process.cwd;
 let origExit: typeof process.exit;
-/** Captured exit code set by the mocked process.exit */
-let exitCode: number | undefined;
 
 /** Create/open the test DB with schema, at the temp dir's memory.db path. */
 function openDb(): DatabaseDriver {
@@ -74,15 +77,7 @@ beforeEach(() => {
   origCwd = process.cwd;
   process.cwd = (() => tmpDir) as typeof process.cwd;
   origExit = process.exit;
-  exitCode = undefined;
-
-  // Mock process.exit: capture the code and throw to halt execution
-  process.exit = ((code?: number) => {
-    exitCode = code ?? 0;
-    const err = new Error(`process.exit(${code})`);
-    (err as any).__exitSignal = true;
-    throw err;
-  }) as typeof process.exit;
+  process.exitCode = 0;
 });
 
 afterEach(() => {
@@ -172,50 +167,26 @@ describe("memory clean", () => {
 
   describe("validation", () => {
     it("rejects non-numeric --max-age-days", async () => {
-      const { stderr } = await captureLogs(async () => {
-        try {
-          await invokeClean({ "max-age-days": "abc" });
-        } catch {
-          /* expected — process.exit throws */
-        }
-      });
-      expect(exitCode).toBe(1);
+      const { stderr } = await captureLogs(() => invokeClean({ "max-age-days": "abc" }));
+      expect(process.exitCode).toBe(1);
       expect(stderr[0]).toContain("must be a positive number");
     });
 
     it("rejects negative --max-age-days", async () => {
-      const { stderr } = await captureLogs(async () => {
-        try {
-          await invokeClean({ "max-age-days": "-1" });
-        } catch {
-          /* expected */
-        }
-      });
-      expect(exitCode).toBe(1);
+      const { stderr } = await captureLogs(() => invokeClean({ "max-age-days": "-1" }));
+      expect(process.exitCode).toBe(1);
       expect(stderr[0]).toContain("must be a positive number");
     });
 
     it("rejects zero --max-age-days", async () => {
-      const { stderr } = await captureLogs(async () => {
-        try {
-          await invokeClean({ "max-age-days": "0" });
-        } catch {
-          /* expected */
-        }
-      });
-      expect(exitCode).toBe(1);
+      const { stderr } = await captureLogs(() => invokeClean({ "max-age-days": "0" }));
+      expect(process.exitCode).toBe(1);
       expect(stderr[0]).toContain("must be a positive number");
     });
 
     it("rejects invalid --min-relevance", async () => {
-      const { stderr } = await captureLogs(async () => {
-        try {
-          await invokeClean({ "min-relevance": "invalid" });
-        } catch {
-          /* expected */
-        }
-      });
-      expect(exitCode).toBe(1);
+      const { stderr } = await captureLogs(() => invokeClean({ "min-relevance": "invalid" }));
+      expect(process.exitCode).toBe(1);
       expect(stderr[0]).toContain("must be one of");
     });
   });
@@ -266,6 +237,46 @@ describe("memory clean", () => {
 
       // Entries still exist after dry-run
       expect(countRows()).toBe(3);
+    });
+
+    it("--dry-run previews even when --yes is also passed", async () => {
+      const db = openDb();
+      insertEntry(db, {
+        id: "stale_dry",
+        title: "Dry Run Wins",
+        accessed_at: OLD_ISO,
+        access_count: 0,
+      });
+      db.close();
+
+      const { stdout } = await captureLogs(() =>
+        invokeClean({ yes: true, "dry-run": true }),
+      );
+
+      expect(process.exitCode).toBe(0);
+      expect(stdout.join("\n")).toContain("dry-run");
+      expect(countRows()).toBe(1);
+      expect(allTitles()).toEqual(["Dry Run Wins"]);
+    });
+
+    it("escapes control characters and redacts credentials in candidate rows", async () => {
+      const db = openDb();
+      insertEntry(db, {
+        id: "stale_evil",
+        title: "Bad\u001b[31m https://u:p@e.co",
+        accessed_at: OLD_ISO,
+        access_count: 0,
+      });
+      db.close();
+
+      const { stdout } = await captureLogs(() => invokeClean({}));
+      const output = stdout.join("\n");
+      expect(output).not.toContain("Bad\u001b[31m");
+      expect(output).not.toContain("EXAMPLE_USER");
+      expect(output).not.toContain("EXAMPLE_SECRET");
+      expect(output).toContain("Bad\\x1B[31m");
+      expect(output).toContain("***@e.co");
+      expect(countRows()).toBe(1);
     });
   });
 
@@ -384,5 +395,104 @@ describe("memory clean", () => {
       expect(countRows()).toBe(2);
       expect(allTitles()).toEqual(["Low Relevance", "Medium Relevance"]);
     });
+  });
+});
+
+// ── Real CLI process (citty argsDef + dispatch) ───────────────────────────
+
+describe("memory clean through the real CLI process", () => {
+  function seedStaleAndFresh(): void {
+    const db = openDb();
+    insertEntry(db, {
+      id: "cli_stale_1",
+      title: "CLI Stale One",
+      accessed_at: OLD_ISO,
+      access_count: 0,
+      relevance: "low",
+    });
+    insertEntry(db, {
+      id: "cli_stale_2",
+      title: "CLI Stale Two",
+      accessed_at: OLD_ISO,
+      access_count: 0,
+      relevance: "low",
+    });
+    insertEntry(db, {
+      id: "cli_fresh",
+      title: "CLI Fresh",
+      accessed_at: RECENT_ISO,
+      access_count: 0,
+      relevance: "low",
+    });
+    db.close();
+  }
+
+  it("`memory clean --dry-run` previews candidates without deleting", () => {
+    seedStaleAndFresh();
+
+    const run = runRoleboxCli(["memory", "clean", "--dry-run"], {
+      cwd: tmpDir,
+      env: isolatedCliEnv(tmpDir),
+    });
+
+    expect(run.exitCode, run.stderr).toBe(0);
+    expect(run.stdout).toContain("Found 2 candidate(s) for cleanup (dry-run)");
+    expect(run.stdout).toContain("CLI Stale One");
+    expect(run.stdout).toContain("CLI Stale Two");
+    expect(run.stdout).not.toContain("Deleted");
+    expect(run.stderr).toBe("");
+    expect(countRows()).toBe(3);
+    expect(allTitles()).toEqual(["CLI Fresh", "CLI Stale One", "CLI Stale Two"]);
+  });
+
+  it("previews without mutating when --yes is absent on non-TTY stdin", () => {
+    seedStaleAndFresh();
+
+    const run = runRoleboxCli(["memory", "clean"], {
+      cwd: tmpDir,
+      env: isolatedCliEnv(tmpDir),
+    });
+
+    expect(run.exitCode, run.stderr).toBe(0);
+    expect(run.stdout).toContain("Found 2 candidate(s) for cleanup (dry-run)");
+    expect(run.stdout).toContain("--yes");
+    expect(run.stdout).not.toContain("Deleted");
+    expect(run.stderr).toBe("");
+    expect(countRows()).toBe(3);
+    expect(allTitles()).toEqual(["CLI Fresh", "CLI Stale One", "CLI Stale Two"]);
+  });
+
+  it("previews without prompting even when stdin is a TTY and --yes is absent", async () => {
+    seedStaleAndFresh();
+
+    const run = await runRoleboxCliWithStdinTty(["memory", "clean"], {
+      cwd: tmpDir,
+      env: isolatedCliEnv(tmpDir),
+      input: "",
+    });
+
+    expect(run.exitCode, run.stderr).toBe(0);
+    expect(run.stdout).toContain("Found 2 candidate(s) for cleanup (dry-run)");
+    expect(run.stdout).toContain("--yes");
+    expect(run.stdout).not.toContain("Delete memory");
+    expect(run.stdout).not.toContain("Deleted");
+    expect(run.stderr).toBe("");
+    expect(countRows()).toBe(3);
+    expect(allTitles()).toEqual(["CLI Fresh", "CLI Stale One", "CLI Stale Two"]);
+  });
+
+  it.each(["--yes", "-y"])("deletes stale entries with %s", (flag) => {
+    seedStaleAndFresh();
+
+    const run = runRoleboxCli(["memory", "clean", flag], {
+      cwd: tmpDir,
+      env: isolatedCliEnv(tmpDir),
+    });
+
+    expect(run.exitCode, run.stderr).toBe(0);
+    expect(run.stdout).toContain("Deleted 2 stale memory entries.");
+    expect(run.stderr).toBe("");
+    expect(countRows()).toBe(1);
+    expect(allTitles()).toEqual(["CLI Fresh"]);
   });
 });

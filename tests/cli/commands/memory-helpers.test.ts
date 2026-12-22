@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { resolveProjectRoot, truncate, relevanceLevels } from "../../../src/cli/commands/memory/memory-helpers.ts";
+import { resolveProjectRoot, truncate } from "../../../src/cli/commands/memory/memory-helpers.ts";
 import { normalizeWorkspaceDir } from "../../../src/utils/state-paths.ts";
 
 let tmpDir: string;
@@ -95,40 +95,5 @@ describe("truncate", () => {
     const result = truncate("abcdef", 4);
     expect(result).toBe("abc\u2026");
     expect(result.length).toBe(4);
-  });
-});
-
-describe("relevanceLevels", () => {
-  it("returns ['high'] (most restrictive) for min='high'", () => {
-    expect(relevanceLevels("high")).toEqual(["high"]);
-  });
-
-  it("returns ['high', 'medium'] for min='medium'", () => {
-    expect(relevanceLevels("medium")).toEqual(["high", "medium"]);
-  });
-
-  it("returns ['high', 'medium', 'low'] (all) for min='low'", () => {
-    expect(relevanceLevels("low")).toEqual(["high", "medium", "low"]);
-  });
-
-  it("falls back to all levels for unrecognized minRelevance", () => {
-    expect(relevanceLevels("invalid")).toEqual(["high", "medium", "low"]);
-  });
-
-  it("falls back to all levels for empty string", () => {
-    expect(relevanceLevels("")).toEqual(["high", "medium", "low"]);
-  });
-
-  it("preserves the canonical order in the filtered result", () => {
-    const result = relevanceLevels("low");
-    expect(result).toEqual(["high", "medium", "low"]);
-  });
-
-  it("returns a new array each call (no mutation leak)", () => {
-    const a = relevanceLevels("medium");
-    const b = relevanceLevels("medium");
-    expect(a).toEqual(b);
-    a.push("extra");
-    expect(b).not.toContain("extra");
   });
 });

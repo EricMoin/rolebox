@@ -7,7 +7,10 @@
 import { defineCommand } from "citty";
 import { MemoryStore } from "../../../memory/store.ts";
 import { bold, dim } from "../../format.ts";
-import { resolveProjectRoot } from "./memory-helpers.ts";
+import { escapeForDisplay, escapeMultilineForDisplay } from "../../display-safety.ts";
+import { reportFailureLine } from "../../support/errors.ts";
+import { writeJson, writeStdoutLine } from "../../support/output.ts";
+import { MEMORY_JSON_ARG, resolveProjectRoot } from "./memory-helpers.ts";
 
 export const showCommand = defineCommand({
   meta: {
@@ -20,6 +23,7 @@ export const showCommand = defineCommand({
       description: "Memory entry ID",
       required: true,
     },
+    json: MEMORY_JSON_ARG,
   },
   async run({ args }) {
     const projectDir = resolveProjectRoot(process.cwd());
@@ -27,34 +31,39 @@ export const showCommand = defineCommand({
     try {
       const entry = store.read(args.id);
       if (!entry) {
-        console.error(`Memory not found: ${args.id}`);
-        process.exit(1);
+        reportFailureLine(`Memory not found: ${escapeForDisplay(args.id)}`, { prefix: false });
+        return;
       }
 
-      console.log("");
-      console.log(`  ${bold(entry.title)}`);
-      console.log(dim("  " + "\u2500".repeat(50)));
-      console.log(`  ${dim("ID:".padEnd(14))} ${entry.id}`);
-      console.log(`  ${dim("Scope:".padEnd(14))} ${entry.scope}`);
-      if (entry.role_id) console.log(`  ${dim("Role:".padEnd(14))} ${entry.role_id}`);
-      if (entry.category) console.log(`  ${dim("Category:".padEnd(14))} ${entry.category}`);
-      console.log(`  ${dim("Relevance:".padEnd(14))} ${entry.relevance}`);
-      console.log(`  ${dim("Created:".padEnd(14))} ${entry.created_at}`);
-      console.log(`  ${dim("Updated:".padEnd(14))} ${entry.updated_at}`);
-      console.log(`  ${dim("Accessed:".padEnd(14))} ${entry.accessed_at ?? "never"}`);
-      console.log(`  ${dim("Access count:".padEnd(14))} ${entry.access_count}`);
+      if (args.json === true) {
+        writeJson(entry, 2);
+        return;
+      }
+
+      writeStdoutLine("");
+      writeStdoutLine(`  ${bold(escapeForDisplay(entry.title))}`);
+      writeStdoutLine(dim("  " + "\u2500".repeat(50)));
+      writeStdoutLine(`  ${dim("ID:".padEnd(14))} ${escapeForDisplay(entry.id)}`);
+      writeStdoutLine(`  ${dim("Scope:".padEnd(14))} ${escapeForDisplay(entry.scope)}`);
+      if (entry.role_id) writeStdoutLine(`  ${dim("Role:".padEnd(14))} ${escapeForDisplay(entry.role_id)}`);
+      if (entry.category) writeStdoutLine(`  ${dim("Category:".padEnd(14))} ${escapeForDisplay(entry.category)}`);
+      writeStdoutLine(`  ${dim("Relevance:".padEnd(14))} ${escapeForDisplay(entry.relevance)}`);
+      writeStdoutLine(`  ${dim("Created:".padEnd(14))} ${escapeForDisplay(entry.created_at)}`);
+      writeStdoutLine(`  ${dim("Updated:".padEnd(14))} ${escapeForDisplay(entry.updated_at)}`);
+      writeStdoutLine(`  ${dim("Accessed:".padEnd(14))} ${escapeForDisplay(entry.accessed_at ?? "never")}`);
+      writeStdoutLine(`  ${dim("Access count:".padEnd(14))} ${entry.access_count}`);
       if (entry.tags && entry.tags.length > 0) {
-        console.log(`  ${dim("Tags:".padEnd(14))} ${entry.tags.join(", ")}`);
+        writeStdoutLine(`  ${dim("Tags:".padEnd(14))} ${entry.tags.map(escapeForDisplay).join(", ")}`);
       }
-      if (entry.session_id) console.log(`  ${dim("Session:".padEnd(14))} ${entry.session_id}`);
+      if (entry.session_id) writeStdoutLine(`  ${dim("Session:".padEnd(14))} ${escapeForDisplay(entry.session_id)}`);
       if (entry.source_sessions && entry.source_sessions.length > 0) {
-        console.log(`  ${dim("Source sessions:".padEnd(14))} ${entry.source_sessions.join(", ")}`);
+        writeStdoutLine(`  ${dim("Source sessions:".padEnd(14))} ${entry.source_sessions.map(escapeForDisplay).join(", ")}`);
       }
-      console.log("");
-      console.log(`  ${bold("Content")}`);
-      console.log(dim("  " + "\u2500".repeat(50)));
-      console.log(`  ${entry.content}`);
-      console.log("");
+      writeStdoutLine("");
+      writeStdoutLine(`  ${bold("Content")}`);
+      writeStdoutLine(dim("  " + "\u2500".repeat(50)));
+      writeStdoutLine(`  ${escapeMultilineForDisplay(entry.content)}`);
+      writeStdoutLine("");
     } finally {
       store.close();
     }

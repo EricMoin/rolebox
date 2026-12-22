@@ -120,31 +120,90 @@ describe("memory show", () => {
     expect(output).toContain("Access count");
   });
 
-  it("shows 'Memory not found' on stderr and exits with code 1 for unknown ID", async () => {
-    // Mock process.exit to throw so we can catch it
-    process.exit = ((code?: number) => {
-      throw new Error(`process.exit(${code})`);
-    }) as typeof process.exit;
-
+  it("shows 'Memory not found' on stderr and sets exit code 1 for unknown ID", async () => {
     const { showCommand } = await importShow();
     const { stdout, stderr } = await captureLogs(async () => {
-      await expect(invoke(showCommand, { id: "nonexistent-id", _: ["nonexistent-id"] })).rejects.toThrow("process.exit(1)");
+      await invoke(showCommand, { id: "nonexistent-id", _: ["nonexistent-id"] });
     });
 
+    expect(process.exitCode).toBe(1);
     expect(stderr.some((l) => l.includes("Memory not found: nonexistent-id"))).toBe(true);
     expect(stdout.length).toBe(0);
   });
 
-  it("exits with code 1 when store is empty and any ID is queried", async () => {
+  it("does not call process.exit for a missing entry", async () => {
+    const originalExit = process.exit;
+    const exitCalls: unknown[] = [];
     process.exit = ((code?: number) => {
+      exitCalls.push(code);
       throw new Error(`process.exit(${code})`);
     }) as typeof process.exit;
 
+    try {
+      const { showCommand } = await importShow();
+      const { stderr } = await captureLogs(async () => {
+        await invoke(showCommand, { id: "nonexistent-id", _: ["nonexistent-id"] });
+      });
+      expect(exitCalls).toEqual([]);
+      expect(process.exitCode).toBe(1);
+      expect(stderr.some((l) => l.includes("Memory not found: nonexistent-id"))).toBe(true);
+    } finally {
+      process.exit = originalExit;
+    }
+  });
+
+  it("sets exit code 1 when store is empty and any ID is queried", async () => {
     const { showCommand } = await importShow();
     const { stderr } = await captureLogs(async () => {
-      await expect(invoke(showCommand, { id: "any-id", _: ["any-id"] })).rejects.toThrow("process.exit(1)");
+      await invoke(showCommand, { id: "any-id", _: ["any-id"] });
     });
 
+    expect(process.exitCode).toBe(1);
     expect(stderr.some((l) => l.includes("Memory not found: any-id"))).toBe(true);
+  });
+
+  it("escapes control characters, preserves line structure and redacts credentials", async () => {
+    const store = await MemoryStore.create(tmpDir);
+    let entryId: string;
+    try {
+      entryId = store.write({
+        scope: "workspace",
+        role_id: "role\u0007id",
+        category: "cat\u001b[31m",
+        title: "Bad\u001b[31mTitle",
+        content:
+          "first line\nsecond\u001b[2J line https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/x",
+        relevance: "high",
+        tags: ["tag\u0007one", "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/t"],
+        session_id: "sess\u2028id",
+        source_sessions: ["s1\u2029x"],
+      });
+    } finally {
+      store.close();
+    }
+
+    const { showCommand } = await importShow();
+    const { stdout, stderr } = await captureLogs(() =>
+      invoke(showCommand, { id: entryId, _: [entryId] }),
+    );
+    const output = stdout.join("\n");
+
+    expect(stderr).toEqual([]);
+    expect(output).not.toContain("EXAMPLE_USER");
+    expect(output).not.toContain("EXAMPLE_SECRET");
+    expect(output).not.toContain("\u001b[31mTitle");
+    expect(output).not.toContain("\u0007");
+    expect(output).not.toContain("\u2028");
+    expect(output).not.toContain("\u2029");
+    expect(output).toContain("Bad\\x1B[31mTitle");
+    expect(output).toContain("cat\\x1B[31m");
+    expect(output).toContain("tag\\x07one");
+    expect(output).toContain("role\\x07id");
+    expect(output).toContain("sess\\x2028id");
+    expect(output).toContain("s1\\x2029x");
+    // Multiline content keeps its line structure while escaping per line.
+    expect(output).toContain("first line");
+    expect(output).toContain("second\\x1B[2J line https://***@example.com/x");
+    expect(output).toContain("***@example.com/t");
   });
 });

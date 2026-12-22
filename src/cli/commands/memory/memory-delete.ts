@@ -5,10 +5,17 @@
  */
 
 import { defineCommand } from "citty";
-import { createInterface } from "node:readline/promises";
-import type { Readable, Writable } from "node:stream";
 import { MemoryStore } from "../../../memory/store.ts";
-import { resolveProjectRoot } from "./memory-helpers.ts";
+import { escapeForDisplay } from "../../display-safety.ts";
+import { reportFailureLine } from "../../support/errors.ts";
+import { writeJson, writeStdoutLine } from "../../support/output.ts";
+import {
+  confirmDestructiveAction,
+  readlinePrompt,
+} from "../../support/prompt.ts";
+import { MEMORY_JSON_ARG, resolveProjectRoot } from "./memory-helpers.ts";
+
+export { readlinePrompt };
 
 /** Injectable confirmation seam (defaults to node:readline/promises). */
 export interface MemoryDeleteDeps {
@@ -20,30 +27,10 @@ export interface MemoryDeleteDeps {
   projectDir?: string;
 }
 
-/**
- * Prompt for one line using node:readline/promises.
- *
- * Node has no browser-global `prompt()`; this is the production
- * implementation, exposed with stream injection so tests exercise it too.
- */
-export async function readlinePrompt(
-  question: string,
-  streams: { input?: Readable; output?: Writable } = {},
-): Promise<string> {
-  const rl = createInterface({
-    input: streams.input ?? process.stdin,
-    output: streams.output ?? process.stdout,
-  });
-  try {
-    return await rl.question(question);
-  } finally {
-    rl.close();
-  }
-}
-
 export interface MemoryDeleteArgs {
   id: string;
   yes?: boolean;
+  json?: boolean;
 }
 
 export async function runDeleteCommand(
@@ -51,38 +38,32 @@ export async function runDeleteCommand(
   deps: MemoryDeleteDeps = {},
 ): Promise<void> {
   const projectDir = deps.projectDir ?? resolveProjectRoot(process.cwd());
+  const jsonOutput = args.json === true;
   const store = await MemoryStore.create(projectDir);
   try {
-    // Confirm unless --yes
-    if (!args.yes) {
-      // Refuse to block on a non-interactive stdin read; require --yes instead.
-      const interactive = deps.isInteractive
-        ? deps.isInteractive()
-        : Boolean(process.stdin.isTTY);
-      if (!interactive) {
-        console.error(
-          "Error: Confirmation requires an interactive terminal. Re-run with --yes to skip the prompt.",
-        );
-        process.exitCode = 1;
-        return;
-      }
-      console.log(`Delete memory ${args.id}? (y/N)`);
-      const ask = deps.prompt ?? ((question: string) => readlinePrompt(question));
-      const answer = ((await ask("")) ?? "").trim().toLowerCase();
-      if (answer !== "y" && answer !== "yes") {
-        console.log("Cancelled.");
-        return;
-      }
-    }
+    const confirmed = await confirmDestructiveAction({
+      yes: args.yes === true,
+      message: `Delete memory ${escapeForDisplay(args.id)}?`,
+      nonInteractiveMessage: jsonOutput
+        ? "`memory delete --json` is non-interactive; re-run with --yes to delete the memory entry."
+        : "Confirmation requires an interactive terminal. Re-run with --yes to skip the prompt.",
+      isInteractive: jsonOutput ? () => false : deps.isInteractive,
+      prompt: deps.prompt,
+    });
+    if (!confirmed) return;
 
     const entry = store.read(args.id);
     if (!entry) {
-      console.log(`Not found: ${args.id}`);
+      reportFailureLine(`Memory not found: ${escapeForDisplay(args.id)}`, { prefix: false });
       return;
     }
 
     store.delete(args.id);
-    console.log(`Deleted: ${args.id}`);
+    if (jsonOutput) {
+      writeJson({ status: "deleted", id: args.id }, 2);
+    } else {
+      writeStdoutLine(`Deleted: ${escapeForDisplay(args.id)}`);
+    }
   } finally {
     store.close();
   }
@@ -104,8 +85,12 @@ export const deleteCommand = defineCommand({
       alias: ["y"],
       description: "Skip confirmation prompt",
     },
+    json: {
+      ...MEMORY_JSON_ARG,
+      description: "Output the deleted entry result as JSON (requires --yes)",
+    },
   },
   async run({ args }) {
-    await runDeleteCommand({ id: args.id, yes: args.yes ?? false });
+    await runDeleteCommand({ id: args.id, yes: args.yes ?? false, json: args.json ?? false });
   },
 });

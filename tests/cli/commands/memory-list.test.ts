@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { MemoryStore } from "../../../src/memory/store.ts";
+import { isolatedCliEnv, runRoleboxCli } from "../../helpers/cli-process.ts";
 
 // ── Per-suite setup ───────────────────────────────────────────────────────
 
@@ -175,5 +176,82 @@ describe("memory list", () => {
     expect(highIdx).toBeGreaterThanOrEqual(0);
     expect(lowIdx).toBeGreaterThanOrEqual(0);
     expect(highIdx).toBeLessThan(lowIdx);
+  });
+});
+
+describe("memory list scope validation", () => {
+  it("rejects an unknown --scope through the CLI with a sanitized error and keeps valid both output", async () => {
+    await insertEntry({ scope: "workspace", title: "Scoped List Entry" });
+    const env = isolatedCliEnv(tmpDir, { ROLEBOX_ROLE_MEMORY_DIR: join(tmpDir, "role-memory") });
+
+    const valid = runRoleboxCli(["memory", "list", "--scope", "both", "--json"], { cwd: tmpDir, env });
+    expect(valid.exitCode, valid.stderr).toBe(0);
+    expect(valid.stderr).toBe("");
+    expect(JSON.parse(valid.stdout)).toEqual([
+      expect.objectContaining({ title: "Scoped List Entry", scope: "workspace" }),
+    ]);
+
+    for (const args of [
+      ["memory", "list", "--scope", "bogus", "--json"],
+      ["memory", "list", "--scope", "bogus"],
+    ]) {
+      const result = runRoleboxCli(args, { cwd: tmpDir, env });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe("Error: --scope must be one of: workspace, workspace_role, role, both\n");
+    }
+  });
+});
+
+describe("memory list option validation", () => {
+  it.each([
+    {
+      name: "a non-numeric limit",
+      args: ["--limit", "abc"],
+      error: "--limit must be a non-negative number",
+    },
+    {
+      name: "a negative limit",
+      args: ["--limit", "-1"],
+      error: "--limit must be a non-negative number",
+    },
+    {
+      name: "a fractional limit",
+      args: ["--limit", "1.5"],
+      error: "--limit must be a non-negative number",
+    },
+    {
+      name: "an unknown sort",
+      args: ["--sort", "bogus"],
+      error: "Unknown memory sort: bogus",
+    },
+  ])("rejects $name with exit status 1 and empty stdout", ({ args, error }) => {
+    const env = isolatedCliEnv(tmpDir, { ROLEBOX_ROLE_MEMORY_DIR: join(tmpDir, "role-memory") });
+    const result = runRoleboxCli(["memory", "list", ...args, "--json"], { cwd: tmpDir, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(error);
+  });
+});
+
+describe("memory list display safety", () => {
+  it("escapes control characters and redacts credentials in table rows", async () => {
+    await insertEntry({
+      title: "Bad\u001b[31m https://u:p@e.co",
+      category: "cat\u001b[31m",
+    });
+
+    const { listCommand } = await importList();
+    const { stdout, stderr } = await captureLogs(() =>
+      invoke(listCommand, { scope: "both", limit: "20", sort: "recent" }),
+    );
+    const output = stdout.join("\n");
+
+    expect(stderr).toEqual([]);
+    expect(output).not.toContain("Bad\u001b[31m");
+    expect(output).not.toContain("u:p@e.co");
+    expect(output).toContain("Bad\\x1B[31m");
+    expect(output).toContain("https://***@e.co");
+    expect(output).toContain("cat\\x1B[31m");
   });
 });
