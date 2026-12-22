@@ -20,6 +20,11 @@ import { bold, dim, padEnd } from "../../format.ts";
 import type { LogFileInfo, LogSource, PruneLogsResult } from "../../../log/index.ts";
 import type { LogRecord } from "../../../log/types.ts";
 import { formatLogLine } from "../../../log/sinks/console.ts";
+import {
+  escapeForDisplay,
+  sanitizeTextForDisplay,
+  stringifyJsonForDisplay,
+} from "../../display-safety.ts";
 
 /** One `logs files` row: the channel, the rotation, the size and the mtime. */
 const FILE_COLUMNS: readonly string[] = ["CHANNEL", "ROTATION", "SIZE", "MODIFIED"];
@@ -35,7 +40,9 @@ const BYTE_UNITS: readonly string[] = ["KB", "MB", "GB", "TB"];
  * record's JSON. `json` never pretty-prints — one record is one line.
  */
 export function renderRecord(record: LogRecord, json: boolean): string {
-  return json ? JSON.stringify(record) : formatLogLine(record);
+  return json
+    ? stringifyJsonForDisplay(record, 0)
+    : sanitizeTextForDisplay(formatLogLine(record));
 }
 
 /** A byte count an operator can read: `812 B`, `1.2 KB`, `2.3 MB`. */
@@ -75,8 +82,10 @@ function rotationLabel(rotation: number): string {
  * everything in the file's directory.
  */
 function fileTableHeading(files: readonly LogFileInfo[], source: LogSource): string {
-  if (source.kind === "file") return `${files.length} log file(s) for the legacy single file ${source.path}:`;
-  return `${files.length} log file(s) in ${source.path}:`;
+  if (source.kind === "file") {
+    return `${files.length} log file(s) for the legacy single file ${escapeForDisplay(source.path)}:`;
+  }
+  return `${files.length} log file(s) in ${escapeForDisplay(source.path)}:`;
 }
 
 /**
@@ -94,7 +103,7 @@ export function renderFileTable(files: readonly LogFileInfo[], source: LogSource
     totalBytes += file.sizeBytes;
     if (file.rotation === 0) active += 1;
     const cells = [
-      file.channel,
+      escapeForDisplay(file.channel),
       rotationLabel(file.rotation),
       formatBytes(file.sizeBytes),
       formatLocalTime(file.mtimeMs),
@@ -127,9 +136,9 @@ export interface PruneReportInput {
  */
 function pruneSourceLine(source: LogSource): string {
   if (source.kind === "file") {
-    return `Source: the legacy single file ${source.path} (only its rotated copies are candidates)`;
+    return `Source: the legacy single file ${escapeForDisplay(source.path)} (only its rotated copies are candidates)`;
   }
-  return `Source: the log directory ${source.path}`;
+  return `Source: the log directory ${escapeForDisplay(source.path)}`;
 }
 
 /** How the age gate reads in a sentence, or `undefined` when it was not set. */
@@ -165,7 +174,7 @@ export function renderPruneReport(input: PruneReportInput): string[] {
   }
 
   for (const removal of result.removed) {
-    lines.push("  " + removal.path + dim("  " + formatBytes(removal.sizeBytes)));
+    lines.push("  " + escapeForDisplay(removal.path) + dim("  " + formatBytes(removal.sizeBytes)));
   }
 
   if (budget !== undefined) {
@@ -196,7 +205,7 @@ export function renderPruneReport(input: PruneReportInput): string[] {
     );
   } else {
     lines.push(
-      `Active files are not touched: ${active} file(s) (e.g. ${input.activeFiles[0]}) keep being written to.`,
+      `Active files are not touched: ${active} file(s) (e.g. ${escapeForDisplay(input.activeFiles[0])}) keep being written to.`,
     );
   }
   return lines;

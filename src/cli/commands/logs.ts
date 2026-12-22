@@ -23,6 +23,10 @@
 // error (exit 1 with the usage line), while an empty answer is exit 0.
 
 import { defineCommand } from "citty";
+import { keepOwnOptionValidation, withSubcommandDispatch } from "../command-dispatch.ts";
+import { reportCommandFailure } from "../support/errors.ts";
+import { writeStderrLine } from "../support/output.ts";
+import { confirmDestructiveAction } from "../support/prompt.ts";
 import {
   LOGS_FILES_USAGE,
   LOGS_PRUNE_USAGE,
@@ -42,18 +46,19 @@ const SUBCOMMAND_NAMES: readonly string[] = ["files", "prune"];
  * names the usage line; any other failure is reported by its message alone, so
  * a broken invocation never prints a stack trace.
  */
-function reportFailure(error: unknown, usage: string, err: (line: string) => void): number {
-  if (error instanceof LogsUsageError) {
-    err(`Error: ${error.message}`);
-    err(`Usage: ${usage}`);
-    return 1;
-  }
-  err(`Error: ${error instanceof Error ? error.message : String(error)}`);
-  return 1;
+function reportFailure(
+  error: unknown,
+  usage: string,
+  err: (line: string) => void = writeStderrLine,
+): number {
+  return reportCommandFailure(error, {
+    ...(error instanceof LogsUsageError ? { usage } : {}),
+    write: err,
+  });
 }
 
 /** `rolebox logs files` — list the log files, their rotation, size and mtime. */
-export const logsFilesCommand = defineCommand({
+export const logsFilesCommand = keepOwnOptionValidation(defineCommand({
   meta: {
     name: "files",
     description: "List the log files: channel, rotation, size and modification time",
@@ -63,18 +68,26 @@ export const logsFilesCommand = defineCommand({
       type: "string",
       description: "Read from this directory instead of the resolved log directory",
     },
+    "log-file": {
+      type: "string",
+      description: "Read this single file and its rotated copies instead of a directory (cannot be combined with --log-dir)",
+    },
+    json: {
+      type: "boolean",
+      description: "Output the file listing as one JSON document",
+    },
   },
   run({ args }) {
     try {
       process.exitCode = runLogsFiles(parseLogsFilesArgs(args));
     } catch (error) {
-      process.exitCode = reportFailure(error, LOGS_FILES_USAGE, (line) => console.error(line));
+      process.exitCode = reportFailure(error, LOGS_FILES_USAGE);
     }
   },
-});
+}));
 
 /** `rolebox logs prune` — remove rotated copies, never the active file. */
-export const logsPruneCommand = defineCommand({
+export const logsPruneCommand = keepOwnOptionValidation(defineCommand({
   meta: {
     name: "prune",
     description: "Remove rotated log files (active files are never touched)",
@@ -96,21 +109,47 @@ export const logsPruneCommand = defineCommand({
       type: "boolean",
       description: "Report what would be removed and remove nothing",
     },
+    yes: {
+      type: "boolean",
+      alias: ["y"],
+      description: "Skip the confirmation prompt and delete (required when stdin is not a TTY)",
+    },
     "log-dir": {
       type: "string",
       description: "Read from this directory instead of the resolved log directory",
     },
+    "log-file": {
+      type: "string",
+      description: "Prune rotated copies beside this single file (cannot be combined with --log-dir)",
+    },
+    json: {
+      type: "boolean",
+      description: "Output the prune report as one JSON document (requires --yes unless --dry-run)",
+    },
   },
-  run({ args }) {
+  async run({ args }) {
     try {
-      process.exitCode = runLogsPrune(parseLogsPruneArgs(args));
+      const parsed = parseLogsPruneArgs(args);
+      if (!parsed.dryRun) {
+        const jsonOutput = parsed.json === true;
+        const confirmed = await confirmDestructiveAction({
+          yes: parsed.yes === true,
+          message: "Prune rotated log files?",
+          nonInteractiveMessage: jsonOutput
+            ? "`logs prune --json` is non-interactive; re-run with --yes to remove rotated log files or --dry-run to preview."
+            : "logs prune requires an interactive terminal for confirmation. Re-run with --yes to remove rotated log files or --dry-run to preview.",
+          ...(jsonOutput ? { isInteractive: () => false } : {}),
+        });
+        if (!confirmed) return;
+      }
+      process.exitCode = runLogsPrune(parsed);
     } catch (error) {
-      process.exitCode = reportFailure(error, LOGS_PRUNE_USAGE, (line) => console.error(line));
+      process.exitCode = reportFailure(error, LOGS_PRUNE_USAGE);
     }
   },
-});
+}));
 
-export default defineCommand({
+export default withSubcommandDispatch(keepOwnOptionValidation(defineCommand({
   meta: {
     name: "logs",
     description: "Read the rolebox log files: query records, list files, prune rotated copies",
@@ -160,6 +199,10 @@ export default defineCommand({
       type: "string",
       description: "Read from this directory instead of the resolved log directory",
     },
+    "log-file": {
+      type: "string",
+      description: "Read this single file and its rotated copies instead of a directory (cannot be combined with --log-dir)",
+    },
     json: {
       type: "boolean",
       description: "Write one raw JSON record per line (for jq)",
@@ -174,14 +217,22 @@ export default defineCommand({
     files: logsFilesCommand,
     prune: logsPruneCommand,
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
     // citty 0.2.2 runs the matched subcommand AND this run (see the header), so
-    // the default query stands down when a subcommand name is the positional.
-    if (SUBCOMMAND_NAMES.some((name) => name === args._[0])) return;
+    // the default query stands down when a subcommand was selected. The
+    // normalized argv starts with the subcommand token; direct run() callers
+    // may pass only `args`, where the positional remains in `args._`.
+    if (
+      SUBCOMMAND_NAMES.some(
+        (name) => name === args._[0] || name === rawArgs?.[0],
+      )
+    ) {
+      return;
+    }
     try {
       process.exitCode = await runLogsQuery(parseLogsQueryArgs(args, Date.now()));
     } catch (error) {
-      process.exitCode = reportFailure(error, LOGS_USAGE, (line) => console.error(line));
+      process.exitCode = reportFailure(error, LOGS_USAGE);
     }
   },
-});
+})));

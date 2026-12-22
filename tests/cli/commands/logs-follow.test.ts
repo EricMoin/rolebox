@@ -142,6 +142,58 @@ describe("rolebox logs --follow", () => {
     expect(seen.err).toEqual([]);
   });
 
+  it("writes --json streamed records through the default writer as valid JSON with line separators and C1 controls", async () => {
+    writeFileSync(join(dir, "cli.log"), "", "utf8");
+    const captured: string[] = [];
+    const originalLog = console.log;
+    const originalWrite = process.stdout.write;
+    console.log = (...args: unknown[]) => {
+      captured.push(args.map(String).join(" "));
+    };
+    process.stdout.write = ((chunk: unknown) => {
+      captured.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      const controller = new AbortController();
+      const running = runLogsQuery(
+        { logDir: dir, limit: 100, order: "desc", json: true, follow: true },
+        {
+          signal: controller.signal,
+          pollMs: 1,
+          sleep: (ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+        },
+      );
+
+      const message = "sep\u2028para\u2029c1\u0085tail";
+      const fieldValue = "field\u2028value\u0085end";
+      const live = makeRecord({
+        time: BASE + 1_000,
+        channel: "cli",
+        level: "info",
+        message,
+        fields: { "sep\u2028key": fieldValue, tags: [message, fieldValue] },
+      });
+      append("cli.log", live);
+      await waitUntil(() => captured.length > 0);
+      controller.abort();
+      expect(await settleWithin(running)).toBe(0);
+
+      const output = captured.join("");
+      expect(output).not.toContain("\\x2028");
+      expect(output).not.toContain("\\x2029");
+      expect(output).not.toContain("\\x85");
+      const lines = output.split("\n").filter((line) => line.length > 0);
+      expect(lines).toHaveLength(1);
+      const parsed = JSON.parse(lines[0]!) as LogRecord;
+      expect(parsed.message).toBe(message);
+      expect(parsed.fields).toEqual({ "sep\u2028key": fieldValue, tags: [message, fieldValue] });
+    } finally {
+      console.log = originalLog;
+      process.stdout.write = originalWrite;
+    }
+  });
+
   it("renders the streamed record with the runtime's own human line", async () => {
     writeFileSync(join(dir, "cli.log"), "", "utf8");
     const seen = capture();
@@ -255,5 +307,56 @@ describe("rolebox logs --follow", () => {
 
     expect(await settleWithin(running)).toBe(0);
     expect(seen.out).toEqual([]);
+  });
+
+  it("streams only the --log-file source, ignoring sibling channels and applying no --limit cap", async () => {
+    const target = join(dir, "mine.log");
+    writeFileSync(target, JSON.stringify(record(BASE, "mine", "before the follower started")) + "\n", "utf8");
+    writeFileSync(join(dir, "other.log"), "", "utf8");
+
+    const seen = capture();
+    const controller = new AbortController();
+    const running = runLogsQuery(
+      { logFile: target, limit: 1, order: "desc", json: true, follow: true },
+      followerIo(seen, controller.signal),
+    );
+
+    append("other.log", record(BASE + 1_000, "other", "sibling channel record"));
+    append("mine.log", record(BASE + 2_000, "mine", "file record one"));
+    append("mine.log", record(BASE + 3_000, "mine", "file record two"));
+
+    await waitUntil(() => seen.out.length >= 2);
+    controller.abort();
+
+    expect(await settleWithin(running)).toBe(0);
+    expect(seen.err).toEqual([]);
+    const messages = seen.out.map((line) => (JSON.parse(line) as LogRecord).message);
+    expect(messages).toEqual(["file record one", "file record two"]);
+    expect(messages).not.toContain("before the follower started");
+    expect(messages).not.toContain("sibling channel record");
+  });
+
+  it("waits on a missing --log-file source and streams its first record", async () => {
+    const target = join(dir, "late.log");
+    const seen = capture();
+    const controller = new AbortController();
+    const running = runLogsQuery(
+      { logFile: target, limit: 100, order: "desc", json: true, follow: true },
+      followerIo(seen, controller.signal),
+    );
+
+    await waitUntil(() => seen.err.length > 0);
+    expect(seen.err[0]).toBe(`no log file at ${target} yet`);
+    expect(seen.err[1]).toContain("waiting for the first record");
+    expect(seen.out).toEqual([]);
+
+    const live = record(BASE + 1_000, "mine", "first record after start");
+    writeFileSync(target, JSON.stringify(live) + "\n", "utf8");
+    await waitUntil(() => seen.out.length > 0);
+    controller.abort();
+
+    expect(await settleWithin(running)).toBe(0);
+    expect(seen.out).toHaveLength(1);
+    expect(JSON.parse(seen.out[0] ?? "{}")).toEqual(live);
   });
 });

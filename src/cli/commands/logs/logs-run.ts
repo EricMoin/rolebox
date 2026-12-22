@@ -25,7 +25,9 @@
 // ROLEBOX_LOG_FILE set the source is that ONE file, so the output names the file
 // (or the file's own directory) instead of a directory the command never
 // touched. `--log-dir <D>` is a source the caller named: exactly <D> is read,
-// listed and pruned, and the legacy variable does not outrank it.
+// listed and pruned, and the legacy variable does not outrank it. `--log-file
+// <F>` names one file (and its rotated copies) directly; the parser rejects it
+// together with `--log-dir` rather than choosing between them.
 //
 // TESTABILITY IS PART OF THE CONTRACT. The runners take an {@link LogsIo} seam:
 // where a line goes, what "now" is, and for `--follow` the abort signal and the
@@ -46,15 +48,17 @@ import type { LogFileInfo, LogSource } from "../../../log/index.ts";
 import type { LogRecord } from "../../../log/types.ts";
 import type { LogsFilesArgs, LogsPruneArgs, LogsQueryArgs } from "./logs-args.ts";
 import { renderFileTable, renderPruneReport, renderRecord } from "./logs-render.ts";
+import { escapeForDisplay, stringifyJsonForDisplay } from "../../display-safety.ts";
+import { writeJsonText, writeStderrLine, writeStdoutLine } from "../../support/output.ts";
 
 /** How many milliseconds one day is worth, for `prune --days`. */
 const DAY_MS = 86_400_000;
 
-/** Where a line goes; both default to the console. */
+/** Where a line goes; both default to the shared display-safe writers. */
 export interface LogsIo {
-  /** One stdout line; defaults to `console.log`. */
+  /** One stdout line; defaults to the shared display-safe stdout writer. */
   readonly out?: (line: string) => void;
-  /** One stderr line — hints, truncation notes, usage errors; defaults to `console.error`. */
+  /** One stderr line — hints, truncation notes, usage errors; defaults to the shared display-safe stderr writer. */
   readonly err?: (line: string) => void;
   /** Stop `--follow` when this aborts (the CLI wires SIGINT to it). */
   readonly signal?: AbortSignal;
@@ -70,34 +74,46 @@ interface Writers {
   readonly err: (line: string) => void;
 }
 
-/** Resolve the writers, defaulting to the console. */
-function writers(io: LogsIo): Writers {
+/** Resolve the writers, defaulting to the shared display-safe writers. */
+function writers(io: LogsIo, json = false): Writers {
   return {
-    out: io.out ?? ((line: string): void => console.log(line)),
-    err: io.err ?? ((line: string): void => console.error(line)),
+    out: io.out ?? (json ? writeJsonText : (line: string): void => writeStdoutLine(line)),
+    err: io.err ?? ((line: string): void => writeStderrLine(line)),
   };
 }
 
-/** The location options the read layer accepts, with an absent `--log-dir` left out. */
-function location(logDir: string | undefined): { readonly logDir?: string } {
-  return logDir === undefined ? {} : { logDir };
+/** Emit one structured JSON document through the redacting serializer. */
+function writeJsonDocument(write: Writers, value: unknown): void {
+  write.out(stringifyJsonForDisplay(value, 0));
+}
+
+/** The location options the read layer accepts, with absent flags left out. */
+function location(args: {
+  readonly logDir?: string;
+  readonly logFile?: string;
+}): { readonly logDir?: string; readonly logFile?: string } {
+  return {
+    ...(args.logDir === undefined ? {} : { logDir: args.logDir }),
+    ...(args.logFile === undefined ? {} : { logFile: args.logFile }),
+  };
 }
 
 /**
  * Where the command ACTUALLY reads: the read layer's own resolution. An explicit
- * `--log-dir` is the source; without it the writer's chain decides, and when
- * ROLEBOX_LOG_FILE names one file, that file is the source — which is what the
- * output must name. Sharing the resolution with {@link listLogFiles} is what
- * keeps a printed location and a read location from disagreeing.
+ * `--log-dir` or `--log-file` is the source; without either the writer's chain
+ * decides, and when ROLEBOX_LOG_FILE names one file, that file is the source —
+ * which is what the output must name. Sharing the resolution with
+ * {@link listLogFiles} is what keeps a printed location and a read location
+ * from disagreeing.
  */
-function readSource(logDir: string | undefined): LogSource {
-  return resolveLogSource(location(logDir));
+function readSource(args: { readonly logDir?: string; readonly logFile?: string }): LogSource {
+  return resolveLogSource(location(args));
 }
 
 /** The read layer's query for a parsed command line. */
 function toQuery(args: LogsQueryArgs): LogQuery {
   return {
-    ...location(args.logDir),
+    ...location(args),
     minLevel: args.minLevel,
     channels: args.channels,
     codes: args.codes,
@@ -113,16 +129,19 @@ function toQuery(args: LogsQueryArgs): LogQuery {
 
 /** The sentence for a source that holds nothing to read yet, or does not exist. */
 function describeMissingSource(source: LogSource): string {
-  if (source.kind === "file") return `no log file at ${source.path} yet`;
-  return existsSync(source.path) ? `no log files in ${source.path} yet` : `no log directory at ${source.path}`;
+  const path = escapeForDisplay(source.path);
+  if (source.kind === "file") return `no log file at ${path} yet`;
+  return existsSync(source.path) ? `no log files in ${path} yet` : `no log directory at ${path}`;
 }
 
 /** Say where the command looked, and how to look elsewhere. */
-function reportNothingToRead(write: Writers, source: LogSource): void {
+function reportNothingToRead(write: Writers, source: LogSource, explicitLogFile = false): void {
   write.err(describeMissingSource(source));
   write.err(
     source.kind === "file"
-      ? "hint: pass --log-dir <path> to read a directory, or unset ROLEBOX_LOG_FILE"
+      ? explicitLogFile
+        ? "hint: pass --log-dir <path> to read a directory, or check --log-file <path>"
+        : "hint: pass --log-dir <path> to read a directory, or unset ROLEBOX_LOG_FILE"
       : "hint: pass --log-dir <path>, or set ROLEBOX_LOG_DIR for the process that writes the records",
   );
 }
@@ -195,9 +214,9 @@ async function follow(query: LogsQueryArgs, io: LogsIo, write: Writers): Promise
  * notes about the answer go to stderr, so `--json` stays parseable.
  */
 export async function runLogsQuery(args: LogsQueryArgs, io: LogsIo = {}): Promise<number> {
-  const write = writers(io);
-  const source = readSource(args.logDir);
-  const files: LogFileInfo[] = listLogFiles(location(args.logDir));
+  const write = writers(io, args.json);
+  const source = readSource(args);
+  const files: LogFileInfo[] = listLogFiles(location(args));
   if (files.length === 0 && args.follow) {
     // `--follow` on a source with nothing in it yet WAITS, like `tail -f`: the
     // first record may create the file (or the whole directory) after the
@@ -207,7 +226,7 @@ export async function runLogsQuery(args: LogsQueryArgs, io: LogsIo = {}): Promis
     return follow(args, io, write);
   }
   if (files.length === 0) {
-    reportNothingToRead(write, source);
+    reportNothingToRead(write, source, args.logFile !== undefined);
     return 0;
   }
 
@@ -236,11 +255,31 @@ export async function runLogsQuery(args: LogsQueryArgs, io: LogsIo = {}): Promis
  * source that does not exist is again an answer (exit 0) with the same hint.
  */
 export function runLogsFiles(args: LogsFilesArgs, io: LogsIo = {}): number {
-  const write = writers(io);
-  const source = readSource(args.logDir);
-  const files = listLogFiles(location(args.logDir));
+  const jsonOutput = args.json === true;
+  const write = writers(io, jsonOutput);
+  const source = readSource(args);
+  const files = listLogFiles(location(args));
+  if (jsonOutput) {
+    const activeCount = files.filter((file) => file.rotation === 0).length;
+    writeJsonDocument(write, {
+      source: { kind: source.kind, path: source.path },
+      files: files.map((file) => ({
+        path: file.path,
+        channel: file.channel,
+        rotation: file.rotation,
+        active: file.rotation === 0,
+        sizeBytes: file.sizeBytes,
+        mtimeMs: file.mtimeMs,
+      })),
+      activeFiles: activeCount,
+      rotatedFiles: files.length - activeCount,
+      totalBytes: files.reduce((sum, file) => sum + file.sizeBytes, 0),
+    });
+    if (files.length === 0) reportNothingToRead(write, source, args.logFile !== undefined);
+    return 0;
+  }
   if (files.length === 0) {
-    reportNothingToRead(write, source);
+    reportNothingToRead(write, source, args.logFile !== undefined);
     return 0;
   }
   for (const line of renderFileTable(files, source)) write.out(line);
@@ -261,17 +300,36 @@ export function runLogsFiles(args: LogsFilesArgs, io: LogsIo = {}): number {
  * be removed — and always states that active files were not touched.
  */
 export function runLogsPrune(args: LogsPruneArgs, io: LogsIo = {}): number {
-  const write = writers(io);
-  const source = readSource(args.logDir);
-  const files = listLogFiles(location(args.logDir));
+  const jsonOutput = args.json === true;
+  const write = writers(io, jsonOutput);
+  const source = readSource(args);
+  const files = listLogFiles(location(args));
   const activeFiles = files.filter((file) => file.rotation === 0).map((file) => file.path);
   const result = pruneLogs({
-    ...location(args.logDir),
+    ...location(args),
     keepRotated: args.keep,
     olderThanMs: args.days === undefined ? undefined : Math.round(args.days * DAY_MS),
     maxTotalBytes: args.maxTotalBytes,
     dryRun: args.dryRun,
   });
+  if (jsonOutput) {
+    writeJsonDocument(write, {
+      source: { kind: source.kind, path: source.path },
+      dryRun: args.dryRun,
+      removed: result.removed.map((removal) => ({
+        path: removal.path,
+        sizeBytes: removal.sizeBytes,
+      })),
+      freedBytes: result.freedBytes,
+      kept: result.kept,
+      activeFiles,
+      ...(args.keep !== undefined ? { keep: args.keep } : {}),
+      ...(args.days !== undefined ? { days: args.days } : {}),
+      ...(args.maxTotalBytes !== undefined ? { maxTotalBytes: args.maxTotalBytes } : {}),
+      ...(result.budget !== undefined ? { budget: result.budget } : {}),
+    });
+    return 0;
+  }
   for (const line of renderPruneReport({
     result,
     dryRun: args.dryRun,

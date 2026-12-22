@@ -24,9 +24,19 @@
 // DEFAULTS LIVE HERE, not in the citty argument definitions: `--limit` defaults
 // to 100 and `--order` to "desc", so the command, a test calling the parser and
 // `--help`'s description all read the same number.
+//
+// THE SOURCE FLAGS ARE MUTUALLY EXCLUSIVE. `--log-dir` names a directory and
+// `--log-file` names one file (plus its rotated siblings); naming both is an
+// error rather than a silent precedence choice, because the read API treats a
+// file as winning and a caller who passed both meant something ambiguous.
 
 import type { LogOrder } from "../../../log/index.ts";
 import { isLogLevel, LOG_LEVELS, type LogLevel } from "../../../log/types.ts";
+import { sanitizeTextForDisplay } from "../../display-safety.ts";
+import {
+  parseNumericOptionText,
+  UsageError,
+} from "../../support/errors.ts";
 
 /** How many records the CLI shows when `--limit` is not given. */
 export const DEFAULT_LOGS_LIMIT = 100;
@@ -38,11 +48,12 @@ export const DEFAULT_LOGS_ORDER: LogOrder = "desc";
 export const LOGS_USAGE = "rolebox logs [options]";
 
 /** The usage line `rolebox logs files` answers an invalid argument with. */
-export const LOGS_FILES_USAGE = "rolebox logs files [--log-dir <path>]";
+export const LOGS_FILES_USAGE =
+  "rolebox logs files [--log-dir <path>] [--log-file <path>] [--json]";
 
 /** The usage line `rolebox logs prune` answers an invalid argument with. */
 export const LOGS_PRUNE_USAGE =
-  "rolebox logs prune [--days <n>] [--keep <n>] [--max-total-bytes <n>] [--dry-run] [--log-dir <path>]";
+  "rolebox logs prune [--days <n>] [--keep <n>] [--max-total-bytes <n>] [--dry-run] [--log-dir <path>] [--log-file <path>] [--yes] [--json]";
 
 /** How many milliseconds one unit of a relative time is worth. */
 const DURATION_MS: ReadonlyMap<string, number> = new Map([
@@ -64,7 +75,7 @@ const MIN_EPOCH_MS = 100_000_000_000;
  * An argument the command cannot honour. The command owns the usage line, so
  * this error carries only the reason: `Error: <message>` then `Usage: <line>`.
  */
-export class LogsUsageError extends Error {
+export class LogsUsageError extends UsageError {
   constructor(message: string) {
     super(message);
     this.name = "LogsUsageError";
@@ -75,6 +86,8 @@ export class LogsUsageError extends Error {
 export interface LogsQueryArgs {
   /** An explicit directory; `undefined` lets ROLEBOX_LOG_DIR and its fallbacks decide. */
   readonly logDir?: string;
+  /** One explicit file and its rotated copies; mutually exclusive with logDir. */
+  readonly logFile?: string;
   /** The LOWEST level to show: warn shows warn, error and fatal, like ROLEBOX_LOG_LEVEL. */
   readonly minLevel?: LogLevel;
   /** Only these channels (exact match); `undefined` keeps every channel. */
@@ -105,12 +118,18 @@ export interface LogsQueryArgs {
 export interface LogsFilesArgs {
   /** An explicit directory; `undefined` lets the read layer resolve the default. */
   readonly logDir?: string;
+  /** One explicit file and its rotated copies; mutually exclusive with logDir. */
+  readonly logFile?: string;
+  /** Emit one JSON document instead of the human table. */
+  readonly json?: boolean;
 }
 
 /** The parsed form of `rolebox logs prune`. */
 export interface LogsPruneArgs {
   /** An explicit directory; `undefined` lets the read layer resolve the default. */
   readonly logDir?: string;
+  /** One explicit file and its rotated copies; mutually exclusive with logDir. */
+  readonly logFile?: string;
   /** Only consider rotated copies at least this many days old (by mtime). */
   readonly days?: number;
   /** How many rotated copies to KEEP per channel; `undefined` uses the writer's retention. */
@@ -123,6 +142,10 @@ export interface LogsPruneArgs {
   readonly maxTotalBytes?: number;
   /** Report what would be removed and remove nothing. */
   readonly dryRun: boolean;
+  /** Skip the interactive confirmation (required for non-TTY deletion). */
+  readonly yes?: boolean;
+  /** Emit one JSON document instead of the human prune report. */
+  readonly json?: boolean;
 }
 
 /** Parse one `--since`-style value; `undefined` for a value this build rejects. */
@@ -142,6 +165,67 @@ export function parseLogTime(value: string, now: number): number | undefined {
   }
   const parsed = Date.parse(text);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** Option keys each logs command accepts after citty has parsed them. */
+const QUERY_OPTION_KEYS: ReadonlySet<string> = new Set([
+  "level",
+  "channel",
+  "code",
+  "graph",
+  "session",
+  "since",
+  "until",
+  "limit",
+  "order",
+  "text",
+  "log-dir",
+  "logDir",
+  "log-file",
+  "logFile",
+  "json",
+  "follow",
+  "f",
+]);
+
+const FILES_OPTION_KEYS: ReadonlySet<string> = new Set([
+  "log-dir",
+  "logDir",
+  "log-file",
+  "logFile",
+  "json",
+]);
+
+const PRUNE_OPTION_KEYS: ReadonlySet<string> = new Set([
+  "log-dir",
+  "logDir",
+  "log-file",
+  "logFile",
+  "days",
+  "keep",
+  "max-total-bytes",
+  "maxTotalBytes",
+  "dry-run",
+  "dryRun",
+  "yes",
+  "y",
+  "json",
+]);
+
+/**
+ * Reject undeclared option keys instead of letting citty's non-strict parser
+ * drop them silently. Positional metadata `_` is ignored; the command's
+ * positional behavior is unchanged.
+ */
+function assertKnownOptionKeys(
+  args: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+): void {
+  for (const key of Object.keys(args)) {
+    if (key === "_" || allowed.has(key)) continue;
+    const display = key.startsWith("-") ? key : `--${key}`;
+    throw new LogsUsageError(`Unknown option ${sanitizeTextForDisplay(display)}`);
+  }
 }
 
 /** One argument's raw value, as citty hands it over. */
@@ -191,17 +275,22 @@ function numberArg(
 ): number | undefined {
   const text = stringArg(args, name);
   if (text === undefined) return undefined;
-  const parsed = Number(text);
-  const shape = limits.integer ? "a whole number" : "a number";
-  if (!Number.isFinite(parsed)) throw new LogsUsageError(`--${name} must be ${shape} (got "${text}")`);
-  if (limits.integer && !Number.isInteger(parsed)) throw new LogsUsageError(`--${name} must be ${shape} (got "${text}")`);
-  if (parsed < limits.min) throw new LogsUsageError(`--${name} must be at least ${limits.min} (got "${text}")`);
-  return parsed;
+  return parseNumericOptionText(text, { name, ...limits }, (message) => new LogsUsageError(message));
 }
 
 /** A boolean flag: true only when the caller actually asked for it. */
 function booleanArg(args: Record<string, unknown>, name: string): boolean {
   return raw(args, name) === true;
+}
+
+/** Parse the mutually exclusive source flags shared by all three commands. */
+function locationArgs(args: Record<string, unknown>): { logDir?: string; logFile?: string } {
+  const logDir = stringArg(args, "log-dir");
+  const logFile = stringArg(args, "log-file");
+  if (logDir !== undefined && logFile !== undefined) {
+    throw new LogsUsageError("--log-dir and --log-file cannot be combined");
+  }
+  return { logDir, logFile };
 }
 
 /**
@@ -210,6 +299,7 @@ function booleanArg(args: Record<string, unknown>, name: string): boolean {
  * beyond the `now` the caller passes for a relative `--since`/`--until`.
  */
 export function parseLogsQueryArgs(args: Record<string, unknown>, now: number): LogsQueryArgs {
+  assertKnownOptionKeys(args, QUERY_OPTION_KEYS);
   const levelText = stringArg(args, "level");
   let minLevel: LogLevel | undefined;
   if (levelText !== undefined) {
@@ -227,6 +317,8 @@ export function parseLogsQueryArgs(args: Record<string, unknown>, now: number): 
   }
 
   const limit = numberArg(args, "limit", { min: 0, integer: true }) ?? DEFAULT_LOGS_LIMIT;
+
+  const location = locationArgs(args);
 
   const sinceText = stringArg(args, "since");
   const sinceMs = sinceText === undefined ? undefined : parseLogTime(sinceText, now);
@@ -247,7 +339,7 @@ export function parseLogsQueryArgs(args: Record<string, unknown>, now: number): 
   }
 
   return {
-    logDir: stringArg(args, "log-dir"),
+    ...location,
     minLevel,
     channels: listArg(args, "channel"),
     codes: listArg(args, "code"),
@@ -265,18 +357,22 @@ export function parseLogsQueryArgs(args: Record<string, unknown>, now: number): 
 
 /** Parse `rolebox logs files`' arguments. */
 export function parseLogsFilesArgs(args: Record<string, unknown>): LogsFilesArgs {
-  return { logDir: stringArg(args, "log-dir") };
+  assertKnownOptionKeys(args, FILES_OPTION_KEYS);
+  return { ...locationArgs(args), json: booleanArg(args, "json") };
 }
 
 /** Parse `rolebox logs prune`' arguments. */
 export function parseLogsPruneArgs(args: Record<string, unknown>): LogsPruneArgs {
+  assertKnownOptionKeys(args, PRUNE_OPTION_KEYS);
   return {
-    logDir: stringArg(args, "log-dir"),
+    ...locationArgs(args),
     days: numberArg(args, "days", { min: 0, integer: false }),
     keep: numberArg(args, "keep", { min: 0, integer: true }),
     // Whole bytes: a fractional budget is a typo, and 0 is legal ("keep as
     // little as the active files allow") even though it usually cannot be met.
     maxTotalBytes: numberArg(args, "max-total-bytes", { min: 0, integer: true }),
     dryRun: booleanArg(args, "dry-run"),
+    yes: booleanArg(args, "yes") || booleanArg(args, "y"),
+    json: booleanArg(args, "json"),
   };
 }

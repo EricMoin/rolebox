@@ -21,6 +21,7 @@ import { runLogsFiles, runLogsPrune } from "../../../src/cli/commands/logs/logs-
 import type { LogsIo } from "../../../src/cli/commands/logs/logs-run.ts";
 import { stripAnsi } from "../../../src/utils/text-format.ts";
 import { setLogEnv } from "../../helpers/log.ts";
+import { isolatedCliEnv, runRoleboxCli } from "../../helpers/cli-process.ts";
 
 let dir: string;
 /** `process.exitCode` as the test found it (its type admits null). */
@@ -455,5 +456,246 @@ describe("rolebox logs files/prune --log-dir precedence", () => {
     expect(rendered).toContain(`Source: the legacy single file ${legacy}`);
     expect(existsSync(legacy + ".1")).toBe(false);
     expect(existsSync(legacy)).toBe(true);
+  });
+});
+
+describe("logs files/prune --json through the real CLI", () => {
+  function setupRoot() {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-logs-json-cli-"));
+    const logDir = join(root, "logs");
+    mkdirSync(logDir, { recursive: true });
+    return { root, logDir, env: isolatedCliEnv(root) };
+  }
+
+  function writeActive(logDir: string, fileName = "cli.log", times = 4): string {
+    const path = join(logDir, fileName);
+    writeFileSync(path, body("active", times), "utf8");
+    return path;
+  }
+
+  function writeRotated(
+    logDir: string,
+    fileName: string,
+    rotation: number,
+    ageDays: number,
+    times = 4,
+  ): string {
+    const path = join(logDir, `${fileName}.${rotation}`);
+    writeFileSync(path, body(`rotation ${rotation}`, times), "utf8");
+    const seconds = Date.now() / 1000 - ageDays * 86_400;
+    utimesSync(path, seconds, seconds);
+    return path;
+  }
+
+  it("emits files JSON with source, entries and aggregate counts", () => {
+    const { root, logDir, env } = setupRoot();
+    try {
+      const active = writeActive(logDir);
+      const rotated = writeRotated(logDir, "cli.log", 1, 1);
+      writeFileSync(join(logDir, "notes.txt"), "not a log file\n", "utf8");
+
+      const result = runRoleboxCli(["logs", "files", "--log-dir", logDir, "--json"], {
+        cwd: root,
+        env,
+      });
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stderr).toBe("");
+      const activeSize = Buffer.byteLength(body("active", 4));
+      const rotatedSize = Buffer.byteLength(body("rotation 1", 4));
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.source).toEqual({ kind: "dir", path: logDir });
+      expect(parsed.activeFiles).toBe(1);
+      expect(parsed.rotatedFiles).toBe(1);
+      expect(parsed.totalBytes).toBe(activeSize + rotatedSize);
+      expect(parsed.files).toEqual([
+        {
+          path: active,
+          channel: "cli",
+          rotation: 0,
+          active: true,
+          sizeBytes: activeSize,
+          mtimeMs: expect.any(Number),
+        },
+        {
+          path: rotated,
+          channel: "cli",
+          rotation: 1,
+          active: false,
+          sizeBytes: rotatedSize,
+          mtimeMs: expect.any(Number),
+        },
+      ]);
+      expect(JSON.stringify(parsed)).not.toContain("notes.txt");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps files JSON parseable with exit 0 when the directory is missing", () => {
+    const { root, logDir, env } = setupRoot();
+    try {
+      const missing = join(logDir, "missing");
+      const result = runRoleboxCli(["logs", "files", "--log-dir", missing, "--json"], {
+        cwd: root,
+        env,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({
+        source: { kind: "dir", path: missing },
+        files: [],
+        activeFiles: 0,
+        rotatedFiles: 0,
+        totalBytes: 0,
+      });
+      expect(result.stderr.trimEnd().split("\n")).toEqual([
+        `no log directory at ${missing}`,
+        "hint: pass --log-dir <path>, or set ROLEBOX_LOG_DIR for the process that writes the records",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports an existing empty log directory on stderr in JSON mode", () => {
+    const { root, env } = setupRoot();
+    try {
+      const empty = join(root, "empty-logs");
+      mkdirSync(empty, { recursive: true });
+      const result = runRoleboxCli(["logs", "files", "--log-dir", empty, "--json"], {
+        cwd: root,
+        env,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({
+        source: { kind: "dir", path: empty },
+        files: [],
+        activeFiles: 0,
+        rotatedFiles: 0,
+        totalBytes: 0,
+      });
+      expect(result.stderr.trimEnd().split("\n")).toEqual([
+        `no log files in ${empty} yet`,
+        "hint: pass --log-dir <path>, or set ROLEBOX_LOG_DIR for the process that writes the records",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a missing ROLEBOX_LOG_FILE source on stderr in JSON mode", () => {
+    const { root, env } = setupRoot();
+    try {
+      const missingFile = join(root, "legacy", "missing.log");
+      const result = runRoleboxCli(["logs", "files", "--json"], {
+        cwd: root,
+        env: { ...env, ROLEBOX_LOG_FILE: missingFile },
+      });
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({
+        source: { kind: "file", path: missingFile },
+        files: [],
+        activeFiles: 0,
+        rotatedFiles: 0,
+        totalBytes: 0,
+      });
+      expect(result.stderr.trimEnd().split("\n")).toEqual([
+        `no log file at ${missingFile} yet`,
+        "hint: pass --log-dir <path> to read a directory, or unset ROLEBOX_LOG_FILE",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a dry-run prune preview as JSON with optional gates", () => {
+    const { root, logDir, env } = setupRoot();
+    try {
+      const active = writeActive(logDir);
+      const rotations = [1, 2, 3, 4, 5].map((rotation) =>
+        writeRotated(logDir, "cli.log", rotation, rotation * 2),
+      );
+
+      const result = runRoleboxCli([
+        "logs", "prune",
+        "--log-dir", logDir,
+        "--keep", "1",
+        "--days", "5",
+        "--dry-run",
+        "--json",
+      ], { cwd: root, env });
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stderr).toBe("");
+      const removedPaths = [rotations[2]!, rotations[3]!, rotations[4]!];
+      const expectedRemoved = removedPaths.map((path, index) => ({
+        path,
+        sizeBytes: Buffer.byteLength(body(`rotation ${index + 3}`, 4)),
+      }));
+      expect(JSON.parse(result.stdout)).toEqual({
+        source: { kind: "dir", path: logDir },
+        dryRun: true,
+        removed: expectedRemoved,
+        freedBytes: expectedRemoved.reduce((sum, entry) => sum + entry.sizeBytes, 0),
+        kept: 2,
+        activeFiles: [active],
+        keep: 1,
+        days: 5,
+      });
+      for (const path of [active, ...rotations]) expect(existsSync(path)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("removes rotated copies with --yes --json and never the active file", () => {
+    const { root, logDir, env } = setupRoot();
+    try {
+      const active = writeActive(logDir);
+      const rotations = [1, 2, 3, 4].map((rotation) =>
+        writeRotated(logDir, "cli.log", rotation, rotation * 2),
+      );
+
+      const result = runRoleboxCli(["logs", "prune", "--log-dir", logDir, "--yes", "--json"], {
+        cwd: root,
+        env,
+      });
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stderr).toBe("");
+      const oldest = rotations[3]!;
+      const oldestSize = Buffer.byteLength(body("rotation 4", 4));
+      expect(JSON.parse(result.stdout)).toEqual({
+        source: { kind: "dir", path: logDir },
+        dryRun: false,
+        removed: [{ path: oldest, sizeBytes: oldestSize }],
+        freedBytes: oldestSize,
+        kept: 3,
+        activeFiles: [active],
+      });
+      expect(existsSync(oldest)).toBe(false);
+      expect(existsSync(active)).toBe(true);
+      expect(readFileSync(active, "utf8")).toBe(body("active", 4));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("requires --yes for prune --json on non-TTY stdin without deleting", () => {
+    const { root, logDir, env } = setupRoot();
+    try {
+      writeActive(logDir);
+      const rotated = writeRotated(logDir, "cli.log", 4, 8);
+
+      const result = runRoleboxCli(["logs", "prune", "--log-dir", logDir, "--json"], {
+        cwd: root,
+        env,
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr.trim()).toBe(
+        "Error: `logs prune --json` is non-interactive; re-run with --yes to remove rotated log files or --dry-run to preview.",
+      );
+      expect(existsSync(rotated)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

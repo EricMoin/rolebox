@@ -109,9 +109,8 @@ whole point of the legacy mode.
 order — an explicit file, then an explicit directory, then the writer's own
 chain:
 
-1. an explicit single file (`logFile` on the read API): that file and its
-   rotated copies alone. The CLI has no flag for it, so only an embedder passes
-   one;
+1. an explicit single file (`--log-file <path>`; `logFile` on the read API):
+   that file and its rotated copies alone, for the query, `files` and `prune`;
 2. `--log-dir <D>` (`logDir` on the read API): exactly `<D>` is read, listed and
    pruned. `ROLEBOX_LOG_FILE` is deliberately **not** consulted, so the location
    a command prints is the location it read and nothing outside `<D>` can be
@@ -119,9 +118,12 @@ chain:
 3. neither: the WRITE chain above decides, so a process logging to
    `ROLEBOX_LOG_FILE` is still readable without options.
 
-The asymmetry is deliberate and is pinned by tests: a writer must keep sending
-every channel to the one file it was configured with, while a reader that names a
-directory must get that directory — never a file somewhere else.
+The CLI rejects `--log-file` together with `--log-dir` as a usage error (exit
+`1`) instead of silently choosing between two explicit sources; the read API
+keeps `logFile` ahead of `logDir` for embedders. The asymmetry is deliberate and
+is pinned by tests: a writer must keep sending every channel to the one file it
+was configured with, while a reader that names a directory must get that
+directory — never a file somewhere else.
 
 The directory is created lazily on the first record written to a file; a process
 that never logs opens nothing.
@@ -168,7 +170,9 @@ between validation and rotation/rename.
 every channel appends into that one file instead of its own, and rotation applies
 to it the same way. `rolebox logs` reads it too — unless `--log-dir` names a
 directory — because with no explicit source the read side resolves the same
-location the writer does.
+location the writer does. `rolebox logs --log-file <path>` explicitly reads one
+file and its rotated copies even when `ROLEBOX_LOG_FILE` is unset; it overrides
+the environment variable and cannot be combined with `--log-dir`.
 
 **Rotation.** Before a line is appended the file's size is read **from disk** and
 checked against `ROLEBOX_LOG_MAX_BYTES` (default 10 MB): at the limit the file
@@ -176,6 +180,8 @@ becomes `.1`, the old `.1` becomes `.2`, and only `ROLEBOX_LOG_RETAIN` rotated
 copies (default 3) are kept — a retain of `0` removes the file instead of keeping
 a copy. `rolebox logs prune` is what removes rotated copies an operator no longer
 wants, including copies left behind after `ROLEBOX_LOG_RETAIN` was lowered.
+A real prune prompts on an interactive terminal and requires `--yes` (`-y`) on
+non-interactive stdin; `--dry-run` previews without confirmation.
 
 Reading the size from the file, rather than counting the bytes *this* process
 appended, is what makes the limit the size the file actually rotates at: the file
@@ -238,7 +244,7 @@ merged view is ordered by `time`.
 | `ROLEBOX_LOG_DIR` | the log directory (step 3 above) | resolved chain |
 | `ROLEBOX_LOG_MAX_BYTES` | the rotation size limit | `10485760` (10 MB) |
 | `ROLEBOX_LOG_RETAIN` | how many rotated copies to keep | `3` |
-| `ROLEBOX_LOG_FILE` | **legacy:** one file for every channel; beats the directory on the write side (and on a read that names nothing — `rolebox logs --log-dir` still wins) | — |
+| `ROLEBOX_LOG_FILE` | **legacy:** one file for every channel; beats the directory on the write side (and on a read that names nothing — `rolebox logs --log-dir`/`--log-file` still wins) | — |
 
 A channel override key is the channel upper-cased with every non-alphanumeric
 character replaced by `_`, so `graph:host` → `ROLEBOX_LOG_LEVEL_GRAPH_HOST`. An
@@ -339,8 +345,8 @@ node --import tsx scripts/log-event-density.ts --dir /path/to/project/.rolebox/l
 
 `rolebox logs` is the read side of the files. It answers the newest records
 first, one runtime-rendered line each, and reads the same location the writer
-writes — unless `--log-dir <D>` names one, in which case it reads exactly `<D>`
-(the read chain above).
+writes — unless `--log-dir <D>` names a directory or `--log-file <F>` names one
+file, in which case it reads exactly that source (the read chain above).
 
 ```bash
 rolebox logs                                   # the last 100 records, newest first
@@ -348,22 +354,27 @@ rolebox logs --level warn                      # warn, error and fatal (a thresh
 rolebox logs --channel graph:host --since 1h   # one channel, last hour
 rolebox logs --graph g-42 --text timeout       # one graph, records mentioning "timeout"
 rolebox logs --code watch.settlement-threw --json  # one event code, JSON lines for jq
+rolebox logs --log-file /path/to/rolebox.log   # one file and its rotated copies
 rolebox logs --follow                          # tail live, Ctrl-C to stop
 ```
 
 `--since`/`--until` accept a relative duration (`30s`, `10m`, `2h`, `1d`, `1w`), an
 ISO 8601 instant, or epoch milliseconds. A bare number is rejected rather than
 guessed — write `10m` or a 13-digit timestamp. Exit codes: **0** for any answer,
-including "no records matched" and "that directory does not exist"; **1** only
-for an argument the command cannot honour, with the usage line. Notes about the
-answer (an empty result, a truncation at `--limit`, malformed lines) go to
-stderr, so `--json` stays parseable.
+including "no records matched" and "that directory does not exist"; **1** for an
+argument the command cannot honour (with the usage line) or for a non-interactive
+`prune` that omits `--yes` and `--dry-run`. Notes about the answer (an empty
+result, a truncation at `--limit`, malformed lines) go to stderr, so `--json`
+stays parseable.
 
 ### With `jq`
 
 `--json` writes one record per line in the READ layer's normalised key order —
 `time`, `level`, `channel`, `message`, `fields`, `scope`, `process`, then `code`
-when the record has one — so `jq` reads it directly. (The file sink writes `code`
+when the record has one — so `jq` reads it directly. Records go through the
+structured JSON writer rather than the human control sanitizer, so line-separator
+and C1 control characters in messages, fields or keys remain valid JSON values
+while credential-shaped text is still redacted. (The file sink writes `code`
 before `message`, in the order of the record example above; `jq` does not depend
 on either order.)
 
@@ -399,14 +410,26 @@ the merged view of several processes is one time-ordered stream.
 ```bash
 rolebox logs files                    # channel, rotation, size and mtime of every log file
 rolebox logs files --log-dir /path/to/project/.rolebox/logs
+rolebox logs files --log-file /path/to/rolebox.log
+rolebox logs files --json --log-dir /path/to/project/.rolebox/logs  # one JSON document
 rolebox logs prune --dry-run          # what would go, and how much that frees
-rolebox logs prune --days 7           # rotated copies older than a week, beyond the retained window
-rolebox logs prune --keep 0 --days 30 # keep none: every rotated copy older than 30 days
+rolebox logs prune --log-file /path/to/rolebox.log --yes --days 7  # prune that file's rotated copies
+rolebox logs prune --yes --days 7     # rotated copies older than a week (non-interactive)
+rolebox logs prune --yes --keep 0 --days 30 # keep none: copies older than 30 days
 ```
+
+`files --json` prints one JSON document (`source`, `files`, `activeFiles`,
+`rotatedFiles`, `totalBytes`); when the source is missing or empty it still
+prints the document with empty counts and writes the missing-source note and
+hint to stderr, so stdout stays valid JSON. With `--log-file` (or
+`ROLEBOX_LOG_FILE`) the `source` is `{ kind: "file", path }` and the listing is
+that file plus its rotated copies.
 
 `prune` removes **rotated copies only**. The active `<channel>.log` is the file a
 running process appends to, and it is never a candidate — the report says so
-every time. Three gates apply:
+every time. With `--log-file`, only rotated copies beside that single file (its
+`.N` siblings) are candidates; the named file itself is never removed. It prompts on a TTY and requires `--yes` (`-y`) when stdin is not a
+terminal; `--dry-run` previews without confirmation. Three gates apply:
 
 * **`--keep <n>`** — how many of a channel's newest rotated copies stay. Its
   default is the WRITER's own retention, read from `ROLEBOX_LOG_RETAIN` in the
@@ -437,10 +460,11 @@ every time. Three gates apply:
 
 ```bash
 rolebox logs prune --dry-run                    # what would go, and how much that frees
-rolebox logs prune --keep 1                     # only the newest rotated copy survives
-rolebox logs prune --days 7                     # ...and only copies older than a week
-rolebox logs prune --max-total-bytes 50000000   # keep the whole log dir under ~50 MB
-rolebox logs prune --keep 0 --days 30           # keep none: every copy older than 30 days
+rolebox logs prune --log-file /path/to/rolebox.log --dry-run  # preview prune of one file's rotations
+rolebox logs prune --yes --keep 1                # only the newest rotated copy survives
+rolebox logs prune --yes --days 7                # ...and only copies older than a week
+rolebox logs prune --yes --max-total-bytes 50000000 # keep the whole log dir under ~50 MB
+rolebox logs prune --yes --keep 0 --days 30      # keep none: every copy older than 30 days
 ```
 
 Measured boundaries for `--max-total-bytes` (a directory with an active file and

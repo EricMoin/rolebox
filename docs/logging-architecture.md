@@ -482,12 +482,13 @@ channel and the dropped count, and a flush on exit.
 the piece the live surfaces need.
 
 **The source.** `resolveLogSource` decides where a read looks, and an explicit
-argument wins over the environment: `logFile` (that one file and its rotated
-copies — the CLI has no flag for it, so only an embedder passes one), then
-`logDir` (exactly that directory — the legacy `ROLEBOX_LOG_FILE` is not
-consulted), then the writer's own chain. This is why `rolebox logs --log-dir <D>` reads, lists and
-prunes exactly `<D>`, and why the write side keeps the opposite precedence
-(one process, one file).
+argument wins over the environment: `logFile` (`rolebox logs --log-file <F>`:
+that one file and its rotated copies), then `logDir` (exactly that directory —
+the legacy `ROLEBOX_LOG_FILE` is not consulted), then the writer's own chain.
+The CLI rejects `--log-file` and `--log-dir` together as a usage error instead
+of choosing; the read API keeps the file-first precedence for embedders. This is
+why `rolebox logs --log-dir <D>` reads, lists and prunes exactly `<D>`, and why
+the write side keeps the opposite precedence (one process, one file).
 
 **What a read tolerates.** The files are shared with other processes, other
 versions and a human with an editor, so a line that is not JSON, or JSON that is

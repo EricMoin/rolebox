@@ -20,9 +20,12 @@ import { join } from "node:path";
 import logsCommand from "../../../src/cli/commands/logs.ts";
 import { LogsUsageError, parseLogTime, parseLogsQueryArgs } from "../../../src/cli/commands/logs/logs-args.ts";
 import { runLogsQuery, type LogsIo } from "../../../src/cli/commands/logs/logs-run.ts";
+import { renderFileTable, renderRecord } from "../../../src/cli/commands/logs/logs-render.ts";
 import { formatLogLine } from "../../../src/log/sinks/console.ts";
 import type { LogRecord } from "../../../src/log/types.ts";
 import { makeRecord, setLogEnv } from "../../helpers/log.ts";
+import { isolatedCliEnv, runRoleboxCli } from "../../helpers/cli-process.ts";
+import { stripAnsi } from "../../../src/utils/text-format.ts";
 
 /** The instant every fixture is laid out around. */
 const BASE = Date.parse("2026-10-08T10:00:00.000Z");
@@ -187,6 +190,36 @@ describe("rolebox logs --json", () => {
     // The malformed-line note is a note about the answer, not a record.
     expect(seen.out.some((line) => line.includes("skipped"))).toBe(false);
     expect(seen.err.join("\n")).toContain("skipped 1 malformed line(s)");
+  });
+
+  it("keeps line-separator and C1 control characters valid in --json stdout through the real CLI", () => {
+    const message = "sep\u2028para\u2029c1\u0085tail";
+    const fieldValue = "field\u2028value\u0085end";
+    const hostile = record(BASE, "cli", message, {
+      fields: {
+        "sep\u2028key": fieldValue,
+        tags: [message, fieldValue],
+      },
+    });
+    writeChannel("cli.log", [hostile]);
+
+    const run = runRoleboxCli(["logs", "--json", "--log-dir", dir], {
+      env: isolatedCliEnv(dir),
+    });
+
+    expect(run.exitCode, run.stderr).toBe(0);
+    expect(run.stderr).toBe("");
+    expect(run.rawStdout).not.toContain("\\x2028");
+    expect(run.rawStdout).not.toContain("\\x2029");
+    expect(run.rawStdout).not.toContain("\\x85");
+    const lines = run.rawStdout.trimEnd().split("\n");
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as LogRecord;
+    expect(parsed.message).toBe(message);
+    expect(parsed.fields).toEqual({
+      "sep\u2028key": fieldValue,
+      tags: [message, fieldValue],
+    });
   });
 });
 
@@ -500,5 +533,221 @@ describe("logs argument parsing", () => {
       channels: ["cli", "graph:host"],
       codes: ["a.b", "c.d"],
     });
+  });
+});
+
+// ── Display safety ─────────────────────────────────────────────────────────
+
+describe("rolebox logs display safety", () => {
+  it("escapes hostile record fields in the human line and redacts credentials in JSON", async () => {
+    const hostile = record(BASE, "cli\u001b[31m", "boom\u001b[31m https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/x\nnext", {
+      fields: { note: "field\u001b[2J" },
+      scope: { sessionId: "s\u001b[31m" },
+    });
+    writeChannel("cli.log", [hostile]);
+
+    const human = capture();
+    await runLogsQuery({ logDir: dir, limit: 100, order: "desc", json: false, follow: false }, human.io);
+    const humanLine = human.out.join("\n");
+    expect(humanLine).not.toContain("\u001b");
+    expect(humanLine).not.toContain("EXAMPLE_USER");
+    expect(humanLine).not.toContain("EXAMPLE_SECRET");
+    expect(humanLine).toContain("boom\\x1B[31m https://example.com/x\\x0Anext");
+    expect(humanLine).toContain("s\\u001b[31m");
+    expect(humanLine).toContain("field\\u001b[2J");
+    expect(humanLine.split("\n")).toHaveLength(1);
+
+    const json = capture();
+    await runLogsQuery({ logDir: dir, limit: 100, order: "desc", json: true, follow: false }, json.io);
+    expect(json.out).toHaveLength(1);
+    const raw = json.out[0]!;
+    expect(raw).not.toContain("\u001b");
+    expect(raw).not.toContain("EXAMPLE_USER");
+    expect(raw).not.toContain("EXAMPLE_SECRET");
+    const parsed = JSON.parse(raw) as LogRecord;
+    expect(parsed.message).toContain("boom\u001b[31m https://example.com/x");
+    expect(parsed.message).toContain("\nnext");
+    expect(parsed.channel).toBe("cli\u001b[31m");
+  });
+
+  it("escapes hostile paths and channels in the files table", () => {
+    const lines = renderFileTable(
+      [
+        {
+          path: "/tmp/log\u001b[31m/cli.log",
+          channel: "cli\u001b[31m",
+          rotation: 0,
+          sizeBytes: 10,
+          mtimeMs: BASE,
+        },
+      ],
+      { kind: "dir", path: "/tmp/log\u001b[31m" },
+    );
+    const output = lines.join("\n");
+    expect(output).not.toContain("/tmp/log\u001b[31m");
+    expect(output).not.toContain("cli\u001b[31m");
+    expect(stripAnsi(output)).not.toContain("\u001b");
+    expect(output).toContain("/tmp/log\\x1B[31m");
+    expect(output).toContain("cli\\x1B[31m");
+  });
+
+  it("renderRecord redacts bare URL credentials in JSON and escapes controls in human text", () => {
+    const hostile = record(BASE, "cli", "see https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/x\u0007");
+    const human = renderRecord(hostile, false);
+    expect(human).not.toContain("\u0007");
+    expect(human).not.toContain("EXAMPLE_SECRET");
+    expect(human).toContain("***@example.com/x");
+    expect(human).toContain("\\x07");
+
+    const json = renderRecord(hostile, true);
+    const parsed = JSON.parse(json) as LogRecord;
+    expect(parsed.message).toContain("***@example.com/x");
+    expect(parsed.message).toContain("\u0007");
+  });
+
+  it("renderRecord redacts credential-shaped fields keys in JSON and human output", () => {
+    const hostile = record(BASE, "cli", "event", {
+      fields: {
+        "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/field": "secret-field",
+        "https://ONLY_USER@example.com/other": "username-field",
+        plain_key: "ok",
+      },
+    });
+
+    const json = renderRecord(hostile, true);
+    expect(json.includes("\n")).toBe(false);
+    for (const secret of ["EXAMPLE_USER", "EXAMPLE_SECRET", "ONLY_USER"]) {
+      expect(json).not.toContain(secret);
+    }
+    const parsed = JSON.parse(json) as LogRecord;
+    const fields = parsed.fields as Record<string, unknown>;
+    expect(fields["https://***@example.com/field"]).toBe("secret-field");
+    expect(fields["https://***@example.com/other"]).toBe("username-field");
+    expect(fields.plain_key).toBe("ok");
+    expect(Object.keys(fields)).toHaveLength(3);
+    for (const key of Object.keys(fields)) {
+      expect(key).not.toContain("EXAMPLE_USER");
+      expect(key).not.toContain("EXAMPLE_SECRET");
+      expect(key).not.toContain("ONLY_USER");
+    }
+
+    const human = renderRecord(hostile, false);
+    for (const secret of ["EXAMPLE_USER", "EXAMPLE_SECRET", "ONLY_USER"]) {
+      expect(human).not.toContain(secret);
+    }
+    expect(human).toContain("https://***@example.com/field");
+    expect(human).toContain("https://***@example.com/other");
+    expect(human).toContain("plain_key");
+  });
+
+  it("keeps an ordinary role-spec field key byte-identical in the human line", () => {
+    const ordinary = record(BASE, "cli", "event", {
+      fields: { "my-registry:my-role@2.0.0": "spec" },
+    });
+    expect(renderRecord(ordinary, false)).toContain('my-registry:my-role@2.0.0="spec"');
+  });
+
+  it("redacts scheme-less Unicode and URL-punctuation usernames in fields through the real CLI --json output", () => {
+    const hostile = record(
+      BASE,
+      "cli",
+      "seen: (用户名:密码@host/unicode) (user~name:secret@host/tilde) (user!name:secret@host/bang)",
+      {
+        fields: {
+          "用户名:密码@host/unicode": "用户名:密码@host/unicode",
+          "user~name:secret@host/tilde": "user~name:secret@host/tilde",
+          "user!name:secret@host/bang": "user!name:secret@host/bang",
+          tags: [
+            "用户名:密码@host/unicode",
+            "user~name:secret@host/tilde",
+            "user!name:secret@host/bang",
+          ],
+          plain_key: "ok",
+        },
+      },
+    );
+    writeChannel("cli.log", [hostile]);
+
+    const run = runRoleboxCli(["logs", "--json", "--log-dir", dir], {
+      env: isolatedCliEnv(dir),
+    });
+    expect(run.exitCode, run.stderr).toBe(0);
+    for (const leak of ["用户名", "密码", "user~name", "user!name", "secret"]) {
+      expect(run.rawStdout).not.toContain(leak);
+      expect(run.stderr).not.toContain(leak);
+    }
+    const lines = run.rawStdout.trimEnd().split("\n");
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as LogRecord;
+    expect(parsed.message).toBe(
+      "seen: (***@host/unicode) (***@host/tilde) (***@host/bang)",
+    );
+    const fields = parsed.fields as Record<string, unknown>;
+    expect(fields).toEqual({
+      "***@host/unicode": "***@host/unicode",
+      "***@host/tilde": "***@host/tilde",
+      "***@host/bang": "***@host/bang",
+      tags: ["***@host/unicode", "***@host/tilde", "***@host/bang"],
+      plain_key: "ok",
+    });
+    for (const key of Object.keys(fields)) {
+      expect(key).not.toContain("用户名");
+      expect(key).not.toContain("user~name");
+      expect(key).not.toContain("user!name");
+      expect(key).not.toContain("secret");
+    }
+  });
+
+  it("redacts scheme-less Unicode and URL-punctuation usernames in fields on the human line", () => {
+    const hostile = record(BASE, "cli", "event", {
+      fields: {
+        "用户名:密码@host/unicode": "用户名:密码@host/unicode",
+        "user~name:secret@host/tilde": "user~name:secret@host/tilde",
+        "user!name:secret@host/bang": "user!name:secret@host/bang",
+        plain_key: "ok",
+      },
+    });
+
+    const human = renderRecord(hostile, false);
+    for (const leak of ["用户名", "密码", "user~name", "user!name", "secret"]) {
+      expect(human).not.toContain(leak);
+    }
+    expect(human).toContain('***@host/unicode="***@host/unicode"');
+    expect(human).toContain('***@host/tilde="***@host/tilde"');
+    expect(human).toContain('***@host/bang="***@host/bang"');
+    expect(human).toContain('plain_key="ok"');
+  });
+
+  it("redacts credential-shaped fields keys through the real CLI --json output", () => {
+    const hostile = record(BASE, "cli", "event", {
+      fields: {
+        "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/field": "secret-field",
+        "https://ONLY_USER@example.com/other": "username-field",
+        plain_key: "ok",
+      },
+    });
+    writeChannel("cli.log", [hostile]);
+
+    const run = runRoleboxCli(["logs", "--json", "--log-dir", dir], {
+      env: isolatedCliEnv(dir),
+    });
+    expect(run.exitCode, run.stderr).toBe(0);
+    for (const secret of ["EXAMPLE_USER", "EXAMPLE_SECRET", "ONLY_USER"]) {
+      expect(run.rawStdout).not.toContain(secret);
+      expect(run.stderr).not.toContain(secret);
+    }
+    const lines = run.rawStdout.trimEnd().split("\n");
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as LogRecord;
+    const fields = parsed.fields as Record<string, unknown>;
+    expect(fields["https://***@example.com/field"]).toBe("secret-field");
+    expect(fields["https://***@example.com/other"]).toBe("username-field");
+    expect(fields.plain_key).toBe("ok");
+    expect(Object.keys(fields)).toHaveLength(3);
+    for (const key of Object.keys(fields)) {
+      expect(key).not.toContain("EXAMPLE_USER");
+      expect(key).not.toContain("EXAMPLE_SECRET");
+      expect(key).not.toContain("ONLY_USER");
+    }
   });
 });
