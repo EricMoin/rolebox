@@ -1,4 +1,5 @@
 import { defineCommand } from "citty";
+import { withSubcommandDispatch } from "../command-dispatch.ts";
 import { stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { benchmarkSuiteTargets, collectGitRoleReferences, loadBenchmarkSuite } from "../../benchmark/spec.ts";
@@ -13,11 +14,16 @@ import {
   type SuiteRoleLockEntry,
 } from "../../benchmark/role-source.ts";
 import { describeRoleSources } from "./bench-roles-describe.ts";
+import { escapeErrorForDisplay } from "../display-safety.ts";
+import { reportFailureLine } from "../support/errors.ts";
+import { writeJson, writeStderrLine } from "../support/output.ts";
 
 const suiteArg = { type: "positional" as const, required: false, description: "Suite directory or suite.yaml" };
 
 function controlledError(error: unknown): string {
-  return error instanceof Error && error.message.length > 0 ? error.message : "the operation failed";
+  return error instanceof Error && error.message.length > 0
+    ? escapeErrorForDisplay(error)
+    : "the operation failed";
 }
 
 /**
@@ -56,10 +62,11 @@ const lockCommand = defineCommand({
     suite: suiteArg,
     role: { type: "string", description: "Recompute only this role id; other lock entries must already be valid" },
     offline: { type: "boolean", default: false, description: "Resolve only exact commits that are cached or already locked" },
+    json: { type: "boolean", description: "Output as JSON (default)" },
   },
   async run({ args }) {
     if (args.suite === undefined || args.suite.length === 0) {
-      console.error("Missing suite argument; usage: rolebox bench roles lock <suite> [--role <roleId>] [--offline]");
+      writeStderrLine("Missing suite argument; usage: rolebox bench roles lock <suite> [--role <roleId>] [--offline]");
       process.exitCode = 2;
       return;
     }
@@ -114,7 +121,7 @@ const lockCommand = defineCommand({
       }
       const sorted = [...entries].sort((left, right) => (left.roleId < right.roleId ? -1 : left.roleId > right.roleId ? 1 : 0));
       await writeSuiteLock(collection.suiteDirectory, { schemaVersion: 1, roles: sorted });
-      console.log(JSON.stringify({
+      writeJson({
         suite: collection.suiteId,
         lock: "roles.lock.json",
         roles: sorted.map((entry) => ({
@@ -126,20 +133,19 @@ const lockCommand = defineCommand({
           files: entry.files,
           bytes: entry.bytes,
         })),
-      }, null, 2));
+      }, 2);
     } catch (error) {
-      console.error(controlledError(error));
-      process.exitCode = 2;
+      reportFailureLine(controlledError(error), { prefix: false, exitCode: 2 });
     }
   },
 });
 
 const checkCommand = defineCommand({
   meta: { name: "check", description: "Verify suite git role references, lock and cache offline" },
-  args: { suite: suiteArg },
+  args: { suite: suiteArg, json: { type: "boolean", description: "Output as JSON (default)" } },
   async run({ args }) {
     if (args.suite === undefined || args.suite.length === 0) {
-      console.error("Missing suite argument; usage: rolebox bench roles check <suite>");
+      writeStderrLine("Missing suite argument; usage: rolebox bench roles check <suite>");
       process.exitCode = 2;
       return;
     }
@@ -148,7 +154,7 @@ const checkCommand = defineCommand({
       resolved = await resolveSuitePath(args.suite);
       await stat(resolved.suitePath);
     } catch {
-      console.error("Benchmark suite does not exist");
+      writeStderrLine("Benchmark suite does not exist");
       process.exitCode = 2;
       return;
     }
@@ -172,24 +178,23 @@ const checkCommand = defineCommand({
       if (loaded.interaction?.simulator?.role !== undefined) {
         digests.set(loaded.interaction.simulator.role.id, loaded.interaction.simulator.role.digest);
       }
-      console.log(JSON.stringify({
+      writeJson({
         valid: true,
         suite: loaded.suite.id,
         roleSources: describeRoleSources(loaded, digests) ?? [],
-      }, null, 2));
+      }, 2);
     } catch (error) {
-      console.error(controlledError(error));
-      process.exitCode = checkExitCode(error);
+      reportFailureLine(controlledError(error), { prefix: false, exitCode: checkExitCode(error) });
     } finally {
       await resolver.dispose();
     }
   },
 });
 
-export default defineCommand({
+export default withSubcommandDispatch(defineCommand({
   meta: { name: "roles", description: "Inspect and lock git role sources referenced by a benchmark suite" },
   subCommands: {
     lock: lockCommand,
     check: checkCommand,
   },
-});
+}));

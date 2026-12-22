@@ -121,6 +121,21 @@ describe("benchmark CLI scaffolding", () => {
     expect(jsonOutput(validation.stdout)).toMatchObject({ valid: true, cases: 3, trials: 3 });
     expect(await readFile(join(env.ROLEBOX_DATA_DIR!, "cache", "version-check.json"), "utf8")).toBe(cacheContents);
   });
+
+  it("escapes data-derived SGR in the created benchmark path under NO_COLOR and piped stdout", async () => {
+    const parent = join(root, "parent\u001b[31m");
+    await mkdir(parent, { recursive: true });
+    const suite = join(parent, "suite");
+
+    const initialized = await cli("init", suite);
+
+    expect(initialized.code, initialized.stderr).toBe(0);
+    expect(initialized.stderr).toBe("");
+    expect(initialized.stdout).toContain("Created benchmark:");
+    expect(initialized.stdout).not.toContain("\u001b");
+    expect(initialized.stdout).toContain("parent\\x1B[31m");
+    expect(initialized.stdout).toContain("suite");
+  });
 });
 
 describe.skipIf(!available || process.platform === "win32")("benchmark CLI with a real dsh host and offline provider", () => {
@@ -226,6 +241,79 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     expect(saved.summary).toMatchObject({ passedTrials: 2, successRate: 1, coverage: 1 });
     expect(await readFile(join(env.ROLEBOX_DATA_DIR!, "cache", "version-check.json"), "utf8")).toBe(cacheContents);
   }, 45_000);
+
+  it("suppresses progress with run --json and emits NDJSON summaries with watch --json", async () => {
+    await initialize();
+    await configure();
+
+    const executed = await cli("run", suiteDirectory, "--json");
+    expect(executed.code, executed.stderr).toBe(0);
+    expect(executed.stdout).not.toContain("fixture-case #");
+    expect(executed.stdout.trim().startsWith("{")).toBe(true);
+    expect(JSON.parse(executed.stdout)).toMatchObject({
+      plannedTrials: 1,
+      recordedTrials: 1,
+      passedTrials: 1,
+      failedTrials: 0,
+    });
+
+    const outputDirectory = join(root, "watch-json-results");
+    const child = spawnProcess([
+      process.execPath,
+      entry,
+      "bench",
+      "watch",
+      suiteDirectory,
+      "--output",
+      outputDirectory,
+      "--json",
+    ], { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    let stdout = "";
+    let stderr = "";
+    const output = capture(child.stdout, (text) => { stdout += text; });
+    const errors = capture(child.stderr, (text) => { stderr += text; });
+    try {
+      const deadline = Date.now() + 30_000;
+      let summary: Record<string, unknown> | undefined;
+      while (summary === undefined) {
+        const line = stdout.split("\n").find((item) => item.trim().startsWith("{"));
+        if (line !== undefined) {
+          summary = JSON.parse(line) as Record<string, unknown>;
+          break;
+        }
+        if (child.exitCode !== null) throw new Error(`Watch --json exited before a summary: ${stderr}`);
+        if (Date.now() >= deadline) throw new Error(`Watch --json did not publish a summary: ${stderr}`);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(summary).toMatchObject({
+        current: true,
+        plannedTrials: 1,
+        recordedTrials: 1,
+        passedTrials: 1,
+      });
+      child.kill("SIGINT");
+      let stopTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        stopTimer = setTimeout(() => child.kill("SIGKILL"), 5_000);
+        expect(await child.exited).toBe(130);
+      } finally {
+        clearTimeout(stopTimer);
+      }
+      await Promise.all([output, errors]);
+      expect(stdout).not.toContain("Watching benchmark inputs");
+      expect(stdout).not.toContain("fixture-case #");
+      const lines = stdout.trim().split("\n").filter((line) => line.length > 0);
+      expect(lines.length).toBeGreaterThanOrEqual(1);
+      for (const line of lines) expect(() => JSON.parse(line)).not.toThrow();
+      expect(stderr).toBe("");
+      expect(await readdir(env.TMPDIR!)).toEqual([]);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGINT");
+      const timer = setTimeout(() => { if (child.exitCode === null) child.kill("SIGKILL"); }, 5_000);
+      try { await child.exited; await Promise.all([output, errors]); }
+      finally { clearTimeout(timer); }
+    }
+  }, 60_000);
 
   it("exits 1 for scored assertion failures while retaining a complete run", async () => {
     await initialize();

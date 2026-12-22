@@ -1,6 +1,10 @@
 import { defineCommand } from "citty";
 import { basename, join, resolve } from "node:path";
+import { withSubcommandDispatch } from "../command-dispatch.ts";
 import { getDataDir } from "../paths.ts";
+import { escapeForDisplay, stringifyJsonForDisplay } from "../display-safety.ts";
+import { writeJson, writeJsonText, writeNdjson, writeStderrLine, writeStdoutLine } from "../support/output.ts";
+import { UsageError } from "../support/errors.ts";
 import { benchmarkSuiteTargets, loadBenchmarkSuite } from "../../benchmark/spec.ts";
 import { scaffoldBenchmark } from "../../benchmark/scaffold.ts";
 import { readBenchmarkRoleConfig, snapshotBenchmarkTargetRoles } from "../../benchmark/snapshot.ts";
@@ -28,6 +32,7 @@ import {
 } from "../../benchmark/compare.ts";
 import baselineCommand, { benchmarkBaselineDirectory, readNamedBenchmarkBaseline } from "./bench-baseline.ts";
 import rolesCommand from "./bench-roles.ts";
+import runsCommand from "./bench-runs.ts";
 import { collectRoleDigests, describeRoleSources } from "./bench-roles-describe.ts";
 
 const suiteArg = { type: "positional" as const, required: true, description: "Suite directory or suite.yaml" };
@@ -36,6 +41,10 @@ const allowCrossRoleArg = {
   type: "boolean" as const,
   default: false,
   description: "Explicitly allow historical comparison across different primary roles",
+};
+const jsonArg = {
+  type: "boolean" as const,
+  description: "Output as JSON",
 };
 const progressLine = (trial: { candidateId?: string; caseId: string; repetition: number; result: { status: string }; grade: { verdict: string } }): string =>
   `${trial.candidateId !== undefined ? `${trial.candidateId} ` : ""}${trial.caseId} #${trial.repetition + 1}: ${trial.result.status} / ${trial.grade.verdict}`;
@@ -57,7 +66,7 @@ function progressPrinter(stallTimeoutMs: number): (event: BenchmarkProgressEvent
     const due = previous === undefined || now - previous.lastAt >= 5_000;
     states.set(event.trialId, { lastAt: previous?.lastAt ?? now, ...(phase !== undefined ? { phase } : previous?.phase !== undefined ? { phase: previous.phase } : {}), stalled });
     if (first || phaseChange || stalledTransition || due) {
-      console.log(formatProgressLine(event, stallTimeoutMs));
+      writeStdoutLine(formatProgressLine(event, stallTimeoutMs));
       states.set(event.trialId, { lastAt: now, ...(phase !== undefined ? { phase } : {}), stalled });
     }
   };
@@ -81,19 +90,28 @@ function candidatePresetInfo(
   return preset === undefined ? undefined : { id: preset.id, source: preset.source, digest: preset.digest };
 }
 
-export default defineCommand({
+export default withSubcommandDispatch(defineCommand({
   meta: { name: "bench", description: "Run trusted local role benchmarks on dsh" },
   subCommands: {
     baseline: baselineCommand,
     roles: rolesCommand,
+    runs: runsCommand,
     init: defineCommand({
       meta: { name: "init", description: "Create a benchmark starter directory" },
-      args: { directory: { ...suiteArg, description: "New benchmark directory" }, template: { type: "enum", options: ["response", "code-fix", "full-chain"], default: "response" } },
-      async run({ args }) { console.log(`Created benchmark: ${await scaffoldBenchmark(args.directory!, args.template)}`); },
+      args: { directory: { ...suiteArg, description: "New benchmark directory" }, template: { type: "enum", options: ["response", "code-fix", "full-chain"], default: "response" }, json: jsonArg },
+      async run({ args }) {
+        const template = args.template ?? "response";
+        const directory = await scaffoldBenchmark(args.directory!, template);
+        if (args.json === true) {
+          writeJson({ directory, template }, 2);
+        } else {
+          writeStdoutLine(`Created benchmark: ${directory}`);
+        }
+      },
     }),
     validate: defineCommand({
       meta: { name: "validate", description: "Check suite, cases, roles, judge and grader self-tests without executing plugins" },
-      args: { suite: suiteArg },
+      args: { suite: suiteArg, json: jsonArg },
       async run({ args }) {
         const loaded = await loadBenchmarkSuite(args.suite!);
         const snapshot = await snapshotSuiteRoles(loaded);
@@ -131,7 +149,7 @@ export default defineCommand({
           ...(loaded.interaction?.simulator?.role !== undefined ? { simulatorRole: loaded.interaction.simulator.role } : {}),
         });
         const roleSources = describeRoleSources(loaded, roleSourceDigests);
-        console.log(JSON.stringify({
+        writeJson({
           valid: true,
           suite: loaded.suite.id,
           cases: loaded.cases.length,
@@ -160,12 +178,12 @@ export default defineCommand({
             : {}),
           ...(loaded.interaction !== undefined ? { interaction: describeBenchmarkInteraction(loaded) } : {}),
           graders,
-        }, null, 2));
+        }, 2);
       },
     }),
     doctor: defineCommand({
       meta: { name: "doctor", description: "Check installed dsh modules without starting a model request" },
-      args: { suite: suiteArg },
+      args: { suite: suiteArg, json: jsonArg },
       async run({ args }) {
         const loaded = await loadBenchmarkSuite(args.suite!);
         const doctorSnapshot = await snapshotSuiteRoles(loaded);
@@ -224,7 +242,7 @@ export default defineCommand({
         const interactionRuntime = interactionConfigured
           ? doctorInteractionRuntime(loaded.suite.host.moduleRoot)
           : undefined;
-        console.log(JSON.stringify({
+        writeJson({
           ...result,
           presetRuntime,
           pluginsConfigured: loaded.suite.host.plugins.length > 0,
@@ -246,7 +264,7 @@ export default defineCommand({
           gradersTests: loaded.graders?.tests.length ?? 0,
           ...(interactionRuntime !== undefined ? { interactionConfigured: true, interactionRuntime } : {}),
           liveExecutionVerified: false,
-        }, null, 2));
+        }, 2);
         const presetRuntimeUnusable = selectedPresets.length > 0
           && (!presetRuntime.loaderResolvable || !presetRuntime.registryResolvable || !presetRuntime.declarationResolvable);
         if (!result.available || loaded.suite.host.plugins.length === 0
@@ -262,10 +280,12 @@ export default defineCommand({
         resume: { type: "string", description: "Resume an existing saved run directory or run id" },
         baseline: baselineArg,
         "allow-cross-role": allowCrossRoleArg,
+        json: { ...jsonArg, description: "Suppress progress lines and print only the final JSON summary" },
       },
       async run({ args }) {
         const baseline = args.baseline !== undefined ? readNamedBenchmarkBaseline(args.baseline) : undefined;
         const allowCrossRole = args["allow-cross-role"] === true;
+        const jsonOutput = args.json === true;
         const loaded = await loadBenchmarkSuite(args.suite!);
         const host = doctorDshRuntime(loaded.suite.host.moduleRoot, loaded.cases.some(item => !!item.workspace));
         if (!host.available) throw new Error(host.diagnostic ?? "dsh runtime is unavailable");
@@ -277,8 +297,10 @@ export default defineCommand({
         try {
           const result = await runBenchmark(loaded, {
             outputDirectory: args.output ?? join(getDataDir(), "benchmarks"), signal: controller.signal,
-            onTrial: trial => console.log(progressLine(trial)),
-            onProgress: progressPrinter(effectiveStallTimeoutMs(loaded.suite.run)),
+            ...(!jsonOutput ? {
+              onTrial: (trial: Parameters<typeof progressLine>[0]) => writeStdoutLine(progressLine(trial)),
+              onProgress: progressPrinter(effectiveStallTimeoutMs(loaded.suite.run)),
+            } : {}),
             ...(args.resume !== undefined ? { resumeDirectory: args.resume } : {}),
           });
           const comparison = baseline === undefined
@@ -286,9 +308,9 @@ export default defineCommand({
             : baseline.record.candidates === undefined && result.record.candidates === undefined
               ? compareBenchmarkRuns(baseline.record, result.record, { allowCrossRole })
               : compareBenchmarkMatrixRuns(baseline.record, result.record, { allowCrossRole });
-          console.log(JSON.stringify({ directory: result.directory, ...summarizeBenchmarkRun(result.record),
+          writeJson({ directory: result.directory, ...summarizeBenchmarkRun(result.record),
             ...(result.resume !== undefined ? { resume: result.resume } : {}),
-            ...(baseline ? { baseline: { name: baseline.name, revision: baseline.revision }, ...(comparison !== undefined ? { comparison } : {}) } : {}) }, null, 2));
+            ...(baseline ? { baseline: { name: baseline.name, revision: baseline.revision }, ...(comparison !== undefined ? { comparison } : {}) } : {}) }, 2);
           process.exitCode = controller.signal.aborted ? 130 : result.record.status !== "completed" ? 2 : result.record.trials.some(trial => trial.grade.verdict === "fail") ? 1 : 0;
         } finally {
           process.off("SIGINT", cancel);
@@ -303,24 +325,30 @@ export default defineCommand({
         output: { type: "string", description: "Parent directory for results" },
         baseline: baselineArg,
         "allow-cross-role": allowCrossRoleArg,
+        json: { ...jsonArg, description: "Emit one JSON summary line per completed watch run and suppress progress lines" },
       },
       async run({ args }) {
         const baseline = args.baseline !== undefined ? readNamedBenchmarkBaseline(args.baseline) : undefined;
+        const jsonOutput = args.json === true;
         const controller = new AbortController();
         const cancel = (): void => controller.abort();
         process.on("SIGINT", cancel);
         process.on("SIGTERM", cancel);
-        console.log("Watching benchmark inputs; press Ctrl+C to stop.");
+        if (!jsonOutput) writeStdoutLine("Watching benchmark inputs; press Ctrl+C to stop.");
         try {
           await watchBenchmark(args.suite!, {
             outputDirectory: args.output ?? join(getDataDir(), "benchmarks"), signal: controller.signal,
             baseline: baseline?.record,
             allowCrossRole: args["allow-cross-role"] === true,
-            onTrial: trial => console.log(progressLine(trial)),
-            onRun: result => console.log(JSON.stringify({ directory: result.directory, current: result.current, ...summarizeBenchmarkRun(result.record),
-              ...(baseline ? { baseline: { name: baseline.name, revision: baseline.revision } } : {}),
-              ...(result.comparison ? { comparison: result.comparison } : {}) }, null, 2)),
-            onDiagnostic: message => console.error(message),
+            ...(!jsonOutput ? { onTrial: (trial: Parameters<typeof progressLine>[0]) => writeStdoutLine(progressLine(trial)) } : {}),
+            onRun: result => {
+              const output = { directory: result.directory, current: result.current, ...summarizeBenchmarkRun(result.record),
+                ...(baseline ? { baseline: { name: baseline.name, revision: baseline.revision } } : {}),
+                ...(result.comparison ? { comparison: result.comparison } : {}) };
+              if (jsonOutput) writeNdjson(output);
+              else writeJson(output, 2);
+            },
+            onDiagnostic: message => writeStderrLine(escapeForDisplay(message)),
           });
           if (controller.signal.aborted) process.exitCode = 130;
         } finally {
@@ -334,38 +362,43 @@ export default defineCommand({
       args: {
         suite: suiteArg,
         format: { type: "enum", options: ["json", "text"], default: "json" },
+        json: jsonArg,
       },
       async run({ args }) {
+        if (args.json === true && args.format === "text") {
+          throw new UsageError("--json cannot be combined with --format text");
+        }
+        const format: string = args.json === true ? "json" : (args.format ?? "json");
         let loaded;
         try {
           loaded = await loadBenchmarkSuite(args.suite!);
         } catch (error) {
-          console.error(error instanceof Error ? error.message : String(error));
+          writeStderrLine(escapeForDisplay(error instanceof Error ? error.message : String(error)));
           process.exitCode = 2;
           return;
         }
         if (!loaded.graders) {
-          console.error("Configure graders in suite.yaml with a graders JSONL file before running self-tests.");
+          writeStderrLine("Configure graders in suite.yaml with a graders JSONL file before running self-tests.");
           process.exitCode = 2;
           return;
         }
         const report = await testBenchmarkGraders(loaded);
-        if (args.format === "text") {
+        if (format === "text") {
           for (const test of report.tests) {
             const expectedRole = test.expected.role ? ` (role ${test.expected.role})` : "";
             const observedRole = test.observed.role ? ` (role ${test.observed.role})` : "";
             const expectedPreset = test.expected.preset ? ` (preset ${test.expected.preset})` : "";
             const observedPreset = test.observed.preset ? ` (preset ${test.observed.preset})` : "";
-            console.log(`${test.id} [${test.kind}] expected ${test.expected.verdict}${expectedRole}${expectedPreset}, observed ${test.observed.verdict}${observedRole}${observedPreset}: ${test.matched ? "match" : "MISMATCH"}${test.error ? ` — ${test.error}` : ""}`);
+            writeStdoutLine(`${test.id} [${test.kind}] expected ${test.expected.verdict}${expectedRole}${expectedPreset}, observed ${test.observed.verdict}${observedRole}${observedPreset}: ${test.matched ? "match" : "MISMATCH"}${test.error ? ` — ${test.error}` : ""}`);
           }
           if (report.coverage.missing.length) {
-            console.log(`Missing coverage: ${report.coverage.missing.map((entry) => `${entry.kind} ${entry.polarity}`).join(", ")}`);
+            writeStdoutLine(`Missing coverage: ${report.coverage.missing.map((entry) => `${entry.kind} ${entry.polarity}`).join(", ")}`);
           }
-          if (report.coverage.missingJudgeInfra) console.log("Missing coverage: llm_judge infra or timeout sample");
-          if (report.coverage.missingJudgePreset) console.log("Missing coverage: judge preset activation sample");
-          console.log(`Coverage: ${report.coverage.complete ? "complete" : "incomplete"}; ${report.tests.filter((test) => test.matched).length}/${report.tests.length} tests matched`);
+          if (report.coverage.missingJudgeInfra) writeStdoutLine("Missing coverage: llm_judge infra or timeout sample");
+          if (report.coverage.missingJudgePreset) writeStdoutLine("Missing coverage: judge preset activation sample");
+          writeStdoutLine(`Coverage: ${report.coverage.complete ? "complete" : "incomplete"}; ${report.tests.filter((test) => test.matched).length}/${report.tests.length} tests matched`);
         } else {
-          console.log(JSON.stringify({ suite: report.suite, tests: report.tests, coverage: report.coverage }, null, 2));
+          writeJson({ suite: report.suite, tests: report.tests, coverage: report.coverage }, 2);
         }
         process.exitCode = !report.coverage.complete ? 2 : report.tests.some((test) => !test.matched) ? 1 : 0;
       },
@@ -380,8 +413,13 @@ export default defineCommand({
         "allow-cross-role": allowCrossRoleArg,
         "baseline-candidate": { type: "string", description: "Candidate id for a matrix baseline run" },
         candidate: { type: "string", description: "Candidate id for a matrix candidate run" },
+        json: jsonArg,
       },
       async run({ args }) {
+        if (args.json === true && args.format === "html") {
+          throw new UsageError("--json cannot be combined with --format html");
+        }
+        const format: string = args.json === true ? "json" : (args.format ?? "json");
         if (Boolean(args.baseline) === Boolean(args.against)) throw new Error("Specify exactly one of --baseline or --against");
         const directory = resolve(args.directory!);
         const candidate = readBenchmarkRun(directory);
@@ -392,18 +430,26 @@ export default defineCommand({
           ...(args["baseline-candidate"] !== undefined ? { baselineCandidate: args["baseline-candidate"] } : {}),
           ...(args.candidate !== undefined ? { candidateCandidate: args.candidate } : {}),
         });
-        const body = args.format === "html" ? renderBenchmarkComparisonHtml(comparison) : JSON.stringify(comparison, null, 2);
+        const body = format === "html" ? renderBenchmarkComparisonHtml(comparison) : stringifyJsonForDisplay(comparison, 2);
         if (args.output) {
           const directories = baselineDirectory ? [directory, baselineDirectory] : [directory];
-          console.log(`Comparison: ${await writeBenchmarkReport(directories, args.output, body, [benchmarkBaselineDirectory()])}`);
-        } else console.log(body);
+          writeStdoutLine(`Comparison: ${await writeBenchmarkReport(directories, args.output, body, [benchmarkBaselineDirectory()])}`);
+        } else if (format === "json") {
+          writeJsonText(body);
+        } else {
+          writeStdoutLine(body);
+        }
         process.exitCode = comparison.comparable && comparison.complete ? 0 : 2;
       },
     }),
     report: defineCommand({
       meta: { name: "report", description: "Read a saved run and render an offline report" },
-      args: { directory: { ...suiteArg, description: "Saved run directory" }, format: { type: "enum", options: ["html", "json"], default: "html" }, output: { type: "string", description: "Report destination" } },
+      args: { directory: { ...suiteArg, description: "Saved run directory" }, format: { type: "enum", options: ["html", "json"], description: "Report format (html|json; default: html)" }, output: { type: "string", description: "Report destination" }, json: jsonArg },
       async run({ args }) {
+        if (args.json === true && args.format !== undefined && args.format !== "json") {
+          throw new UsageError("--json cannot be combined with --format html");
+        }
+        const format: string = args.json === true ? "json" : (args.format ?? "html");
         const directory = resolve(args.directory!);
         const record = readBenchmarkRun(directory);
         const summary = summarizeBenchmarkRun(record);
@@ -418,17 +464,17 @@ export default defineCommand({
             }
           }
         }
-        const body = args.format === "json"
-          ? JSON.stringify({
+        const body = format === "json"
+          ? stringifyJsonForDisplay({
             run: record,
             summary,
             judgeScores,
             ...(candidateComparisons !== undefined ? { candidateComparisons } : {}),
-          }, null, 2)
+          }, 2)
           : renderBenchmarkHtml(record);
-        const output = args.output ? resolve(args.output) : join(directory, args.format === "json" ? "report.json" : "report.html");
-        console.log(`Report: ${await writeBenchmarkReport(directory, output, body, [benchmarkBaselineDirectory()])}`);
+        const output = args.output ? resolve(args.output) : join(directory, format === "json" ? "report.json" : "report.html");
+        writeStdoutLine(`Report: ${await writeBenchmarkReport(directory, output, body, [benchmarkBaselineDirectory()])}`);
       },
     }),
   },
-});
+}));

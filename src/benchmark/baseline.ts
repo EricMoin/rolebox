@@ -112,5 +112,33 @@ export class BenchmarkBaselineStore {
     return this.db.query(`${selection} WHERE h.name = ? ORDER BY h.seq`).all(name).map(row => information(readBaseline(row)));
   }
 
+  /** Remove every saved revision of one baseline and its unreferenced records. */
+  delete(name: string): { name: string; revisions: number } {
+    validateName(name);
+    return this.db.transaction(() => {
+      const row = this.db.query("SELECT COUNT(*) AS count FROM history WHERE name = ?").get(name) as { count: number };
+      const revisions = Number(row.count);
+      if (revisions === 0) throw new Error("Benchmark baseline was not found");
+      this.db.run("DELETE FROM history WHERE name = ?", name);
+      this.db.run("DELETE FROM records WHERE digest NOT IN (SELECT DISTINCT record_digest FROM history)");
+      return { name, revisions };
+    })();
+  }
+
+  /** Move every saved revision to a new unused baseline name. */
+  rename(from: string, to: string): BenchmarkBaseline {
+    validateName(from);
+    validateName(to);
+    if (from === to) throw new Error("New baseline name must differ from the current name");
+    return this.db.transaction(() => {
+      const source = this.db.query("SELECT COUNT(*) AS count FROM history WHERE name = ?").get(from) as { count: number };
+      if (Number(source.count) === 0) throw new Error("Benchmark baseline was not found");
+      const target = this.db.query("SELECT COUNT(*) AS count FROM history WHERE name = ?").get(to) as { count: number };
+      if (Number(target.count) > 0) throw new Error(`Benchmark baseline already exists: ${to}`);
+      this.db.run("UPDATE history SET name = ? WHERE name = ?", to, from);
+      return this.get(to);
+    })();
+  }
+
   close(): void { this.db.close(); }
 }

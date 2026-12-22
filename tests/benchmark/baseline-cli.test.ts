@@ -9,6 +9,8 @@ import type { BenchmarkComparison, BenchmarkMatrixComparison } from "../../src/b
 import { BenchmarkStore, readBenchmarkRun } from "../../src/benchmark/store.ts";
 import { compositeRoleDigest } from "../../src/benchmark/digest.ts";
 import type { BenchmarkRunRecord } from "../../src/benchmark/types.ts";
+import { createDatabaseSync } from "../../src/memory/db-driver.ts";
+import { runRoleboxCliWithStdinTty } from "../helpers/cli-process.ts";
 import { matrixRunRecord } from "./fixtures/records.ts";
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
@@ -49,6 +51,20 @@ async function cli(...args: string[]): Promise<{ code: number; stdout: string; s
     if (timedOut) throw new Error("Benchmark baseline CLI fixture exceeded its deadline.");
     return { code, stdout, stderr };
   } finally { clearTimeout(deadline); }
+}
+
+async function cliTty(args: string[], input: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  const result = await runRoleboxCliWithStdinTty(["bench", ...args], { cwd: root, env, input });
+  return { code: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+}
+
+async function recordCount(): Promise<number> {
+  const db = createDatabaseSync(join(env.ROLEBOX_DATA_DIR!, "benchmarks", "baselines", "baselines.sqlite"), { readonly: true });
+  try {
+    return (db.query("SELECT COUNT(*) AS count FROM records").get() as { count: number }).count;
+  } finally {
+    db.close();
+  }
 }
 
 async function savedRun(name: string, options: { passes?: boolean[]; incomplete?: boolean; suiteDigest?: string; caseId?: string; missingRuntime?: boolean } = {}): Promise<string> {
@@ -167,6 +183,19 @@ describe("benchmark baseline and comparison CLI", () => {
     const rejected = await cli("baseline", "set", "partial", join(root, "partial"));
     expect(rejected.code).not.toBe(0);
     expect(rejected.stderr).toContain("complete scored run");
+  });
+
+  it("emits parseable comparison JSON preserving line-separator and C1 control characters", async () => {
+    const caseId = "case\u2028sep\u2029c1\u0085tail";
+    const baseline = await savedRun("baseline", { caseId });
+    const candidate = await savedRun("candidate", { caseId });
+    const result = await cli("compare", candidate, "--against", baseline, "--format", "json");
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain("\\x2028");
+    expect(result.stdout).not.toContain("\\x2029");
+    expect(result.stdout).not.toContain("\\x85");
+    const comparison = JSON.parse(result.stdout) as BenchmarkComparison;
+    expect(comparison.cases.map((item) => item.caseId)).toEqual([caseId]);
   });
 
   it("exports escaped offline HTML and equivalent JSON without changing saved evidence", async () => {
@@ -402,5 +431,238 @@ describe("benchmark baseline and comparison CLI with candidate matrices", () => 
     expect(singleJson.condition.candidateAlignment).toBe("single-target");
     expect(singleJson.baseline).not.toHaveProperty("candidateId");
     expect(singleJson.baseline.summary).not.toHaveProperty("candidates");
+  });
+});
+
+describe("benchmark baseline delete and rename CLI", () => {
+  it("deletes every revision, preserves shared references, and removes only unreferenced records", async () => {
+    const first = await savedRun("baseline", { passes: [false, true] });
+    const second = await savedRun("candidate");
+    expect((await cli("baseline", "set", "stable", first)).code).toBe(0);
+    expect((await cli("baseline", "set", "stable", second)).code).toBe(0);
+    expect((await cli("baseline", "set", "keeper", first)).code).toBe(0);
+    expect(await recordCount()).toBe(2);
+
+    const nonInteractive = await cli("baseline", "delete", "stable");
+    expect(nonInteractive.code).toBe(1);
+    expect(nonInteractive.stdout).toBe("");
+    expect(nonInteractive.stderr).toContain("interactive terminal");
+    expect(nonInteractive.stderr).toContain("--yes");
+
+    const jsonNonInteractive = await cli("baseline", "delete", "stable", "--json");
+    expect(jsonNonInteractive.code).toBe(1);
+    expect(jsonNonInteractive.stdout).toBe("");
+    expect(jsonNonInteractive.stderr).toContain("bench baseline delete --json");
+    expect(jsonNonInteractive.stderr).toContain("--yes");
+
+    const missing = await cli("baseline", "delete", "ghost", "--yes");
+    expect(missing.code).toBe(1);
+    expect(missing.stdout).toBe("");
+    expect(missing.stderr).toContain("Benchmark baseline was not found");
+
+    const missingJson = await cli("baseline", "delete", "ghost", "--yes", "--json");
+    expect(missingJson.code).toBe(1);
+    expect(missingJson.stdout).toBe("");
+    expect(missingJson.stderr).toContain("Benchmark baseline was not found");
+
+    const invalid = await cli("baseline", "delete", "../escape", "--yes");
+    expect(invalid.code).toBe(1);
+    expect(invalid.stdout).toBe("");
+    expect(invalid.stderr).toContain("Invalid benchmark baseline name");
+
+    const cancelled = await cliTty(["baseline", "delete", "stable"], "n\n");
+    expect(cancelled.code, cancelled.stderr).toBe(0);
+    expect(cancelled.stdout).toContain("Delete benchmark baseline stable? (y/N)");
+    expect(cancelled.stdout).toContain("Cancelled.");
+    expect(cancelled.stdout).not.toContain('"status"');
+    expect(JSON.parse((await cli("baseline", "history", "stable")).stdout)).toHaveLength(2);
+
+    const deleted = await cli("baseline", "delete", "stable", "--yes");
+    expect(deleted.code, deleted.stderr).toBe(0);
+    expect(JSON.parse(deleted.stdout)).toEqual({ status: "deleted", name: "stable", revisions: 2 });
+    expect(await recordCount()).toBe(1);
+
+    const keeper = await cli("baseline", "show", "keeper", "--json");
+    expect(keeper.code, keeper.stderr).toBe(0);
+    expect(JSON.parse(keeper.stdout)).toMatchObject({ name: "keeper", revision: 1, runId: "baseline" });
+
+    const gone = await cli("baseline", "show", "stable");
+    expect(gone.code).toBe(1);
+    expect(gone.stdout).toBe("");
+    expect(gone.stderr).toContain("Benchmark baseline was not found");
+
+    const compared = await cli("compare", second, "--baseline", "keeper");
+    expect(compared.code, compared.stderr).toBe(0);
+    expect(JSON.parse(compared.stdout)).toMatchObject({ comparable: true, complete: true });
+
+    const deletedKeeper = await cli("baseline", "delete", "keeper", "--yes", "--json");
+    expect(deletedKeeper.code, deletedKeeper.stderr).toBe(0);
+    expect(JSON.parse(deletedKeeper.stdout)).toEqual({ status: "deleted", name: "keeper", revisions: 1 });
+    expect(await recordCount()).toBe(0);
+  });
+
+  it("rejects --json deletion on a TTY without --yes and succeeds with --yes", async () => {
+    const source = await savedRun("baseline");
+    expect((await cli("baseline", "set", "tty-json-base", source)).code).toBe(0);
+    const recordsBefore = await recordCount();
+
+    const guarded = await cliTty(["baseline", "delete", "tty-json-base", "--json"], "y\n");
+    expect(guarded.code).toBe(1);
+    expect(guarded.stdout).toBe("");
+    expect(guarded.stderr).toContain("bench baseline delete --json");
+    expect(guarded.stderr).toContain("--yes");
+
+    expect(await recordCount()).toBe(recordsBefore);
+    const history = await cli("baseline", "history", "tty-json-base");
+    expect(history.code, history.stderr).toBe(0);
+    expect(JSON.parse(history.stdout)).toHaveLength(1);
+
+    const deleted = await cli("baseline", "delete", "tty-json-base", "--yes", "--json");
+    expect(deleted.code, deleted.stderr).toBe(0);
+    expect(JSON.parse(deleted.stdout)).toEqual({
+      status: "deleted",
+      name: "tty-json-base",
+      revisions: 1,
+    });
+    const gone = await cli("baseline", "show", "tty-json-base");
+    expect(gone.code).toBe(1);
+    expect(gone.stderr).toContain("Benchmark baseline was not found");
+  });
+
+  it("supports the -y alias for baseline deletion with the same JSON result", async () => {
+    const source = await savedRun("alias-source");
+    expect((await cli("baseline", "set", "alias-base", source)).code).toBe(0);
+
+    const deleted = await cli("baseline", "delete", "alias-base", "-y");
+    expect(deleted.code, deleted.stderr).toBe(0);
+    expect(JSON.parse(deleted.stdout)).toEqual({
+      status: "deleted",
+      name: "alias-base",
+      revisions: 1,
+    });
+    const gone = await cli("baseline", "show", "alias-base");
+    expect(gone.code).toBe(1);
+    expect(gone.stderr).toContain("Benchmark baseline was not found");
+  });
+
+  it("prompts on a TTY and deletes only when the confirmation is accepted", async () => {
+    const source = await savedRun("baseline");
+    expect((await cli("baseline", "set", "tty-base", source)).code).toBe(0);
+
+    const accepted = await cliTty(["baseline", "delete", "tty-base"], "y\n");
+    expect(accepted.code, accepted.stderr).toBe(0);
+    expect(accepted.stdout).toContain("Delete benchmark baseline tty-base? (y/N)");
+    expect(accepted.stdout).toContain('"status": "deleted"');
+    const payload = JSON.parse(accepted.stdout.slice(accepted.stdout.indexOf("{"))) as Record<string, unknown>;
+    expect(payload).toEqual({ status: "deleted", name: "tty-base", revisions: 1 });
+
+    const gone = await cli("baseline", "show", "tty-base");
+    expect(gone.code).toBe(1);
+    expect(gone.stderr).toContain("Benchmark baseline was not found");
+  });
+
+  it("renames all revisions, rejects conflicts or unchanged names, and preserves references", async () => {
+    const first = await savedRun("baseline", { passes: [false, true] });
+    const second = await savedRun("candidate");
+    const third = await savedRun("third-run");
+    expect((await cli("baseline", "set", "stable", first)).code).toBe(0);
+    expect((await cli("baseline", "set", "stable", second)).code).toBe(0);
+    expect((await cli("baseline", "set", "taken", third)).code).toBe(0);
+
+    const historyBefore = JSON.parse((await cli("baseline", "history", "stable")).stdout) as Array<{ revision: number; runId: string }>;
+    expect(historyBefore.map((entry) => [entry.revision, entry.runId])).toEqual([
+      [1, "baseline"],
+      [2, "candidate"],
+    ]);
+    const recordsBefore = await recordCount();
+
+    const conflict = await cli("baseline", "rename", "stable", "taken");
+    expect(conflict.code).toBe(1);
+    expect(conflict.stdout).toBe("");
+    expect(conflict.stderr).toContain("Benchmark baseline already exists: taken");
+
+    const unchanged = await cli("baseline", "rename", "stable", "stable");
+    expect(unchanged.code).toBe(1);
+    expect(unchanged.stdout).toBe("");
+    expect(unchanged.stderr).toContain("New baseline name must differ from the current name");
+
+    const missing = await cli("baseline", "rename", "ghost", "new-name");
+    expect(missing.code).toBe(1);
+    expect(missing.stdout).toBe("");
+    expect(missing.stderr).toContain("Benchmark baseline was not found");
+
+    const invalidName = await cli("baseline", "rename", "stable", "../outside");
+    expect(invalidName.code).toBe(1);
+    expect(invalidName.stdout).toBe("");
+    expect(invalidName.stderr).toContain("Invalid benchmark baseline name");
+
+    const stillStable = JSON.parse((await cli("baseline", "history", "stable")).stdout) as Array<{ revision: number; runId: string }>;
+    expect(stillStable.map((entry) => [entry.revision, entry.runId])).toEqual([
+      [1, "baseline"],
+      [2, "candidate"],
+    ]);
+    expect(JSON.parse((await cli("baseline", "history", "taken")).stdout)).toEqual([
+      expect.objectContaining({ name: "taken", revision: 1, runId: "third-run" }),
+    ]);
+
+    const renamed = await cli("baseline", "rename", "stable", "release-1", "--json");
+    expect(renamed.code, renamed.stderr).toBe(0);
+    const result = JSON.parse(renamed.stdout) as {
+      status: string;
+      from: string;
+      to: string;
+      revisions: number;
+      baseline: { name: string; revision: number; runId: string; summary: { successRate: number } };
+    };
+    expect(result).toMatchObject({
+      status: "renamed",
+      from: "stable",
+      to: "release-1",
+      revisions: 2,
+      baseline: { name: "release-1", revision: 2, runId: "candidate" },
+    });
+    expect(result.baseline.summary.successRate).toBe(1);
+    expect(await recordCount()).toBe(recordsBefore);
+
+    const history = JSON.parse((await cli("baseline", "history", "release-1")).stdout) as Array<{ revision: number; runId: string }>;
+    expect(history.map((entry) => [entry.revision, entry.runId])).toEqual([
+      [1, "baseline"],
+      [2, "candidate"],
+    ]);
+    const list = JSON.parse((await cli("baseline", "list")).stdout) as Array<{ name: string }>;
+    expect(list.map((entry) => entry.name)).toEqual(["release-1", "taken"]);
+
+    const oldName = await cli("baseline", "show", "stable");
+    expect(oldName.code).toBe(1);
+    expect(oldName.stdout).toBe("");
+    expect(oldName.stderr).toContain("Benchmark baseline was not found");
+
+    const compared = await cli("compare", second, "--baseline", "release-1");
+    expect(compared.code, compared.stderr).toBe(0);
+    expect(JSON.parse(compared.stdout)).toMatchObject({
+      mode: "historical",
+      comparable: true,
+      complete: true,
+    });
+  });
+
+  it("accepts --json consistently on existing baseline commands", async () => {
+    const source = await savedRun("baseline");
+    const set = await cli("baseline", "set", "named", source, "--json");
+    expect(set.code, set.stderr).toBe(0);
+    const info = JSON.parse(set.stdout) as Record<string, unknown>;
+    expect(info).toMatchObject({ name: "named", revision: 1, runId: "baseline" });
+
+    const show = await cli("baseline", "show", "named", "--json");
+    expect(show.code, show.stderr).toBe(0);
+    expect(JSON.parse(show.stdout)).toEqual(info);
+
+    const list = await cli("baseline", "list", "--json");
+    expect(list.code, list.stderr).toBe(0);
+    expect(JSON.parse(list.stdout)).toEqual([expect.objectContaining({ name: "named", revision: 1 })]);
+
+    const history = await cli("baseline", "history", "named", "--json");
+    expect(history.code, history.stderr).toBe(0);
+    expect(JSON.parse(history.stdout)).toHaveLength(1);
   });
 });

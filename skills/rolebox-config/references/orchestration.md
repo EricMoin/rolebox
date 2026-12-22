@@ -1448,3 +1448,37 @@ Usage results from new workers, judges and simulators carry additive `coverage` 
 Workers atomically rewrite a bounded `progress.json` (phases `boot`/`activate`/`drive`/`settle`/`teardown`, elapsed/heartbeat/activity timestamps, started/completed turn counters with bounded output previews, usage with coverage, orchestration counts only — no prompts, tool args, paths or ids). The parent keeps the last valid snapshot across corrupt writes and termination and stores only a summary in `result.progress`; live `bench run` progress lines are throttled (first snapshot, phase change, stall transition, then at most every 5 seconds) and never replace the completion line.
 
 `rolebox bench run <suite> --resume <run-directory|run-id>` continues a saved run (id resolved under `--output`, default `<dataDir>/benchmarks`). Before any mutation it validates suite digest, derived plan vs `plan.json`, role/preset/fixture snapshots, recorded runtime versions, budget equality, trial keys and termination confirmation; execution-relevant drift or unconfirmed termination is rejected. Confirmed scored `completed` and recorded `task_failure`/`task_timeout` trials are reused without a worker or store write; `completed`+`unscored`, `infra_error`, `invalid`, `cancelled` and missing trials rerun in place (same trial id/key, row replaced, old `artifacts/<trialId>` and `.staging-*` removed) and reused usage counts once toward the budget. Budget-cancelled trials rerun only when the recomputed budget is within; resuming with the same exhausted budget starts nothing and finalizes `incomplete`, so continuing with more budget needs a fresh run. An already completed fully reusable run is a validated no-op only when `run.json` is present and consistent with SQLite; a missing, corrupt or stale `run.json` is rewritten from the authoritative SQLite record without running trials or changing rows; `watch` never resumes.
+
+### Baseline and run-output management
+
+Named baseline commands are `set`, `show`, `list`, `history`, `rename` and
+`delete`. `baseline set <name> <run-directory>` appends a revision; `show`,
+`list` and `history` print JSON metadata/summaries. `baseline rename <old> <new>`
+moves every saved revision to an unused name (rejecting an existing target or an
+unchanged name) while preserving revision order; `baseline delete <name>` removes
+all revisions and unreferenced records, prompts on a TTY, and requires `--yes`
+(`-y`) in non-TTY runs or with `--json`. Baseline commands accept `--json`
+(their data output is JSON by default); deleting saved run directories never
+deletes named baselines, which live in their own catalog.
+
+Saved run outputs under an output root (default `<dataDir>/benchmarks`, or the
+`--output` passed to `run`/`watch`) are managed with `rolebox bench runs list`
+and `rolebox bench runs clean`; both accept `--output <directory>` and `--json`.
+`list` reports run id/directory, status (`unreadable` for corrupt/unsupported
+records), trial counts, start time and summary; `clean` previews with `--dry-run`,
+prompts on a TTY, requires `--yes` otherwise or with `--json`, returns
+`{ dryRun, directory, matched, removed, failed, candidates }`, and exits `1` when
+any removal fails. Only immediate real child directories containing a regular
+`benchmark.sqlite` are recognized (the output root itself may be a symlink to a
+directory): `baselines/`, hidden entries, files, child symlinks, unrelated
+directories and the baseline database are never listed or removed, and removal
+uses the bounded readonly-safe helper without following symlinks.
+
+Other bench commands accept `--json` consistently where they produce data:
+`validate`, `doctor`, `baseline ...`, and `roles lock|check` already emit JSON and
+accept the flag as a no-op; `init --json` prints `{ directory, template }`;
+`run --json` suppresses progress lines so stdout is one final JSON summary;
+`watch --json` emits one JSON line per completed run with diagnostics on stderr;
+`report --json`/`compare --json` select `--format json` (and cannot combine with
+`--format html`); `test-graders --json` selects JSON (and cannot combine with
+`--format text`). Defaults and exit codes are unchanged when the flag is absent.
