@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdirSync, existsSync, rmSync, readFileSync, readdirSync } from "node:fs";
+import { mkdirSync, existsSync, rmSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -17,6 +17,66 @@ function makeCheckpoint(overrides: Partial<CheckpointData> = {}): CheckpointData
     ttl_ms: 86_400_000,
     ...overrides,
   };
+}
+
+const DAY_MS = 86_400_000;
+const EXPIRY_TTL_MS = 86_400_000;
+
+/**
+ * Three task files around `now`:
+ * - partial-clean: 2 expired + 1 fresh (rewritten, 2 entries removed)
+ * - stale-clean: 2 expired (file deleted, 2 entries removed)
+ * - fresh-clean: 1 fresh (untouched)
+ */
+async function seedMixedExpiryFixture(
+  store: FileSystemCheckpointStore,
+  now: number,
+): Promise<void> {
+  const expiredAt = new Date(now - 2 * DAY_MS).toISOString();
+  const freshAt = new Date(now).toISOString();
+  for (const id of ["cp-old-1", "cp-old-2"]) {
+    await store.saveCheckpoint("partial-clean", makeCheckpoint({
+      task_id: "partial-clean",
+      checkpoint_id: id,
+      created_at: expiredAt,
+    }));
+  }
+  await store.saveCheckpoint("partial-clean", makeCheckpoint({
+    task_id: "partial-clean",
+    checkpoint_id: "cp-fresh",
+    created_at: freshAt,
+  }));
+  for (const id of ["cp-stale-1", "cp-stale-2"]) {
+    await store.saveCheckpoint("stale-clean", makeCheckpoint({
+      task_id: "stale-clean",
+      checkpoint_id: id,
+      created_at: expiredAt,
+    }));
+  }
+  await store.saveCheckpoint("fresh-clean", makeCheckpoint({
+    task_id: "fresh-clean",
+    checkpoint_id: "cp-fresh-only",
+    created_at: freshAt,
+  }));
+}
+
+/** Two valid checkpoint files (one entry each), one corrupt .json and one note. */
+async function seedAllFixture(
+  store: FileSystemCheckpointStore,
+  checkpointsDir: string,
+): Promise<void> {
+  await store.saveCheckpoint("all-fresh", makeCheckpoint({
+    task_id: "all-fresh",
+    checkpoint_id: "cp-all-fresh",
+    created_at: new Date().toISOString(),
+  }));
+  await store.saveCheckpoint("all-stale", makeCheckpoint({
+    task_id: "all-stale",
+    checkpoint_id: "cp-all-stale",
+    created_at: new Date(Date.now() - 2 * DAY_MS).toISOString(),
+  }));
+  writeFileSync(join(checkpointsDir, "corrupt.json"), "{not valid json", "utf-8");
+  writeFileSync(join(checkpointsDir, "notes.txt"), "keep", "utf-8");
 }
 
 describe("FileSystemCheckpointStore", () => {
@@ -109,6 +169,69 @@ describe("FileSystemCheckpointStore", () => {
   it("listCheckpoints returns empty array for unknown task", async () => {
     const list = await store.listCheckpoints("nonexistent-task");
     expect(list).toEqual([]);
+  });
+
+  // ── listRawCheckpointFiles ───────────────────────────────────────
+
+  it("listRawCheckpointFiles reports a missing directory without creating it", async () => {
+    const missingWorkspace = join(testDir, "missing-list-workspace");
+    const emptyStore = new FileSystemCheckpointStore(missingWorkspace);
+
+    await expect(emptyStore.listRawCheckpointFiles()).resolves.toEqual({
+      directoryExists: false,
+      files: [],
+    });
+    expect(existsSync(join(missingWorkspace, ".rolebox"))).toBe(false);
+  });
+
+  it("listRawCheckpointFiles returns raw arrays and skips corrupt or non-array files", async () => {
+    const checkpointsDir = join(testDir, ".rolebox", "state", "checkpoints");
+    mkdirSync(checkpointsDir, { recursive: true });
+    const rawEntries = [
+      {
+        task_id: 42,
+        checkpoint_id: "cp-raw",
+        phase: "implementation",
+        created_at: "2026-01-01T00:00:00.000Z",
+        ttl_ms: 10,
+      },
+      null,
+      "not-an-object",
+    ];
+    writeFileSync(join(checkpointsDir, "raw.json"), JSON.stringify(rawEntries), "utf-8");
+    writeFileSync(join(checkpointsDir, "corrupt.json"), "{broken", "utf-8");
+    writeFileSync(join(checkpointsDir, "object.json"), JSON.stringify({ not: "array" }), "utf-8");
+    writeFileSync(join(checkpointsDir, "notes.txt"), "ignore", "utf-8");
+
+    await expect(store.listRawCheckpointFiles()).resolves.toEqual({
+      directoryExists: true,
+      files: [{ taskId: "raw", entries: rawEntries }],
+    });
+  });
+
+  it("listRawCheckpointFiles filters by the file-derived task id, not entry task_id", async () => {
+    const checkpointsDir = join(testDir, ".rolebox", "state", "checkpoints");
+    mkdirSync(checkpointsDir, { recursive: true });
+    writeFileSync(
+      join(checkpointsDir, "file-name.json"),
+      JSON.stringify([
+        {
+          task_id: "inside-entry",
+          checkpoint_id: "cp-1",
+          phase: "impl",
+          completed_items: [],
+          remaining_items: [],
+          created_at: "2026-01-01T00:00:00Z",
+          ttl_ms: 10,
+        },
+      ]),
+      "utf-8",
+    );
+
+    const byFile = await store.listRawCheckpointFiles({ taskId: "file-name" });
+    expect(byFile.files.map((file) => file.taskId)).toEqual(["file-name"]);
+    const byEntry = await store.listRawCheckpointFiles({ taskId: "inside-entry" });
+    expect(byEntry.files).toEqual([]);
   });
 
   // ── deleteCheckpoint ─────────────────────────────────────────────
@@ -218,6 +341,152 @@ describe("FileSystemCheckpointStore", () => {
 
     const list = await store.listCheckpoints("task-fresh");
     expect(list).toHaveLength(2);
+  });
+
+  // ── cleanupCheckpoints ───────────────────────────────────────────
+
+  it("cleanupCheckpoints reports exact expiry counts and rewrites partial files", async () => {
+    await seedMixedExpiryFixture(store, Date.now());
+
+    const result = await store.cleanupCheckpoints({ ttlMs: EXPIRY_TTL_MS });
+
+    expect(result).toEqual({
+      directoryExists: true,
+      filesScanned: 3,
+      matchedEntries: 4,
+      removedEntries: 4,
+      removedFiles: 1,
+      rewrittenFiles: 1,
+    });
+    expect((await store.listCheckpoints("partial-clean")).map((c) => c.checkpoint_id)).toEqual([
+      "cp-fresh",
+    ]);
+    expect((await store.listCheckpoints("fresh-clean")).map((c) => c.checkpoint_id)).toEqual([
+      "cp-fresh-only",
+    ]);
+    const checkpointsDir = join(testDir, ".rolebox", "state", "checkpoints");
+    expect(existsSync(join(checkpointsDir, "stale-clean.json"))).toBe(false);
+    expect(readdirSync(checkpointsDir).sort()).toEqual(["fresh-clean.json", "partial-clean.json"]);
+  });
+
+  it("cleanupCheckpoints dryRun reports the same counts without touching files", async () => {
+    const now = Date.now();
+    await seedMixedExpiryFixture(store, now);
+    const checkpointsDir = join(testDir, ".rolebox", "state", "checkpoints");
+    const listingBefore = readdirSync(checkpointsDir).sort();
+    const before = new Map(
+      listingBefore.map((file) => [file, readFileSync(join(checkpointsDir, file), "utf-8")]),
+    );
+
+    const result = await store.cleanupCheckpoints({ ttlMs: EXPIRY_TTL_MS, dryRun: true });
+
+    expect(result).toEqual({
+      directoryExists: true,
+      filesScanned: 3,
+      matchedEntries: 4,
+      removedEntries: 4,
+      removedFiles: 1,
+      rewrittenFiles: 1,
+    });
+    expect(readdirSync(checkpointsDir).sort()).toEqual(listingBefore);
+    for (const [file, content] of before) {
+      expect(readFileSync(join(checkpointsDir, file), "utf-8")).toBe(content);
+    }
+  });
+
+  it("cleanupCheckpoints counts structurally invalid entries dropped during rewrite", async () => {
+    const checkpointsDir = join(testDir, ".rolebox", "state", "checkpoints");
+    mkdirSync(checkpointsDir, { recursive: true });
+    const valid = makeCheckpoint({
+      task_id: "mixed-invalid",
+      checkpoint_id: "cp-valid",
+      created_at: new Date().toISOString(),
+    });
+    const invalid = { task_id: "mixed-invalid", checkpoint_id: "cp-invalid", phase: "p" };
+    writeFileSync(
+      join(checkpointsDir, "mixed-invalid.json"),
+      JSON.stringify([valid, invalid]),
+      "utf-8",
+    );
+
+    const result = await store.cleanupCheckpoints({ ttlMs: EXPIRY_TTL_MS });
+
+    expect(result).toEqual({
+      directoryExists: true,
+      filesScanned: 1,
+      matchedEntries: 1,
+      removedEntries: 1,
+      removedFiles: 0,
+      rewrittenFiles: 1,
+    });
+    const onDisk = JSON.parse(
+      readFileSync(join(checkpointsDir, "mixed-invalid.json"), "utf-8"),
+    ) as CheckpointData[];
+    expect(onDisk.map((entry) => entry.checkpoint_id)).toEqual(["cp-valid"]);
+  });
+
+  it("cleanupCheckpoints all removes every .json file including corrupt and preserves non-json", async () => {
+    const checkpointsDir = join(testDir, ".rolebox", "state", "checkpoints");
+    await seedAllFixture(store, checkpointsDir);
+
+    const result = await store.cleanupCheckpoints({ all: true });
+
+    expect(result).toEqual({
+      directoryExists: true,
+      filesScanned: 3,
+      matchedEntries: 2,
+      removedEntries: 2,
+      removedFiles: 3,
+      rewrittenFiles: 0,
+    });
+    expect(readdirSync(checkpointsDir)).toEqual(["notes.txt"]);
+    expect(readFileSync(join(checkpointsDir, "notes.txt"), "utf-8")).toBe("keep");
+  });
+
+  it("cleanupCheckpoints all dryRun previews the same counts without touching files", async () => {
+    const checkpointsDir = join(testDir, ".rolebox", "state", "checkpoints");
+    await seedAllFixture(store, checkpointsDir);
+    const listingBefore = readdirSync(checkpointsDir).sort();
+    const before = new Map(
+      listingBefore.map((file) => [file, readFileSync(join(checkpointsDir, file), "utf-8")]),
+    );
+
+    const result = await store.cleanupCheckpoints({ all: true, dryRun: true });
+
+    expect(result).toEqual({
+      directoryExists: true,
+      filesScanned: 3,
+      matchedEntries: 2,
+      removedEntries: 2,
+      removedFiles: 3,
+      rewrittenFiles: 0,
+    });
+    expect(readdirSync(checkpointsDir).sort()).toEqual(listingBefore);
+    for (const [file, content] of before) {
+      expect(readFileSync(join(checkpointsDir, file), "utf-8")).toBe(content);
+    }
+  });
+
+  it("cleanupCheckpoints reports a missing directory without creating it", async () => {
+    const missingWorkspace = join(testDir, "missing-cleanup-workspace");
+    const emptyStore = new FileSystemCheckpointStore(missingWorkspace);
+    const zeroResult = {
+      directoryExists: false,
+      filesScanned: 0,
+      matchedEntries: 0,
+      removedEntries: 0,
+      removedFiles: 0,
+      rewrittenFiles: 0,
+    };
+
+    await expect(emptyStore.cleanupCheckpoints({ ttlMs: EXPIRY_TTL_MS })).resolves.toEqual(zeroResult);
+    await expect(emptyStore.cleanupCheckpoints({ all: true, dryRun: true })).resolves.toEqual(zeroResult);
+    expect(existsSync(join(missingWorkspace, ".rolebox"))).toBe(false);
+  });
+
+  it("cleanupCheckpoints requires ttlMs unless all is true", async () => {
+    await expect(store.cleanupCheckpoints()).rejects.toThrow(TypeError);
+    await expect(store.cleanupCheckpoints({ dryRun: true })).rejects.toThrow(/ttlMs/);
   });
 
   // ── buildRetryContext ────────────────────────────────────────────

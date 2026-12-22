@@ -82,7 +82,7 @@ function captureLogs(
 }
 
 /** Call checkpoint-list's run() with citty-compatible args. */
-async function runList(args: { task?: string }): Promise<void> {
+async function runList(args: { task?: string; json?: boolean }): Promise<void> {
   const mod = await import(
     "../../../src/cli/commands/checkpoint/checkpoint-list.ts"
   );
@@ -700,5 +700,120 @@ describe("checkpoint-list", () => {
     const allOutput = lines.join("\n");
     expect(allOutput).not.toContain("undefined");
     expect(allOutput).not.toContain("NaN");
+  });
+});
+
+describe("checkpoint-list display safety", () => {
+  it("escapes control characters from checkpoint fields", async () => {
+    await createCheckpointFile("hostile-task", [
+      {
+        task_id: "t\u001b[31m",
+        checkpoint_id: "c\u0007",
+        phase: "p\u2028",
+        completed_items: [],
+        remaining_items: [],
+        created_at: "2026-07-15T10:00:00.000Z",
+      },
+    ]);
+
+    const { logs, run } = captureLogs(() => runList({}));
+    await run();
+    const output = logs.join("\n");
+
+    expect(output).not.toContain("t\u001b[31m");
+    expect(output).not.toContain("\u0007");
+    expect(output).not.toContain("\u2028");
+    expect(stripAnsi(output)).not.toContain("\u001b");
+    expect(output).toContain("t\\x1B[31m");
+    expect(output).toContain("c\\x07");
+    expect(output).toContain("p\\x2028");
+  });
+});
+
+describe("checkpoint-list --json", () => {
+  it("emits directoryExists:false and an empty list when no directory exists", async () => {
+    const { logs, run } = captureLogs(() => runList({ json: true }));
+    await run();
+
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0]!)).toEqual({
+      directoryExists: false,
+      checkpoints: [],
+    });
+  });
+
+  it("emits camelCase checkpoint fields sorted newest first", async () => {
+    await createCheckpointFile("older-task", [{
+      task_id: "older-task",
+      checkpoint_id: "cp-old",
+      phase: "planning",
+      completed_items: ["a"],
+      remaining_items: ["b", "c"],
+      created_at: "2024-01-01T00:00:00.000Z",
+      ttl_ms: 3_600_000,
+    }]);
+    await createCheckpointFile("newer-task", [{
+      task_id: "newer-task",
+      checkpoint_id: "cp-new",
+      phase: "executing",
+      completed_items: [],
+      remaining_items: [],
+      created_at: "2024-01-02T00:00:00.000Z",
+    }]);
+
+    const { logs, run } = captureLogs(() => runList({ json: true }));
+    await run();
+
+    expect(logs).toHaveLength(1);
+    const parsed = JSON.parse(logs[0]!);
+    expect(parsed).toEqual({
+      directoryExists: true,
+      checkpoints: [
+        {
+          taskId: "newer-task",
+          checkpointId: "cp-new",
+          phase: "executing",
+          completed: 0,
+          remaining: 0,
+          createdAt: "2024-01-02T00:00:00.000Z",
+          ttlMs: 86_400_000,
+        },
+        {
+          taskId: "older-task",
+          checkpointId: "cp-old",
+          phase: "planning",
+          completed: 1,
+          remaining: 2,
+          createdAt: "2024-01-01T00:00:00.000Z",
+          ttlMs: 3_600_000,
+        },
+      ],
+    });
+  });
+
+  it("applies --task filtering in JSON mode", async () => {
+    await createCheckpointFile("task-a", [{
+      task_id: "task-a",
+      checkpoint_id: "cp-a",
+      phase: "p",
+      completed_items: [],
+      remaining_items: [],
+      created_at: "2024-01-01T00:00:00.000Z",
+    }]);
+    await createCheckpointFile("task-b", [{
+      task_id: "task-b",
+      checkpoint_id: "cp-b",
+      phase: "p",
+      completed_items: [],
+      remaining_items: [],
+      created_at: "2024-01-02T00:00:00.000Z",
+    }]);
+
+    const { logs, run } = captureLogs(() => runList({ json: true, task: "task-b" }));
+    await run();
+
+    const parsed = JSON.parse(logs.join("\n"));
+    expect(parsed.checkpoints).toHaveLength(1);
+    expect(parsed.checkpoints[0].taskId).toBe("task-b");
   });
 });

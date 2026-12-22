@@ -12,4 +12,8 @@
  */
 
 export { FileSystemCheckpointStore } from "./checkpoint-store.ts";
+export type {
+  CheckpointCleanupOptions,
+  CheckpointCleanupResult,
+} from "./checkpoint-store.ts";
 export type { CheckpointData, CheckpointStore } from "../types.checkpoint.ts";

@@ -30,6 +30,51 @@ import type { CheckpointData, CheckpointStore } from "../types.checkpoint.ts";
 /** Maximum checkpoints retained per task. Older entries are evicted (FIFO). */
 export const MAX_CHECKPOINTS_PER_TASK = 100;
 
+/** Options for a `FileSystemCheckpointStore.cleanupCheckpoints` pass. */
+export interface CheckpointCleanupOptions {
+  /**
+   * Age threshold in milliseconds for expired cleanup. Ignored when `all` is
+   * true; required otherwise.
+   */
+  readonly ttlMs?: number;
+  /** Remove every checkpoint file regardless of age or validity. */
+  readonly all?: boolean;
+  /** Compute the result without making any filesystem changes. */
+  readonly dryRun?: boolean;
+}
+
+/** Counts observed by a checkpoint cleanup pass. */
+export interface CheckpointCleanupResult {
+  /** Whether the checkpoints directory existed when the pass started. */
+  readonly directoryExists: boolean;
+  /** Number of `.json` checkpoint files found in the directory. */
+  readonly filesScanned: number;
+  /** Checkpoint entries selected for removal. */
+  readonly matchedEntries: number;
+  /** Checkpoint entries actually removed (would be removed for a dry run). */
+  readonly removedEntries: number;
+  /** Checkpoint files deleted entirely (would be deleted for a dry run). */
+  readonly removedFiles: number;
+  /** Checkpoint files rewritten to drop some entries. */
+  readonly rewrittenFiles: number;
+}
+
+/** One checkpoint file's raw parsed entries for diagnostics/display listing. */
+export interface RawCheckpointFile {
+  /** Task id derived from the checkpoint file name. */
+  readonly taskId: string;
+  /** Parsed JSON array entries without structural filtering. */
+  readonly entries: readonly unknown[];
+}
+
+/** Result of a lenient cross-task checkpoint file scan. */
+export interface CheckpointFileListing {
+  /** Whether the checkpoints directory existed. */
+  readonly directoryExists: boolean;
+  /** Readable `.json` files (corrupt/non-array files are skipped). */
+  readonly files: readonly RawCheckpointFile[];
+}
+
 /** Serialize checkpoint file read-modify-write operations per task file. */
 const checkpointLocks = new Map<string, Promise<void>>();
 const log = createSubLogger("dispatch:checkpoint");
@@ -227,6 +272,38 @@ export class FileSystemCheckpointStore implements CheckpointStore {
   }
 
   /**
+   * Scan checkpoint files leniently for the CLI list view: returns each file's
+   * parsed array without validating entries, skips corrupt/non-array files,
+   * filters by the file-derived task id, and never creates the directory.
+   */
+  async listRawCheckpointFiles(
+    options: { taskId?: string } = {},
+  ): Promise<CheckpointFileListing> {
+    const dir = this.getCheckpointsDir();
+    let files: string[];
+    try {
+      files = await readdir(dir);
+    } catch (err) {
+      return { directoryExists: !isEnoent(err), files: [] };
+    }
+
+    const records: RawCheckpointFile[] = [];
+    for (const file of files.filter((name) => name.endsWith(".json"))) {
+      const taskId = file.slice(0, -".json".length);
+      if (options.taskId !== undefined && taskId !== options.taskId) continue;
+      try {
+        const raw = await readFile(join(dir, file), "utf-8");
+        const parsed: unknown = JSON.parse(raw);
+        if (!Array.isArray(parsed)) continue;
+        records.push({ taskId, entries: parsed });
+      } catch {
+        // Skip corrupt or unreadable files.
+      }
+    }
+    return { directoryExists: true, files: records };
+  }
+
+  /**
    * Delete the checkpoint file for a task.
    * No-op if the file does not exist; other filesystem failures propagate.
    */
@@ -252,23 +329,86 @@ export class FileSystemCheckpointStore implements CheckpointStore {
    *               (now - ttlMs) are removed. When ttlMs <= 0, all are expired.
    */
   async cleanupExpired(ttlMs: number): Promise<void> {
+    await this.cleanupCheckpoints({ ttlMs });
+  }
+
+  /**
+   * Run a checkpoint cleanup pass and report exactly what it removed. This is
+   * the single owner of checkpoint parsing, expiry evaluation, file rewriting
+   * and deletion; `cleanupExpired(ttlMs)` is the compatibility wrapper.
+   *
+   * With `all: true`, every `.json` checkpoint file is deleted regardless of
+   * age or validity. With `dryRun: true`, no files or directory entries are
+   * created, rewritten or removed.
+   */
+  async cleanupCheckpoints(
+    options: CheckpointCleanupOptions = {},
+  ): Promise<CheckpointCleanupResult> {
+    const all = options.all === true;
+    const dryRun = options.dryRun === true;
+    const ttlMs = options.ttlMs;
+    if (!all && ttlMs === undefined) {
+      throw new TypeError("cleanupCheckpoints requires ttlMs when all is not true");
+    }
+
     const dir = this.getCheckpointsDir();
     let taskFiles: string[];
     try {
       taskFiles = await readdir(dir);
     } catch {
-      // Directory does not exist — nothing to clean
-      return;
+      return {
+        directoryExists: false,
+        filesScanned: 0,
+        matchedEntries: 0,
+        removedEntries: 0,
+        removedFiles: 0,
+        rewrittenFiles: 0,
+      };
     }
 
     const now = Date.now();
     const checkpointFiles = taskFiles.filter((f) => f.endsWith(".json"));
+    let matchedEntries = 0;
+    let removedEntries = 0;
+    let removedFiles = 0;
+    let rewrittenFiles = 0;
 
     for (const file of checkpointFiles) {
       const filePath = join(dir, file);
       const taskId = file.slice(0, -".json".length);
       try {
         await withCheckpointLock(filePath, async () => {
+          if (all) {
+            let rawCount = 0;
+            let readMissing = false;
+            try {
+              const raw = await readFile(filePath, "utf-8");
+              const parsed = parseCheckpointFile(raw);
+              if (parsed.ok) rawCount = parsed.rawCount;
+            } catch (err) {
+              if (isEnoent(err)) {
+                readMissing = true;
+              } else {
+                log.warn("Checkpoint file read failed", { taskId, error: String(err) });
+              }
+            }
+            if (readMissing) return;
+            matchedEntries += rawCount;
+            if (dryRun) {
+              removedEntries += rawCount;
+              removedFiles++;
+              return;
+            }
+            try {
+              unlinkSync(filePath);
+              removedEntries += rawCount;
+              removedFiles++;
+            } catch {
+              // Ignore individual file failures; the count stays truthful.
+            }
+            return;
+          }
+
           let raw: string;
           try {
             raw = await readFile(filePath, "utf-8");
@@ -287,22 +427,39 @@ export class FileSystemCheckpointStore implements CheckpointStore {
           // Filter out expired entries (already structurally validated above)
           const valid = parsed.entries.filter((e) => {
             const createdAt = new Date(e.created_at).getTime();
-            return now - createdAt < ttlMs;
+            return now - createdAt < ttlMs!;
           });
+          const entriesToRemove = parsed.rawCount - valid.length;
 
           if (valid.length === 0) {
             // File is now empty — delete it
+            matchedEntries += parsed.rawCount;
+            if (dryRun) {
+              removedEntries += parsed.rawCount;
+              removedFiles++;
+              return;
+            }
             try {
               unlinkSync(filePath);
+              removedEntries += parsed.rawCount;
+              removedFiles++;
             } catch {
               // Ignore
             }
-          } else if (valid.length < parsed.rawCount) {
+          } else if (entriesToRemove > 0) {
             // Some entries were removed or invalid — rewrite atomically.
+            matchedEntries += entriesToRemove;
+            if (dryRun) {
+              removedEntries += entriesToRemove;
+              rewrittenFiles++;
+              return;
+            }
             const tmp = uniqueTmpPath(filePath);
             try {
               await writeFile(tmp, JSON.stringify(valid, null, 2), { encoding: "utf-8", flag: "wx" });
               renameWithReplacementSync(tmp, filePath);
+              removedEntries += entriesToRemove;
+              rewrittenFiles++;
             } catch (err) {
               try { unlinkSync(tmp); } catch { /* best effort */ }
               logEvent("checkpoint.rewrite-failed", {
@@ -318,6 +475,15 @@ export class FileSystemCheckpointStore implements CheckpointStore {
         log.warn("Checkpoint cleanup failed for one file", { taskId, error: String(err) });
       }
     }
+
+    return {
+      directoryExists: true,
+      filesScanned: checkpointFiles.length,
+      matchedEntries,
+      removedEntries,
+      removedFiles,
+      rewrittenFiles,
+    };
   }
 
   /**

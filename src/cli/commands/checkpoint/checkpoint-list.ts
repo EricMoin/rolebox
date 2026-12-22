@@ -8,12 +8,11 @@
  */
 
 import { defineCommand } from "citty";
-import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { resolveProjectRoot } from "../../fs-utils.ts";
 import { bold, dim } from "../../format.ts";
+import { escapeForDisplay } from "../../display-safety.ts";
 import { formatDuration, formatTimestamp, truncateText } from "../../../utils/text-format.ts";
+import { writeJson, writeStdoutLine } from "../../support/output.ts";
 import { FileSystemCheckpointStore } from "../../../dispatch/checkpoint/checkpoint-store.ts";
 import { DEFAULT_CHECKPOINT_TTL_MS } from "../../../dispatch/config.ts";
 
@@ -25,7 +24,8 @@ import { DEFAULT_CHECKPOINT_TTL_MS } from "../../../dispatch/config.ts";
  * to tolerate a malformed value instead of letting an `Invalid Date` reach the
  * sort comparator or a `toISOString()` call.
  */
-function createdAtMs(createdAt: string): number | null {
+function createdAtMs(createdAt: string | null): number | null {
+  if (createdAt === null) return null;
   const ms = Date.parse(createdAt);
   return Number.isFinite(ms) ? ms : null;
 }
@@ -50,7 +50,7 @@ function textField(value: unknown, fallback: string): string {
  * unparseable, `dim("expired")` for a non-positive remaining time; otherwise a
  * one-line delegation to `formatDuration(…, "largest")`.
  */
-function formatExpiresIn(createdAt: string, ttlMs: number): string {
+function formatExpiresIn(createdAt: string | null, ttlMs: number): string {
   const created = createdAtMs(createdAt);
   if (created === null) return dim("unknown");
   const remaining = created + ttlMs - Date.now();
@@ -70,29 +70,24 @@ export const listCommand = defineCommand({
       alias: ["t"],
       description: "Filter to a specific task ID",
     },
+    json: {
+      type: "boolean",
+      description: "Output checkpoints as JSON",
+    },
   },
   async run({ args }) {
     const projectDir = resolveProjectRoot(process.cwd());
+    const store = new FileSystemCheckpointStore(projectDir);
+    const taskFilter = typeof args.task === "string" && args.task.length > 0 ? args.task : undefined;
+    const jsonOutput = args.json === true;
+    const listing = await store.listRawCheckpointFiles({ taskId: taskFilter });
 
-    const checkpointsDir = join(projectDir, ".rolebox", "state", "checkpoints");
-
-    if (!existsSync(checkpointsDir)) {
-      console.log("No checkpoint directory found. No checkpoints exist.");
-      return;
-    }
-
-    let files: string[];
-    try {
-      files = await readdir(checkpointsDir);
-    } catch {
-      console.log("No checkpoints found.");
-      return;
-    }
-
-    const checkpointFiles = files.filter((f) => f.endsWith(".json"));
-
-    if (checkpointFiles.length === 0) {
-      console.log("No checkpoints found.");
+    if (!listing.directoryExists) {
+      if (jsonOutput) {
+        writeJson({ directoryExists: false, checkpoints: [] });
+        return;
+      }
+      writeStdoutLine("No checkpoint directory found. No checkpoints exist.");
       return;
     }
 
@@ -103,21 +98,16 @@ export const listCommand = defineCommand({
       phase: string;
       completed: number;
       remaining: number;
-      created_at: string;
+      created_at: string | null;
       ttl_ms: number;
     }
 
     const rows: CheckpointRow[] = [];
 
-    for (const file of checkpointFiles) {
-      const taskId = file.replace(/\.json$/, "");
-
-      // Apply task filter if specified
-      if (args.task && taskId !== args.task) continue;
-
+    for (const file of listing.files) {
+      const taskId = file.taskId;
       try {
-        const raw = await readFile(join(checkpointsDir, file), "utf-8");
-        const entries = JSON.parse(raw) as Array<{
+        const entries = file.entries as Array<{
           task_id: string;
           checkpoint_id: string;
           phase: string;
@@ -127,8 +117,6 @@ export const listCommand = defineCommand({
           ttl_ms: number;
         }>;
 
-        if (!Array.isArray(entries)) continue;
-
         for (const entry of entries) {
           rows.push({
             task_id: textField(entry.task_id, taskId),
@@ -136,19 +124,16 @@ export const listCommand = defineCommand({
             phase: textField(entry.phase, "-"),
             completed: Array.isArray(entry.completed_items) ? entry.completed_items.length : 0,
             remaining: Array.isArray(entry.remaining_items) ? entry.remaining_items.length : 0,
-            created_at: entry.created_at,
-            ttl_ms: entry.ttl_ms ?? DEFAULT_CHECKPOINT_TTL_MS,
+            created_at: typeof entry.created_at === "string" ? entry.created_at : null,
+            ttl_ms: typeof entry.ttl_ms === "number" && Number.isFinite(entry.ttl_ms)
+              ? entry.ttl_ms
+              : DEFAULT_CHECKPOINT_TTL_MS,
           });
         }
       } catch {
         // Skip corrupt files
         continue;
       }
-    }
-
-    if (rows.length === 0) {
-      console.log("No checkpoints found.");
-      return;
     }
 
     // Sort by created_at descending (most recent first). Rows whose created_at
@@ -164,19 +149,43 @@ export const listCommand = defineCommand({
       return bMs - aMs;
     });
 
+    if (jsonOutput) {
+      writeJson({
+        directoryExists: true,
+        checkpoints: rows.map((row) => ({
+          taskId: row.task_id,
+          checkpointId: row.checkpoint_id,
+          phase: row.phase,
+          completed: row.completed,
+          remaining: row.remaining,
+          createdAt: row.created_at,
+          ttlMs: row.ttl_ms,
+        })),
+      });
+      return;
+    }
+
+    if (rows.length === 0) {
+      writeStdoutLine("No checkpoints found.");
+      return;
+    }
+
     // Render table
-    console.log(
+    writeStdoutLine(
       `  ${bold("Task ID".padEnd(20))} ${bold("CP ID".padEnd(22))} ${bold("Phase".padEnd(16))} ${bold("Done".padEnd(6))} ${bold("Rem".padEnd(6))} ${bold("Created".padEnd(20))} ${bold("Expires")}`,
     );
-    console.log(dim("  " + "\u2500".repeat(98)));
+    writeStdoutLine(dim("  " + "\u2500".repeat(98)));
 
     for (const row of rows) {
       // Canonical total timestamp: a malformed created_at renders "unknown"
       // instead of throwing RangeError from toISOString().
-      const created = formatTimestamp(Date.parse(row.created_at));
+      const created = formatTimestamp(row.created_at === null ? NaN : Date.parse(row.created_at));
       const expires = formatExpiresIn(row.created_at, row.ttl_ms);
-      console.log(
-        `  ${dim(truncateText(row.task_id, 20).padEnd(20))} ${dim(truncateText(row.checkpoint_id, 22).padEnd(22))} ${truncateText(row.phase, 16).padEnd(16)} ${String(row.completed).padEnd(6)} ${String(row.remaining).padEnd(6)} ${created} ${expires}`,
+      const taskId = escapeForDisplay(row.task_id);
+      const checkpointId = escapeForDisplay(row.checkpoint_id);
+      const phase = escapeForDisplay(row.phase);
+      writeStdoutLine(
+        `  ${dim(truncateText(taskId, 20).padEnd(20))} ${dim(truncateText(checkpointId, 22).padEnd(22))} ${truncateText(phase, 16).padEnd(16)} ${String(row.completed).padEnd(6)} ${String(row.remaining).padEnd(6)} ${created} ${expires}`,
       );
     }
   },

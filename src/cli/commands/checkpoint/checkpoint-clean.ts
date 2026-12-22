@@ -1,21 +1,24 @@
 /**
  * Checkpoint clean subcommand.
  *
- * Removes expired checkpoints (older than DEFAULT_CHECKPOINT_TTL_MS).
- * Accepts `--all` flag to remove ALL checkpoints regardless of TTL.
- * Prints count of removed checkpoints.
+ * Removes expired checkpoints (older than DEFAULT_CHECKPOINT_TTL_MS) through
+ * FileSystemCheckpointStore, which owns checkpoint parsing, expiry and file
+ * removal. Accepts `--all` to remove ALL checkpoint files regardless of TTL,
+ * `--dry-run` to preview without mutation, and `--yes` to skip the interactive
+ * confirmation (required for non-TTY deletion in both expired-only and `--all`
+ * modes).
  *
  * @module
  */
 
 import { defineCommand } from "citty";
-import * as clack from "@clack/prompts";
-import { existsSync } from "node:fs";
-import { readdir, unlink } from "node:fs/promises";
-import { join } from "node:path";
 import { resolveProjectRoot } from "../../fs-utils.ts";
 import { DEFAULT_CHECKPOINT_TTL_MS } from "../../../dispatch/config.ts";
 import { FileSystemCheckpointStore } from "../../../dispatch/checkpoint/checkpoint-store.ts";
+import { fullPrompts, requireInteractive, TtyRequiredError } from "../../support/prompt.ts";
+import { writeJson } from "../../support/output.ts";
+
+const clack = fullPrompts;
 
 export const cleanCommand = defineCommand({
   meta: {
@@ -28,24 +31,65 @@ export const cleanCommand = defineCommand({
       alias: ["a"],
       description: "Remove ALL checkpoints regardless of TTL",
     },
+    "dry-run": {
+      type: "boolean",
+      description: "Preview what would be removed without changing files",
+    },
+    yes: {
+      type: "boolean",
+      alias: ["y"],
+      description: "Skip the interactive confirmation for expired-only or --all cleanup (required in non-TTY sessions)",
+    },
+    json: {
+      type: "boolean",
+      description: "Output cleanup counts as JSON (requires --yes unless --dry-run)",
+    },
   },
   async run({ args }) {
     const projectDir = resolveProjectRoot(process.cwd());
     const store = new FileSystemCheckpointStore(projectDir);
+    const all = args.all === true;
+    const dryRun = args["dry-run"] === true;
+    const yes = args.yes === true;
+    const jsonOutput = args.json === true;
 
-    if (args.all) {
-      // ── Confirm before deleting all checkpoints ────────────────
-      if (!process.stdin.isTTY) {
-        console.error("Error: --all requires an interactive terminal for confirmation.");
-        process.exitCode = 1;
-        return;
+    if (jsonOutput) {
+      if (!dryRun && !yes) {
+        throw new TtyRequiredError(
+          "`checkpoint clean --json` is non-interactive; re-run with --yes to remove checkpoints or --dry-run to preview.",
+        );
       }
+      const result = all
+        ? await store.cleanupCheckpoints({ all: true, dryRun })
+        : await store.cleanupCheckpoints({ ttlMs: DEFAULT_CHECKPOINT_TTL_MS, dryRun });
+      writeJson({
+        mode: all ? "all" : "expired",
+        dryRun,
+        directoryExists: result.directoryExists,
+        filesScanned: result.filesScanned,
+        matchedEntries: result.matchedEntries,
+        removedEntries: result.removedEntries,
+        removedFiles: result.removedFiles,
+        rewrittenFiles: result.rewrittenFiles,
+      });
+      return;
+    }
+
+    if (!dryRun && !yes) {
+      // ── Confirm before deleting checkpoints ────────────────────
+      requireInteractive(
+        all
+          ? "--all requires an interactive terminal for confirmation. Re-run with --yes to skip the prompt or --dry-run to preview."
+          : "checkpoint clean requires an interactive terminal for confirmation. Re-run with --yes to remove expired checkpoints or --dry-run to preview.",
+      );
 
       clack.intro("checkpoint clean");
 
       const confirmed = await clack.confirm({
-        message: "Remove ALL checkpoints? This cannot be undone.",
-        active: "Yes, remove all",
+        message: all
+          ? "Remove ALL checkpoints? This cannot be undone."
+          : "Remove expired checkpoints? This cannot be undone.",
+        active: all ? "Yes, remove all" : "Yes, remove expired",
         inactive: "No, cancel",
         initialValue: false,
       });
@@ -54,99 +98,70 @@ export const cleanCommand = defineCommand({
         clack.cancel("Operation cancelled.");
         return;
       }
-
-      // Remove all checkpoint files
-      const checkpointsDir = join(projectDir, ".rolebox", "state", "checkpoints");
-      if (!existsSync(checkpointsDir)) {
-        clack.log.info("No checkpoint directory found. Nothing to clean.");
-        clack.outro("Done.");
-        return;
-      }
-
-      let files: string[];
-      try {
-        files = await readdir(checkpointsDir);
-      } catch {
-        clack.log.info("No checkpoints found.");
-        clack.outro("Done.");
-        return;
-      }
-
-      const checkpointFiles = files.filter((f) => f.endsWith(".json"));
-      let removedCount = 0;
-
-      for (const file of checkpointFiles) {
-        try {
-          await unlink(join(checkpointsDir, file));
-          removedCount++;
-        } catch {
-          // Ignore individual file failures
-        }
-      }
-
-      clack.log.success(`Removed ${removedCount} checkpoint file(s).`);
-      clack.outro("Done.");
     } else {
-      // ── Clean expired checkpoints only ─────────────────────────
       clack.intro("checkpoint clean");
+    }
 
-      const checkpointsDir = join(projectDir, ".rolebox", "state", "checkpoints");
-      if (!existsSync(checkpointsDir)) {
+    if (all) {
+      const result = await store.cleanupCheckpoints({ all: true, dryRun });
+      if (!result.directoryExists) {
         clack.log.info("No checkpoint directory found. Nothing to clean.");
         clack.outro("Done.");
         return;
       }
-
-      let files: string[];
-      try {
-        files = await readdir(checkpointsDir);
-      } catch {
+      if (result.filesScanned === 0) {
         clack.log.info("No checkpoints found.");
         clack.outro("Done.");
         return;
       }
-
-      const checkpointFiles = files.filter((f) => f.endsWith(".json"));
-      if (checkpointFiles.length === 0) {
-        clack.log.info("No checkpoints found.");
-        clack.outro("Done.");
-        return;
+      if (dryRun) {
+        clack.log.info(`Dry run: would remove ${result.removedFiles} checkpoint file(s).`);
+      } else {
+        clack.log.success(`Removed ${result.removedFiles} checkpoint file(s).`);
       }
-
-      // Count expired checkpoints before removal
-      const { readFile } = await import("node:fs/promises");
-      const now = Date.now();
-      let expiredCount = 0;
-
-      for (const file of checkpointFiles) {
-        try {
-          const raw = await readFile(join(checkpointsDir, file), "utf-8");
-          const entries = JSON.parse(raw) as Array<{ created_at: string; ttl_ms?: number }>;
-          if (!Array.isArray(entries)) continue;
-          const allExpired = entries.every((entry) => {
-            const createdAt = new Date(entry.created_at).getTime();
-            const ttl = entry.ttl_ms ?? DEFAULT_CHECKPOINT_TTL_MS;
-            return now - createdAt >= ttl;
-          });
-          if (allExpired) expiredCount += entries.length;
-        } catch {
-          // Skip corrupt files in counting
-        }
-      }
-
-      if (expiredCount === 0) {
-        clack.log.info("No expired checkpoints found.");
-        clack.outro("Done.");
-        return;
-      }
-
-      clack.log.info(`Found ${expiredCount} expired checkpoint(s).`);
-
-      // Perform cleanup using the store's built-in cleanupExpired
-      await store.cleanupExpired(DEFAULT_CHECKPOINT_TTL_MS);
-
-      clack.log.success(`Removed ${expiredCount} expired checkpoint(s).`);
       clack.outro("Done.");
+      return;
     }
+
+    // ── Clean expired checkpoints only ─────────────────────────
+    const result = await store.cleanupCheckpoints({
+      ttlMs: DEFAULT_CHECKPOINT_TTL_MS,
+      dryRun,
+    });
+
+    if (!result.directoryExists) {
+      clack.log.info("No checkpoint directory found. Nothing to clean.");
+      clack.outro("Done.");
+      return;
+    }
+    if (result.filesScanned === 0) {
+      clack.log.info("No checkpoints found.");
+      clack.outro("Done.");
+      return;
+    }
+    if (result.matchedEntries === 0 && result.rewrittenFiles === 0 && result.removedFiles === 0) {
+      clack.log.info("No expired checkpoints found.");
+      clack.outro("Done.");
+      return;
+    }
+
+    if (dryRun) {
+      clack.log.info(
+        result.removedEntries > 0
+          ? `Dry run: would remove ${result.removedEntries} expired checkpoint(s).`
+          : `Dry run: would remove ${result.removedFiles} empty checkpoint file(s).`,
+      );
+      clack.outro("Done.");
+      return;
+    }
+
+    if (result.matchedEntries === 0) {
+      clack.log.info(`Found ${result.removedFiles} empty checkpoint file(s).`);
+      clack.log.success(`Removed ${result.removedFiles} empty checkpoint file(s).`);
+    } else {
+      clack.log.info(`Found ${result.matchedEntries} expired checkpoint(s).`);
+      clack.log.success(`Removed ${result.removedEntries} expired checkpoint(s).`);
+    }
+    clack.outro("Done.");
   },
 });
