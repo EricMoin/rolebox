@@ -32,13 +32,36 @@ export interface RoleboxConfig {
   registries: RegistryEntry[];
 }
 
-export interface LockEntry {
+/** Where a role's source lives: a configured registry or a user-authored directory. */
+export type RoleSourceKind = "registry" | "local";
+
+/**
+ * A registry-installed role. The serialized shape is unchanged from earlier
+ * lock files: `source` is optional and omitted on write so existing lock files
+ * round-trip byte-identically.
+ */
+export interface RegistryLockEntry {
   role: string;
+  source?: "registry";
   registry: string;
   version: string;
   installedAt: string;
   integrity: string;
 }
+
+/**
+ * A user-authored role directory registered by `rolebox init`. It has no
+ * registry, version or integrity digest; `sourcePath` is an absolute path to
+ * the authored directory, which the CLI never copies, moves or deletes.
+ */
+export interface LocalLockEntry {
+  role: string;
+  source: "local";
+  sourcePath: string;
+  installedAt?: string;
+}
+
+export type LockEntry = RegistryLockEntry | LocalLockEntry;
 
 export interface LockFile {
   version: number;

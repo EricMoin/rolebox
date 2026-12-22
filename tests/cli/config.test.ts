@@ -62,7 +62,7 @@ async function importConfig() {
 }
 
 describe("loadConfig", () => {
-  it("creates and returns default config when config.yaml does not exist", async () => {
+  it("returns default config when config.yaml does not exist", async () => {
     const { loadConfig } = await importConfig();
     const config = loadConfig();
 
@@ -72,13 +72,13 @@ describe("loadConfig", () => {
     expect(config.registries[0].default).toBe(true);
   });
 
-  it("writes default config to disk when file does not exist", async () => {
+  it("does not write config or create the config directory when config.yaml is absent", async () => {
     const { loadConfig } = await importConfig();
+
     loadConfig();
 
-    const raw = readFileSync(configPath(), "utf-8");
-    expect(raw).toContain("oh-my-role");
-    expect(raw).toContain("https://github.com/EricMoin/oh-my-role");
+    expect(existsSync(configDir())).toBe(false);
+    expect(existsSync(configPath())).toBe(false);
   });
 
   it("reads existing config file", async () => {
@@ -99,6 +99,48 @@ describe("loadConfig", () => {
     expect(config.registries[0].url).toBe("https://example.com");
     expect(config.registries[0].default).toBeUndefined();
   });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "reads the default config from a read-only config directory without writing",
+    async () => {
+      mkdirSync(configDir(), { recursive: true });
+      chmodSync(configDir(), 0o500);
+      try {
+        const { loadConfig } = await importConfig();
+        const config = loadConfig();
+
+        expect(config.registries.map((entry) => entry.name)).toEqual(["oh-my-role"]);
+        expect(existsSync(configPath())).toBe(false);
+      } finally {
+        chmodSync(configDir(), 0o700);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "reads an existing config from a read-only config directory",
+    async () => {
+      mkdirSync(configDir(), { recursive: true });
+      await writeFile(
+        configPath(),
+        dump({ registries: [{ name: "my-registry", url: "https://example.com" }] }),
+        "utf-8",
+      );
+      chmodSync(configPath(), 0o400);
+      chmodSync(configDir(), 0o500);
+      try {
+        const { loadConfig } = await importConfig();
+        const config = loadConfig();
+
+        expect(config.registries).toEqual([
+          { name: "my-registry", url: "https://example.com" },
+        ]);
+      } finally {
+        chmodSync(configDir(), 0o700);
+        chmodSync(configPath(), 0o600);
+      }
+    },
+  );
 });
 
 describe("saveConfig", () => {
@@ -202,7 +244,7 @@ describe("loadLock", () => {
     expect(lock.roles).toEqual([]);
   });
 
-  it("does NOT create lock file when it does not exist (unlike loadConfig)", async () => {
+  it("does NOT create lock file when it does not exist", async () => {
     const { loadLock } = await importConfig();
     loadLock();
 
@@ -273,8 +315,10 @@ describe("addToLock", () => {
 
     const lock = addToLock(updated);
     expect(lock.roles).toHaveLength(1);
-    expect(lock.roles[0].version).toBe("2.0.0");
-    expect(lock.roles[0].integrity).toBe("sha256-new");
+    expect(lock.roles[0]).toMatchObject({
+      version: "2.0.0",
+      integrity: "sha256-new",
+    });
 
     const reloaded = loadLock();
     expect(reloaded.roles).toHaveLength(1);
@@ -374,6 +418,127 @@ describe("removeFromLock", () => {
   });
 });
 
+describe("local lock entries", () => {
+  it("round-trips legacy registry entries without adding a source field", async () => {
+    const { loadLock, saveLock } = await importConfig();
+    const registryEntry = {
+      role: "code-reviewer",
+      registry: "community",
+      version: "1.0.0",
+      installedAt: "2025-01-15T10:00:00Z",
+      integrity: "sha256-abc123",
+    };
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(
+      lockPath(),
+      dump({ version: 1, roles: [registryEntry] }),
+      "utf-8",
+    );
+
+    const loaded = loadLock();
+    expect(loaded.roles).toEqual([registryEntry]);
+    saveLock(loaded);
+
+    const raw = load(readFileSync(lockPath(), "utf-8")) as {
+      version: number;
+      roles: Array<Record<string, unknown>>;
+    };
+    expect(raw).toEqual({ version: 1, roles: [registryEntry] });
+    expect(raw.roles[0]).not.toHaveProperty("source");
+  });
+
+  it("serializes and reloads mixed registry and local entries", async () => {
+    const { addToLock, loadLock } = await importConfig();
+    const registryEntry: LockEntry = {
+      role: "shared-role",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      installedAt: "2025-01-01T00:00:00Z",
+      integrity: "sha256-abc",
+    };
+    const localEntry: LockEntry = {
+      role: "local-role",
+      source: "local",
+      sourcePath: join(tmpDir, "authored", "local-role"),
+      installedAt: "2025-02-02T00:00:00Z",
+    };
+    const localWithoutDate: LockEntry = {
+      role: "local-no-date",
+      source: "local",
+      sourcePath: join(tmpDir, "authored", "local-no-date"),
+    };
+
+    addToLock(registryEntry);
+    addToLock(localEntry);
+    addToLock(localWithoutDate);
+
+    const raw = load(readFileSync(lockPath(), "utf-8")) as {
+      version: number;
+      roles: Array<Record<string, unknown>>;
+    };
+    expect(raw).toEqual({
+      version: 1,
+      roles: [registryEntry, localEntry, localWithoutDate],
+    });
+    expect(raw.roles[0]).not.toHaveProperty("source");
+    expect(raw.roles[1]).not.toHaveProperty("registry");
+    expect(raw.roles[1]).not.toHaveProperty("version");
+    expect(raw.roles[1]).not.toHaveProperty("integrity");
+    expect(raw.roles[2]).toEqual({
+      role: "local-no-date",
+      source: "local",
+      sourcePath: join(tmpDir, "authored", "local-no-date"),
+    });
+    expect(loadLock().roles).toEqual([registryEntry, localEntry, localWithoutDate]);
+  });
+
+  it("adds, updates and removes local entries independently from a registry copy of the same role ID", async () => {
+    const {
+      addToLock,
+      loadLock,
+      removeFromLock,
+      removeEntryFromLock,
+      findLocalInLock,
+      findRegistryInLock,
+      findAllInLock,
+    } = await importConfig();
+    const registryEntry: LockEntry = {
+      role: "shared-role",
+      registry: "hub",
+      version: "1.0.0",
+      installedAt: "2025-01-01T00:00:00Z",
+      integrity: "sha256-abc",
+    };
+    const localOne: LockEntry = {
+      role: "shared-role",
+      source: "local",
+      sourcePath: join(tmpDir, "v1"),
+      installedAt: "2025-02-01T00:00:00Z",
+    };
+    const localTwo: LockEntry = {
+      role: "shared-role",
+      source: "local",
+      sourcePath: join(tmpDir, "v2"),
+      installedAt: "2025-03-01T00:00:00Z",
+    };
+
+    addToLock(registryEntry);
+    addToLock(localOne);
+    addToLock(localTwo);
+
+    expect(loadLock().roles).toEqual([registryEntry, localTwo]);
+    expect(findLocalInLock("shared-role")).toEqual(localTwo);
+    expect(findRegistryInLock("shared-role", "hub")).toEqual(registryEntry);
+    expect(findAllInLock("shared-role")).toHaveLength(2);
+
+    expect(removeFromLock("shared-role", "hub").roles).toEqual([localTwo]);
+    addToLock(registryEntry);
+    expect(removeEntryFromLock(localTwo).roles).toEqual([registryEntry]);
+    expect(findLocalInLock("shared-role")).toBeUndefined();
+    expect(findRegistryInLock("shared-role", "hub")).toEqual(registryEntry);
+  });
+});
+
 describe("findInLock", () => {
   it("finds entry by roleId", async () => {
     const { addToLock, findInLock } = await importConfig();
@@ -391,7 +556,7 @@ describe("findInLock", () => {
     const found = findInLock("my-role");
     expect(found).toBeDefined();
     expect(found!.role).toBe("my-role");
-    expect(found!.registry).toBe("oh-my-role");
+    expect(found).toMatchObject({ registry: "oh-my-role" });
   });
 
   it("returns undefined for non-existent role", async () => {
@@ -416,7 +581,7 @@ describe("findInLock", () => {
 
     const found = findInLock("my-role");
     expect(found).toBeDefined();
-    expect(found!.registry).toBe("custom-registry");
+    expect(found).toMatchObject({ registry: "custom-registry" });
   });
 
   it("returns first match when multiple registries have same roleId", async () => {
@@ -440,7 +605,7 @@ describe("findInLock", () => {
 
     const found = findInLock("dup-role");
     expect(found).toBeDefined();
-    expect(found!.registry).toBe("registry-a");
+    expect(found).toMatchObject({ registry: "registry-a" });
   });
 });
 
@@ -580,6 +745,10 @@ describe("sync-target resolution (platform parity)", () => {
     expect(message).toContain("pi");
     expect(message).toContain("dsh");
     expect(message).toContain("codex");
+    expect(message).toContain("antigravity");
+    expect(message).toContain(
+      "Supported targets: opencode, pi, dsh, codex, antigravity",
+    );
   });
 
   it("(iii) omitting --target preserves the opencode default (backward compatibility)", async () => {
@@ -838,6 +1007,22 @@ describe("atomic config and lock persistence", () => {
     expect(existsSync(`${lockPath()}.lock`)).toBe(false);
     expect(leftoverTemps()).toEqual([]);
   }, 30_000);
+
+  it("updateConfig writes nothing and releases the lock when the mutator throws", async () => {
+    const { saveConfig, updateConfig } = await importConfig();
+    saveConfig({ registries: [{ name: "keep", url: "https://keep.dev" }] });
+    const before = readFileSync(configPath(), "utf-8");
+
+    expect(() =>
+      updateConfig(() => {
+        throw new Error("injected mutator failure");
+      }),
+    ).toThrow("injected mutator failure");
+
+    expect(readFileSync(configPath(), "utf-8")).toBe(before);
+    expect(existsSync(`${configPath()}.lock`)).toBe(false);
+    expect(leftoverTemps()).toEqual([]);
+  });
 });
 
 

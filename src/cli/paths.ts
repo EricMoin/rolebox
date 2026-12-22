@@ -2,22 +2,25 @@ import { join } from "node:path";
 import { escapeForDisplay } from "./display-safety.ts";
 import { roleboxConfigDir, roleboxDataDir } from "../platform/paths.ts";
 import type { PlatformPaths } from "../platform/paths.ts";
-import { PLATFORM_REGISTRY } from "../platform/registry.ts";
-import { currentPlatform, setPlatformForTest as setSystemPlatformForTest } from "../platform/system/index.ts";
+import {
+  platformPathIds,
+  resolvePlatformPathsStrict,
+} from "../utils/platform-paths.ts";
+import { currentPlatform, setPlatformForTest as setSystemPlatformForTest } from "../utils/platform-detect.ts";
 
 /**
- * Strictly resolve a CLI sync target's platform paths from the registry.
- * Throws the CLI-flavored "Unknown sync target" error (listing supported ids)
- * for an unknown target — registry-backed, with no per-platform branches.
+ * Strictly resolve a CLI sync target's platform paths from the pure path
+ * builders. Throws the CLI-flavored "Unknown sync target" error (listing
+ * supported ids) for an unknown target without loading the adapter registry.
  */
 function resolveSyncTargetPaths(target: string): PlatformPaths {
-  const platform = PLATFORM_REGISTRY.find((p) => p.id === target);
-  if (!platform) {
+  const paths = resolvePlatformPathsStrict(target);
+  if (!paths) {
     throw new Error(
-      `Unknown sync target: "${escapeForDisplay(target)}". Supported targets: ${PLATFORM_REGISTRY.map((p) => p.id).join(", ")}`,
+      `Unknown sync target: "${escapeForDisplay(target)}". Supported targets: ${platformPathIds().join(", ")}`,
     );
   }
-  return platform.paths();
+  return paths;
 }
 
 // ── Platform seam ─────────────────────────────────────────────────

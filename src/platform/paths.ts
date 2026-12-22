@@ -1,6 +1,6 @@
 import os from "node:os";
 import { basename, dirname, join } from "node:path";
-import { currentPlatform } from "./system/index.ts";
+import { currentPlatform } from "../utils/platform-detect.ts";
 import { antigravityPlatformPaths } from "../utils/platform-paths.ts";
 
 export type { PlatformPaths } from "../utils/platform-paths.ts";

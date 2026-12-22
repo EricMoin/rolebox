@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { inspect } from "node:util";
+import { parse, resolve } from "node:path";
 import {
   parseRegistryManifest,
   parseConfig,
@@ -264,11 +265,8 @@ describe("parseLockFile", () => {
     const result = parseLockFile(input);
     expect(result.version).toBe(1);
     expect(result.roles).toHaveLength(1);
-    expect(result.roles[0].role).toBe("code-reviewer");
-    expect(result.roles[0].registry).toBe("community");
-    expect(result.roles[0].version).toBe("1.0.0");
-    expect(result.roles[0].installedAt).toBe("2025-01-15T10:00:00Z");
-    expect(result.roles[0].integrity).toBe("sha256-abc123");
+    expect(result.roles[0]).toEqual(input.roles[0]);
+    expect(result.roles[0]).not.toHaveProperty("source");
   });
 
   it("parses a lock file with multiple roles", () => {
@@ -333,6 +331,95 @@ describe("parseLockFile", () => {
       ],
     };
     expect(() => parseLockFile(input)).toThrow("roles[0] must have a string 'integrity'");
+  });
+
+  it("keeps legacy registry entries source-less and accepts an explicit registry source", () => {
+    const registry = {
+      role: "code-reviewer",
+      registry: "community",
+      version: "1.0.0",
+      installedAt: "2025-01-15T10:00:00Z",
+      integrity: "sha256-abc123",
+    };
+    const result = parseLockFile({
+      version: 1,
+      roles: [registry, { ...registry, role: "explicit-registry", source: "registry" }],
+    });
+
+    expect(result.roles[0]).toEqual(registry);
+    expect(result.roles[0]).not.toHaveProperty("source");
+    expect(result.roles[1]).toEqual({ ...registry, role: "explicit-registry" });
+    expect(result.roles[1]).not.toHaveProperty("source");
+  });
+
+  it("parses local entries with absolute sourcePath and optional installedAt", () => {
+    const sourcePath = resolve("local-role-source");
+    const result = parseLockFile({
+      version: 1,
+      roles: [
+        {
+          role: "local-role",
+          source: "local",
+          sourcePath,
+          installedAt: "2025-04-01T00:00:00Z",
+        },
+        {
+          role: "local-without-date",
+          source: "local",
+          sourcePath,
+        },
+      ],
+    });
+
+    expect(result.roles).toEqual([
+      {
+        role: "local-role",
+        source: "local",
+        sourcePath,
+        installedAt: "2025-04-01T00:00:00Z",
+      },
+      {
+        role: "local-without-date",
+        source: "local",
+        sourcePath,
+      },
+    ]);
+    expect(result.roles[1]).not.toHaveProperty("installedAt");
+  });
+
+  it("rejects invalid source values and malformed local entries", () => {
+    const sourcePath = resolve("local-role-source");
+    const rootPath = parse(sourcePath).root;
+    expect(() => parseLockFile({
+      version: 1,
+      roles: [{ role: "role", registry: "hub", version: "1.0.0", installedAt: "now", integrity: "sha256-a", source: "git" }],
+    })).toThrow(`roles[0] 'source' must be "registry" or "local"`);
+
+    const invalidLocal: Array<{ entry: Record<string, unknown>; message: string }> = [
+      {
+        entry: { role: "role", source: "local" },
+        message: "roles[0] must have a string 'sourcePath'",
+      },
+      {
+        entry: { role: "role", source: "local", sourcePath: "relative/role" },
+        message: "roles[0] 'sourcePath' must be an absolute path",
+      },
+      {
+        entry: { role: "role", source: "local", sourcePath: `${sourcePath}\0` },
+        message: "roles[0] 'sourcePath' must be an absolute path",
+      },
+      {
+        entry: { role: "role", source: "local", sourcePath: rootPath },
+        message: "roles[0] 'sourcePath' must not be the filesystem root",
+      },
+      {
+        entry: { role: "role", source: "local", sourcePath, installedAt: 123 },
+        message: "roles[0] 'installedAt' must be a string if present",
+      },
+    ];
+    for (const { entry, message } of invalidLocal) {
+      expect(() => parseLockFile({ version: 1, roles: [entry] }), message).toThrow(message);
+    }
   });
 });
 

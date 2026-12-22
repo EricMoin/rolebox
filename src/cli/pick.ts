@@ -1,7 +1,8 @@
-import * as clack from "@clack/prompts";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, loadLock } from "./config.ts";
+import { isLocalLockEntry } from "./lock-entries.ts";
+import { discoverUnmanagedLocalRoles } from "./local-roles.ts";
 import { defaultRegistry, effectiveRegistries } from "./sources.ts";
 import { fetchRegistryManifest } from "./registry-client.ts";
 import {
@@ -13,39 +14,11 @@ import {
 import { formatRoleSpec } from "./role-spec.ts";
 import { getSyncTarget } from "./paths.ts";
 import { PLATFORM_REGISTRY } from "../platform/registry.ts";
+import { realPrompts } from "./support/prompt.ts";
+import type { PromptApi } from "./support/prompt.ts";
 
-/**
- * The subset of the clack prompts API the interactive pickers use. Commands
- * pass the real module by default; tests inject a scripted fake so picker
- * behavior is verifiable without a terminal (and without mocking modules).
- */
-export interface PromptApi {
-  intro: typeof clack.intro;
-  outro: typeof clack.outro;
-  cancel: typeof clack.cancel;
-  confirm: typeof clack.confirm;
-  select: typeof clack.select;
-  spinner: typeof clack.spinner;
-  isCancel: typeof clack.isCancel;
-  log: Pick<typeof clack.log, "error">;
-}
-
-/** The real clack prompts module — the default for every picker. */
-export const realPrompts: PromptApi = clack;
-
-/**
- * Guard for interactive role selection: prompt-based flows need a real
- * terminal. Throws a friendly error (naming the non-interactive alternative)
- * when stdin is not a TTY, instead of rendering prompt garbage into a pipe or
- * CI log.
- */
-export function assertInteractiveContext(command: string, hint: string): void {
-  if (!process.stdin.isTTY) {
-    throw new Error(
-      escapeForDisplay(`Interactive role selection for \`rolebox ${command}\` requires a TTY. ${hint}`),
-    );
-  }
-}
+export { assertInteractiveContext, realPrompts } from "./support/prompt.ts";
+export type { PromptApi } from "./support/prompt.ts";
 
 function isCancelled(value: unknown, prompts: PromptApi): value is symbol {
   return prompts.isCancel(value);
@@ -69,11 +42,19 @@ export async function pickInstalledRole(
 
   const picked = await prompts.select({
     message: escapeForDisplay(message),
-    options: roles.map((entry) => ({
-      value: formatRoleSpec({ registry: entry.registry, roleId: entry.role }),
-      label: `${escapeForDisplay(entry.role)} (${escapeForDisplay(entry.registry)})`,
-      hint: `${escapeForDisplay(entry.version)}`,
-    })),
+    options: roles.map((entry) =>
+      isLocalLockEntry(entry)
+        ? {
+            value: `local:${entry.role}`,
+            label: `${escapeForDisplay(entry.role)} (local)`,
+            hint: escapeForDisplay(entry.sourcePath),
+          }
+        : {
+            value: formatRoleSpec({ registry: entry.registry, roleId: entry.role }),
+            label: `${escapeForDisplay(entry.role)} (${escapeForDisplay(entry.registry)})`,
+            hint: `${escapeForDisplay(entry.version)}`,
+          },
+    ),
     maxItems: 12,
   });
 
@@ -91,21 +72,31 @@ export async function pickSyncedRole(
   prompts: PromptApi = realPrompts,
 ): Promise<string | null> {
   const syncDir = getSyncTarget(target);
-  const roles: string[] = [];
+  const roles = new Set<string>();
 
   if (existsSync(syncDir)) {
     for (const entry of readdirSync(syncDir, { withFileTypes: true })) {
       const full = join(syncDir, entry.name);
       try {
-        if (statSync(full).isDirectory()) roles.push(entry.name);
+        if (statSync(full).isDirectory()) roles.add(entry.name);
       } catch {
         // Broken symlink — skip it rather than offering a dead role.
       }
     }
   }
-  roles.sort();
 
-  if (roles.length === 0) {
+  const lock = loadLock();
+  for (const entry of lock.roles) {
+    if (!isLocalLockEntry(entry)) continue;
+    if (existsSync(entry.sourcePath)) roles.add(entry.role);
+  }
+  for (const local of discoverUnmanagedLocalRoles({ lock })) {
+    if (local.locationKind !== "workspace") continue;
+    roles.add(local.role);
+  }
+
+  const offered = [...roles].sort();
+  if (offered.length === 0) {
     prompts.log.error(
       `No roles synced to "${escapeForDisplay(target)}". Run \`rolebox sync ${escapeForDisplay(target)}\` first.`,
     );
@@ -114,7 +105,7 @@ export async function pickSyncedRole(
 
   const picked = await prompts.select({
     message: escapeForDisplay(message),
-    options: roles.map((role) => ({ value: role, label: escapeForDisplay(role) })),
+    options: offered.map((role) => ({ value: role, label: escapeForDisplay(role) })),
     maxItems: 12,
   });
 
@@ -166,9 +157,12 @@ export async function pickTarget(
  * registry (only when more than one is configured) and then a role from that
  * registry's manifest.
  *
- * Returns a `{ registry?, roleId }` pair — `registry` is omitted when the
- * chosen registry is the default/single one so the resulting spec stays short
- * (`roleId`). Returns null when the user cancels.
+ * Returns a `{ registry?, roleId }` pair. With more than one effective source
+ * the chosen registry is always included — even when it is the default — so
+ * the explicit selection survives into a source-qualified install spec instead
+ * of being re-resolved as an ambiguous bare role. Only a single effective
+ * source omits `registry` so the resulting spec stays short (`roleId`).
+ * Returns null when the user cancels.
  */
 export async function pickRegistryAndRole(
   message = "Select a role to install:",
@@ -227,10 +221,10 @@ export async function pickRegistryAndRole(
   if (isCancelled(picked, prompts)) return null;
 
   const roleId = picked as string;
-  // Only prefix the registry when it is NOT the default — keeps the spec short
-  // (`roleId`) in the common single/default-registry case.
-  const registryNeeded =
-    registries.length > 1 && registry.name !== defaultSource.name;
+  // With several effective sources, always qualify the registry — including
+  // the default source — so install uses the source the user selected rather
+  // than re-resolving a bare role that other sources may also publish.
+  const registryNeeded = registries.length > 1;
 
   return { registry: registryNeeded ? registry.name : undefined, roleId };
 }

@@ -1,4 +1,4 @@
-import { dump, load } from "js-yaml";
+import { dump } from "js-yaml";
 import {
   closeSync,
   existsSync,
@@ -16,9 +16,16 @@ import { randomUUID } from "node:crypto";
 import { getConfigDir } from "./paths.ts";
 import { roleboxConfigPath } from "../platform/paths.ts";
 import { ensureWritableDir } from "./fs-utils.ts";
-import { parseConfigFromYaml, parseLockFileFromYaml } from "./schemas.ts";
+import { parseConfigFromYaml, parseLockFileFromYaml, parseYamlDocument } from "./schemas.ts";
 import { BUILTIN_REGISTRY } from "./sources.ts";
-import type { RoleboxConfig, LockFile, LockEntry } from "./types.ts";
+import { isLocalLockEntry } from "./lock-entries.ts";
+import type {
+  RoleboxConfig,
+  LockFile,
+  LockEntry,
+  LocalLockEntry,
+  RegistryLockEntry,
+} from "./types.ts";
 
 const DEFAULT_CONFIG: RoleboxConfig = {
   registries: [{ ...BUILTIN_REGISTRY }],
@@ -38,13 +45,14 @@ export function ensureConfigDir(): void {
 
 /**
  * Load config from ~/.config/rolebox/config.yaml.
- * If file doesn't exist, creates and returns default config
- * with the oh-my-role registry.
+ *
+ * Reading is side-effect free: when the file does not exist the default
+ * in-memory config (with the oh-my-role registry) is returned without creating
+ * the directory or file, so read-only commands work in a read-only home.
  */
 export function loadConfig(): RoleboxConfig {
   const configPath = getConfigPath();
   if (!existsSync(configPath)) {
-    saveConfig(DEFAULT_CONFIG);
     return {
       registries: DEFAULT_CONFIG.registries.map((r) => ({ ...r })),
     };
@@ -231,11 +239,41 @@ function withFileLockSync<T>(targetPath: string, label: string, fn: () => T): T 
   }
 }
 
+/** Render a lock document with the historical registry shape and local fields. */
+function serializeLockFile(lock: LockFile): Record<string, unknown> {
+  return {
+    version: lock.version,
+    roles: lock.roles.map((entry) =>
+      isLocalLockEntry(entry)
+        ? {
+            role: entry.role,
+            source: "local",
+            sourcePath: entry.sourcePath,
+            ...(entry.installedAt !== undefined ? { installedAt: entry.installedAt } : {}),
+          }
+        : {
+            role: entry.role,
+            registry: entry.registry,
+            version: entry.version,
+            installedAt: entry.installedAt,
+            integrity: entry.integrity,
+          },
+    ),
+  };
+}
+
 /** Atomically persist a lock document; caller must hold the lock advisory lock. */
 function writeLockDocument(lock: LockFile): void {
   ensureConfigDir();
-  const yaml = dump(lock);
+  const yaml = dump(serializeLockFile(lock));
   atomicWriteTextFileSync(getLockPath(), yaml);
+}
+
+/** Atomically persist a config document; caller must hold the config advisory lock. */
+function writeConfigDocument(config: RoleboxConfig): void {
+  const base = readConfigForPreservation();
+  const yaml = dump({ ...base, registries: config.registries });
+  atomicWriteTextFileSync(getConfigPath(), yaml);
 }
 
 /**
@@ -249,9 +287,23 @@ function writeLockDocument(lock: LockFile): void {
 export function saveConfig(config: RoleboxConfig): void {
   ensureConfigDir();
   withFileLockSync(getConfigPath(), "config file", () => {
-    const base = readConfigForPreservation();
-    const yaml = dump({ ...base, registries: config.registries });
-    atomicWriteTextFileSync(getConfigPath(), yaml);
+    writeConfigDocument(config);
+  });
+}
+
+/**
+ * Serialize a read-modify-write of `config.yaml` across processes using the
+ * same advisory lock as `saveConfig` and the lock-file mutations. The mutator
+ * receives a fresh config loaded while the lock is held; if it throws, nothing
+ * is written. Unrelated top-level keys are preserved by the writer.
+ */
+export function updateConfig<T>(mutate: (config: RoleboxConfig) => T): T {
+  ensureConfigDir();
+  return withFileLockSync(getConfigPath(), "config file", () => {
+    const config = loadConfig();
+    const result = mutate(config);
+    writeConfigDocument(config);
+    return result;
   });
 }
 
@@ -266,7 +318,7 @@ function readConfigForPreservation(): Record<string, unknown> {
   try {
     const configPath = getConfigPath();
     if (!existsSync(configPath)) return {};
-    const parsed: unknown = load(readFileSync(configPath, "utf-8"));
+    const parsed: unknown = parseYamlDocument(readFileSync(configPath, "utf-8"));
     return isPlainObject(parsed) ? parsed : {};
   } catch {
     return {};
@@ -313,9 +365,12 @@ export function addToLock(entry: LockEntry): LockFile {
   ensureConfigDir();
   return withFileLockSync(getLockPath(), "lock file", () => {
     const lock = loadLock();
-    const index = lock.roles.findIndex(
-      (r) => r.role === entry.role && r.registry === entry.registry,
-    );
+    const index = lock.roles.findIndex((r) => {
+      if (isLocalLockEntry(entry)) {
+        return isLocalLockEntry(r) && r.role === entry.role;
+      }
+      return !isLocalLockEntry(r) && r.role === entry.role && r.registry === entry.registry;
+    });
     if (index !== -1) {
       lock.roles[index] = entry;
     } else {
@@ -327,7 +382,7 @@ export function addToLock(entry: LockEntry): LockFile {
 }
 
 /**
- * Remove a role entry from the lock file by role ID and registry name.
+ * Remove a registry role entry from the lock file by role ID and registry name.
  * Returns the updated LockFile.
  */
 export function removeFromLock(roleId: string, registry: string): LockFile {
@@ -335,7 +390,7 @@ export function removeFromLock(roleId: string, registry: string): LockFile {
   return withFileLockSync(getLockPath(), "lock file", () => {
     const lock = loadLock();
     lock.roles = lock.roles.filter(
-      (r) => !(r.role === roleId && r.registry === registry),
+      (r) => !(!isLocalLockEntry(r) && r.role === roleId && r.registry === registry),
     );
     writeLockDocument(lock);
     return lock;
@@ -343,14 +398,64 @@ export function removeFromLock(roleId: string, registry: string): LockFile {
 }
 
 /**
- * Find a role entry in the lock file by role ID. Without a registry the first
- * match wins (a role may be installed from several sources); with one, both the
- * role and its source must match.
+ * Remove one specific lock entry (registry copy or local registration).
+ * Local removal only forgets the registration; it never touches the authored
+ * source directory.
  */
+export function removeEntryFromLock(entry: LockEntry): LockFile {
+  ensureConfigDir();
+  return withFileLockSync(getLockPath(), "lock file", () => {
+    const lock = loadLock();
+    lock.roles = lock.roles.filter((r) => {
+      if (isLocalLockEntry(entry)) {
+        return !(isLocalLockEntry(r) && r.role === entry.role);
+      }
+      return !(
+        !isLocalLockEntry(r) &&
+        r.role === entry.role &&
+        r.registry === entry.registry
+      );
+    });
+    writeLockDocument(lock);
+    return lock;
+  });
+}
+
+/**
+ * Find a role entry in the lock file by role ID. Without a registry the first
+ * match wins (including local registrations); with one, only registry entries
+ * from that named source match.
+ */
+export function findInLock(roleId: string): LockEntry | undefined;
+export function findInLock(roleId: string, registry: string): RegistryLockEntry | undefined;
 export function findInLock(roleId: string, registry?: string): LockEntry | undefined {
   const lock = loadLock();
+  if (registry !== undefined) {
+    return lock.roles.find(
+      (r): r is RegistryLockEntry =>
+        !isLocalLockEntry(r) && r.role === roleId && r.registry === registry,
+    );
+  }
+  return lock.roles.find((r) => r.role === roleId);
+}
+
+/** Find the local lock entry for a role, when one is registered. */
+export function findLocalInLock(roleId: string): LocalLockEntry | undefined {
+  const lock = loadLock();
   return lock.roles.find(
-    (r) => r.role === roleId && (registry === undefined || r.registry === registry),
+    (r): r is LocalLockEntry => isLocalLockEntry(r) && r.role === roleId,
+  );
+}
+
+/** Find a registry lock entry by role and source name. */
+export function findRegistryInLock(
+  roleId: string,
+  registry: string,
+): RegistryLockEntry | undefined {
+  const lock = loadLock();
+  return lock.roles.find(
+    (r): r is RegistryLockEntry =>
+      !isLocalLockEntry(r) && r.role === roleId && r.registry === registry,
   );
 }
 

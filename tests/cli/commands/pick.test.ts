@@ -187,7 +187,7 @@ function addRegistry(name: string, url: string, isDefault = false) {
 // ── pickRegistryAndRole ──────────────────────────────────────────
 
 describe("pickRegistryAndRole", () => {
-  it("returns roleId without a registry prefix for the single/default registry", async () => {
+  it("returns roleId without a registry prefix for a single effective source", async () => {
     const { prompts, select } = createFakePrompts();
     const { pickRegistryAndRole } = await import(cacheBust("../../../src/cli/pick.ts"));
     const result = await pickRegistryAndRole(undefined, prompts);
@@ -214,7 +214,7 @@ describe("pickRegistryAndRole", () => {
     expect(result).toEqual({ registry: "custom-registry", roleId: "code-reviewer" });
   });
 
-  it("does not prefix the registry when the default is picked among several", async () => {
+  it("prefixes the registry when the default is picked among several", async () => {
     addRegistry("oh-my-role", "https://github.com/EricMoin/oh-my-role", true);
     addRegistry("custom-registry", "https://github.com/custom/registry");
 
@@ -228,7 +228,7 @@ describe("pickRegistryAndRole", () => {
     const { pickRegistryAndRole } = await import(cacheBust("../../../src/cli/pick.ts"));
     const result = await pickRegistryAndRole(undefined, prompts);
 
-    expect(result).toEqual({ roleId: "code-reviewer" });
+    expect(result).toEqual({ registry: "oh-my-role", roleId: "code-reviewer" });
   });
 
   it("returns null when the user cancels the role picker", async () => {
@@ -310,6 +310,23 @@ describe("pickSyncedRole", () => {
 
 // ── Command wiring: roleless invocation enters the picker ────────
 
+describe("pickTarget", () => {
+  it("offers every platform target in canonical order when no role is known", async () => {
+    const expected = ["opencode", "pi", "dsh", "codex", "antigravity"];
+    const { prompts, select } = createFakePrompts();
+    select.mockImplementation(async () => "codex");
+    const { pickTarget } = await import(cacheBust("../../../src/cli/pick.ts"));
+
+    expect(await pickTarget(undefined, "Select a sync target:", prompts)).toBe("codex");
+
+    const options = select.mock.calls[0]![0];
+    expect(options.options.map((option) => option.value)).toEqual(expected);
+    expect(options.maxItems).toBe(expected.length);
+  });
+});
+
+// ── Command wiring: roleless invocation enters the picker ────────
+
 describe("rolebox install (interactive)", () => {
   it("installs the picked role after confirmation", async () => {
     const { prompts } = createFakePrompts();
@@ -318,10 +335,41 @@ describe("rolebox install (interactive)", () => {
 
     const lock = readLock();
     expect(lock.roles).toHaveLength(1);
-    expect(lock.roles[0].role).toBe("software-architect");
-    expect(lock.roles[0].registry).toBe("oh-my-role");
-    expect(lock.roles[0].version).toBe("1.0.0");
+    expect(lock.roles[0]).toMatchObject({
+      role: "software-architect",
+      registry: "oh-my-role",
+      version: "1.0.0",
+    });
   });
+
+  it.each(["oh-my-role", "custom-registry"])(
+    "installs from the explicitly picked %s when several sources publish the role",
+    async (pickedRegistry) => {
+      addRegistry("oh-my-role", "https://github.com/EricMoin/oh-my-role", true);
+      addRegistry("custom-registry", "https://github.com/custom/registry");
+
+      const { prompts, select } = createFakePrompts();
+      select.mockImplementation(async (opts) => {
+        const values = opts.options.map((o) => o.value);
+        if (values.includes("custom-registry")) return pickedRegistry;
+        return "software-architect";
+      });
+
+      const { installInteractive } = await import(cacheBust("../../../src/cli/commands/install.ts"));
+      await expect(installInteractive(prompts)).resolves.toBe(true);
+
+      const lock = readLock();
+      expect(lock.roles).toHaveLength(1);
+      expect(lock.roles[0]).toMatchObject({
+        role: "software-architect",
+        registry: pickedRegistry,
+        version: "1.0.0",
+      });
+      expect(existsSync(
+        join(dataDir(), "roles", pickedRegistry, "software-architect@1.0.0", "role.yaml"),
+      )).toBe(true);
+    },
+  );
 
   it("does nothing when the user cancels the role picker", async () => {
     const { prompts, select, CANCEL } = createFakePrompts();
@@ -344,7 +392,9 @@ describe("rolebox install (interactive)", () => {
   it("throws a friendly error when stdin is not a TTY", async () => {
     Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
     const { installInteractive } = await import(cacheBust("../../../src/cli/commands/install.ts"));
-    await expect(installInteractive()).rejects.toThrow(/requires a TTY/);
+    await expect(installInteractive()).rejects.toThrow(
+      "Interactive role selection for `rolebox install` requires a TTY. Pass a role specifier explicitly, e.g. `rolebox install software-architect`.",
+    );
     expect(readLock().roles).toHaveLength(0);
   });
 
@@ -385,6 +435,14 @@ describe("rolebox uninstall (interactive)", () => {
     expect(await uninstallInteractive(prompts)).toBe(false);
     expect(readLock().roles).toHaveLength(1);
   });
+
+  it("throws a friendly TTY error before selecting a role on non-TTY stdin", async () => {
+    Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+    const { uninstallInteractive } = await import(cacheBust("../../../src/cli/commands/uninstall.ts"));
+    await expect(uninstallInteractive()).rejects.toThrow(
+      "Interactive role selection for `rolebox uninstall` requires a TTY. Pass the role explicitly, e.g. `rolebox uninstall software-architect`.",
+    );
+  });
 });
 
 describe("rolebox info (interactive)", () => {
@@ -424,6 +482,14 @@ describe("rolebox info (interactive)", () => {
     expect(await infoInteractive(prompts)).toBeUndefined();
   });
 
+  it("throws a friendly TTY error before selecting a role on non-TTY stdin", async () => {
+    Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+    const { infoInteractive } = await import(cacheBust("../../../src/cli/commands/info.ts"));
+    await expect(infoInteractive()).rejects.toThrow(
+      "Interactive role selection for `rolebox info` requires a TTY. Pass the role explicitly, e.g. `rolebox info software-architect`.",
+    );
+  });
+
   it("run() with --json and no role requires an explicit role", async () => {
     const { default: cmd } = await import(cacheBust("../../../src/cli/commands/info.ts"));
     await expect(cmd.run({ args: { role: undefined, json: true } })).rejects.toThrow(/requires an explicit role/);
@@ -455,6 +521,21 @@ describe("rolebox config (interactive)", () => {
 
     const { configInteractive } = await import(cacheBust("../../../src/cli/commands/config.ts"));
     expect(await configInteractive(prompts, "hint")).toBeUndefined();
+  });
+
+  it("throws a friendly TTY error for interactive selection and target resolution on non-TTY stdin", async () => {
+    Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+    const { configInteractive, resolveConfigTarget } = await import(
+      cacheBust("../../../src/cli/commands/config.ts")
+    );
+    await expect(configInteractive()).rejects.toThrow(
+      "Interactive role selection for `rolebox config` requires a TTY. Pass the role explicitly, e.g. `rolebox config <role>`.",
+    );
+    await expect(
+      resolveConfigTarget({ role: "software-architect", interactive: true }),
+    ).rejects.toThrow(
+      "Interactive role selection for `rolebox config` requires a TTY. Pass --target explicitly, or use --model for non-interactive mode.",
+    );
   });
 });
 
@@ -522,7 +603,7 @@ describe("pickInstalledRole across sources (M14)", () => {
     expect(existsSync(roleB)).toBe(false);
     expect(existsSync(roleA)).toBe(true);
     expect(existsSync(join(syncDir, "shared-role"))).toBe(false);
-    expect(readLock().roles.map((r) => r.registry)).toEqual(["a"]);
+    expect(readLock().roles.map((r) => ("registry" in r ? r.registry : r.source))).toEqual(["a"]);
   });
 
   it("inspects the selected second copy interactively", async () => {
@@ -647,3 +728,60 @@ describe("pickRegistryAndRole malformed registry hints (H4 fix2)", () => {
 });
 
 resetBeforeEach(() => vi.resetModules());
+
+describe("pick local roles", () => {
+  it("offers local lock entries with local: specs and source hints", async () => {
+    const source = join(tmpConfigDir, "authored", "local-role");
+    mkdirSync(source, { recursive: true });
+    writeLock([{
+      role: "local-role",
+      source: "local",
+      sourcePath: source,
+      installedAt: "2024-01-01T00:00:00Z",
+    }]);
+    const { prompts, select } = createFakePrompts();
+    select.mockImplementation(async (opts) => opts.options[0]!.value as string);
+
+    const { pickInstalledRole } = await import(cacheBust("../../../src/cli/pick.ts"));
+    expect(await pickInstalledRole("Select:", prompts)).toBe("local:local-role");
+
+    const offered = select.mock.calls[0]![0].options;
+    expect(offered.map((option) => option.value)).toEqual(["local:local-role"]);
+    expect(offered[0]!.label).toContain("(local)");
+    expect(offered[0]!.hint).toContain(source);
+  });
+
+  it("offers registered local and workspace-active unmanaged roles without a sync link", async () => {
+    const registeredSource = join(tmpConfigDir, "authored", "registered-local");
+    mkdirSync(registeredSource, { recursive: true });
+    writeFileSync(join(registeredSource, "role.yaml"), "name: registered-local\n", "utf-8");
+    writeLock([{
+      role: "registered-local",
+      source: "local",
+      sourcePath: registeredSource,
+      installedAt: "2024-01-01T00:00:00Z",
+    }]);
+
+    const savedCwd = process.cwd();
+    const workspace = join(tmpConfigDir, "workspace");
+    const workspaceRole = join(workspace, "rolebox", "workspace-local");
+    mkdirSync(workspaceRole, { recursive: true });
+    writeFileSync(join(workspaceRole, "role.yaml"), "name: workspace-local\n", "utf-8");
+    process.chdir(workspace);
+    try {
+      const { prompts, select } = createFakePrompts();
+      select.mockImplementation(async (opts) => opts.options[0]!.value as string);
+
+      const { pickSyncedRole } = await import(cacheBust("../../../src/cli/pick.ts"));
+      const picked = await pickSyncedRole("opencode", "Select:", prompts);
+
+      expect(picked).toBe("registered-local");
+      expect(select.mock.calls[0]![0].options.map((option) => option.value)).toEqual([
+        "registered-local",
+        "workspace-local",
+      ]);
+    } finally {
+      process.chdir(savedCwd);
+    }
+  });
+});

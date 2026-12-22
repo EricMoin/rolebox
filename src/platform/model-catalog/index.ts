@@ -9,7 +9,7 @@
  * @module
  */
 
-import { SyncTarget, SYNC_TARGET_VALUES } from "../../constants.ts";
+import { SyncTarget } from "../../constants.ts";
 import { readAntigravityCatalog } from "./antigravity.ts";
 import { readDshCatalog } from "./dsh.ts";
 import { readOpencodeCatalog } from "./opencode.ts";
@@ -59,7 +59,10 @@ export const MODEL_SOURCES: Record<SyncTarget, ModelSource> = {
  * known-target check.
  */
 export function resolveSyncTarget(target?: string): SyncTarget {
-  return SYNC_TARGET_VALUES.find((value) => value === target) ?? SyncTarget.Opencode;
+  if (target !== undefined && Object.hasOwn(MODEL_SOURCES, target)) {
+    return target as SyncTarget;
+  }
+  return SyncTarget.Opencode;
 }
 
 /**

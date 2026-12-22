@@ -9,6 +9,7 @@
 
 import os from "node:os";
 import { join } from "node:path";
+import { SyncTarget, SYNC_TARGET_VALUES } from "../constants.ts";
 
 /** Trimmed non-blank environment value, or undefined. */
 function envPath(name: string): string | undefined {
@@ -157,13 +158,33 @@ export function antigravityPlatformPaths(): PlatformPaths {
   };
 }
 
-const PLATFORM_PATH_BUILDERS = new Map<string, () => PlatformPaths>([
-  ["opencode", defaultPlatformPaths],
-  ["pi", piPlatformPaths],
-  ["dsh", dshPlatformPaths],
-  ["codex", codexPlatformPaths],
-  ["antigravity", antigravityPlatformPaths],
-]);
+/**
+ * Every sync target's path builder, keyed by target. The Record is exhaustive
+ * by type, so adding a {@link SyncTarget} fails `npm run typecheck` until its
+ * path layout exists here.
+ */
+const PLATFORM_PATH_BUILDERS: Record<SyncTarget, () => PlatformPaths> = {
+  [SyncTarget.Opencode]: defaultPlatformPaths,
+  [SyncTarget.Pi]: piPlatformPaths,
+  [SyncTarget.Dsh]: dshPlatformPaths,
+  [SyncTarget.Codex]: codexPlatformPaths,
+  [SyncTarget.Antigravity]: antigravityPlatformPaths,
+};
+
+/** Known sync-target ids in canonical registry order. */
+export function platformPathIds(): readonly string[] {
+  return [...SYNC_TARGET_VALUES];
+}
+
+/**
+ * Resolve platform paths strictly: an unknown id returns `undefined` instead
+ * of falling back, so CLI sync-target resolution can reject it and name the
+ * supported ids without importing the platform adapter registry.
+ */
+export function resolvePlatformPathsStrict(id: string): PlatformPaths | undefined {
+  if (!Object.hasOwn(PLATFORM_PATH_BUILDERS, id)) return undefined;
+  return PLATFORM_PATH_BUILDERS[id as SyncTarget]();
+}
 
 /**
  * Resolve platform paths leniently: an unknown or omitted id falls back to
@@ -172,6 +193,6 @@ const PLATFORM_PATH_BUILDERS = new Map<string, () => PlatformPaths>([
  */
 export function resolvePlatformPaths(id?: string): PlatformPaths {
   if (!id) return defaultPlatformPaths();
-  const builder = PLATFORM_PATH_BUILDERS.get(id);
-  return builder ? builder() : defaultPlatformPaths();
+  if (!Object.hasOwn(PLATFORM_PATH_BUILDERS, id)) return defaultPlatformPaths();
+  return PLATFORM_PATH_BUILDERS[id as SyncTarget]();
 }

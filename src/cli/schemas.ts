@@ -1,3 +1,4 @@
+import { isAbsolute, parse, resolve } from "node:path";
 import { load, YAMLException } from "js-yaml";
 import { escapeErrorForDisplay, sanitizeTextForDisplay } from "./display-safety.ts";
 import type {
@@ -190,8 +191,37 @@ export function parseLockFile(data: unknown): LockFile {
       throw new Error(`Lock file: roles[${index}] must be an object`);
     }
 
+    if (!isString(entry.role)) {
+      throw new Error(`Lock file: roles[${index}] must have a string 'role'`);
+    }
+
+    if (entry.source !== undefined && entry.source !== "registry" && entry.source !== "local") {
+      throw new Error(`Lock file: roles[${index}] 'source' must be "registry" or "local"`);
+    }
+
+    if (entry.source === "local") {
+      if (!isString(entry.sourcePath)) {
+        throw new Error(`Lock file: roles[${index}] must have a string 'sourcePath'`);
+      }
+      if (entry.sourcePath.includes("\0") || !isAbsolute(entry.sourcePath)) {
+        throw new Error(`Lock file: roles[${index}] 'sourcePath' must be an absolute path`);
+      }
+      const resolvedSource = resolve(entry.sourcePath);
+      if (resolvedSource === parse(resolvedSource).root) {
+        throw new Error(`Lock file: roles[${index}] 'sourcePath' must not be the filesystem root`);
+      }
+      if (entry.installedAt !== undefined && !isString(entry.installedAt)) {
+        throw new Error(`Lock file: roles[${index}] 'installedAt' must be a string if present`);
+      }
+      return {
+        role: entry.role,
+        source: "local",
+        sourcePath: entry.sourcePath,
+        ...(entry.installedAt !== undefined ? { installedAt: entry.installedAt } : {}),
+      };
+    }
+
     const requiredFields: Array<{ field: string; label: string }> = [
-      { field: "role", label: "role" },
       { field: "registry", label: "registry" },
       { field: "version", label: "version" },
       { field: "installedAt", label: "installedAt" },
@@ -205,7 +235,7 @@ export function parseLockFile(data: unknown): LockFile {
     }
 
     return {
-      role: entry.role as string,
+      role: entry.role,
       registry: entry.registry as string,
       version: entry.version as string,
       installedAt: entry.installedAt as string,
