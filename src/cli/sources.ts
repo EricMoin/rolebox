@@ -109,19 +109,24 @@ export interface RoleSourceFailure {
 }
 
 export interface RoleLookupResult {
+  /** First match in lookup order (kept for callers that need one candidate). */
   match?: RoleSourceMatch;
+  /** Every reachable source that publishes the role, in lookup order. */
+  matches: RoleSourceMatch[];
   failures: RoleSourceFailure[];
   /** Sources that answered but do not publish the role. */
   searched: string[];
 }
 
 /**
- * Find the first source (in lookup order) that publishes `roleId`.
+ * Find every source (in lookup order) that publishes `roleId`.
  *
- * The manifest is returned with the match so the caller never re-fetches it.
- * A source that cannot be fetched is recorded in `failures` and skipped rather
- * than failing the lookup — one unreachable source must not hide a role another
- * one publishes.
+ * All configured sources are consulted so an ambiguous bare role id can be
+ * reported instead of silently taking the first publisher. Each returned match
+ * carries its fetched manifest so the caller never re-fetches it. A source that
+ * cannot be fetched is recorded in `failures` and skipped rather than failing
+ * the lookup — one unreachable source must not hide a role another one
+ * publishes.
  */
 export async function resolveRoleSource(
   roleId: string,
@@ -137,25 +142,45 @@ export async function resolveRoleSource(
 ): Promise<RoleLookupResult> {
   const failures: RoleSourceFailure[] = [];
   const searched: string[] = [];
+  const matches: RoleSourceMatch[] = [];
+  const order = lookupOrder(config);
 
-  for (const registry of lookupOrder(config)) {
-    const ref = registry.ref ?? DEFAULT_GIT_BRANCH;
-    let manifest: RegistryManifest;
-    try {
-      manifest = await opts.fetchManifest(registry, ref, { noCache: opts.noCache });
-    } catch (err) {
-      failures.push({
-        registry,
-        message: err instanceof Error ? err.message : String(err),
-      });
+  type Outcome =
+    | { ok: true; registry: ResolvedRegistry; manifest: RegistryManifest }
+    | { ok: false; registry: ResolvedRegistry; message: string };
+
+  const outcomes = await Promise.all(
+    order.map(async (registry): Promise<Outcome> => {
+      const ref = registry.ref ?? DEFAULT_GIT_BRANCH;
+      try {
+        const manifest = await opts.fetchManifest(registry, ref, { noCache: opts.noCache });
+        return { ok: true, registry, manifest };
+      } catch (err) {
+        return {
+          ok: false,
+          registry,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }),
+  );
+
+  for (const outcome of outcomes) {
+    if (!outcome.ok) {
+      failures.push({ registry: outcome.registry, message: outcome.message });
       continue;
     }
-
-    if (manifest.roles[roleId]) {
-      return { match: { registry, manifest }, failures, searched };
+    if (outcome.manifest.roles[roleId]) {
+      matches.push({ registry: outcome.registry, manifest: outcome.manifest });
+    } else {
+      searched.push(outcome.registry.name);
     }
-    searched.push(registry.name);
   }
 
-  return { failures, searched };
+  return {
+    ...(matches.length > 0 ? { match: matches[0] } : {}),
+    matches,
+    failures,
+    searched,
+  };
 }

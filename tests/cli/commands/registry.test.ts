@@ -7,6 +7,11 @@ import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import { dump, load } from "js-yaml";
 import { spawnProcessSync } from "../../../scripts/node-process.ts";
+import {
+  isolatedCliEnv,
+  runRoleboxCli,
+  runRoleboxCliWithStdinTty,
+} from "../../helpers/cli-process.ts";
 import type { RegistryManifest } from "../../../src/cli/types.ts";
 
 const regConfigDir = mkdtempSync(join(tmpdir(), "rolebox-reg-mod-config-"));
@@ -904,6 +909,27 @@ describe("registry display safety", () => {
     expect(saved.registries.some((r: any) => r.url === SECRET_URL)).toBe(true);
   });
 
+  it("emits redacted JSON for add while storing the original URL", async () => {
+    writeHostileConfig([{ name: "existing", url: SECRET_URL }]);
+    mockFetchManifest.mockReset();
+    mockFetchManifest.mockResolvedValue({ ...sampleManifest, name: "fresh" });
+    const { registryAddFn } = await import("../../../src/cli/commands/registry.ts");
+    const c = capture(() => registryAddFn(SECRET_URL, { name: "fresh", json: true }));
+    await c.run();
+    const raw = c.out.join("\n");
+    expect(raw).not.toContain("s3cret");
+    const parsed = JSON.parse(raw);
+    expect(parsed).toEqual({
+      status: "added",
+      registry: { name: "fresh", url: "https://***@github.com/owner/repo" },
+      warnings: [
+        "Warning: another source already uses https://***@github.com/owner/repo; adding 'fresh' anyway (pin a branch with --ref to tell them apart).",
+      ],
+    });
+    const saved = load(readFileSync(configPath(), "utf-8")) as any;
+    expect(saved.registries.find((entry: any) => entry.name === "fresh").url).toBe(SECRET_URL);
+  });
+
   it("redacts the URL in validation failures and escapes the upstream error", async () => {
     mockFetchManifest.mockReset();
     mockFetchManifest.mockRejectedValue(new Error("boom\u001b[31m\n"));
@@ -962,8 +988,11 @@ describe("registry display safety", () => {
       expect(RAW_CONTROL_RE.test(stderr)).toBe(false);
       expect(stderr).toContain("invalid registry URL");
       expect(stderr).toContain("***@example.com");
-      // citty's top-level console.error(error) inspects the cause chain.
-      expect(stderr).toContain("[cause]");
+      // Expected failures render as one clean line: no inspected cause chain or stack.
+      expect(stderr).not.toContain("[cause]");
+      expect(stderr).not.toMatch(/\n\s+at /);
+      expect(stderr.trim().split("\n")).toHaveLength(1);
+      expect(stderr).toContain("Error: invalid registry URL");
       expect(result.stdout.toString("utf-8")).not.toContain("EXAMPLE_SECRET");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -1062,7 +1091,10 @@ describe("registry display safety", () => {
         expect(stderr, url).toContain(
           "expected an absolute http(s) URL or git@host:owner/repo",
         );
-        expect(stderr, url).toContain("[cause]");
+        expect(stderr, url).not.toContain("[cause]");
+        expect(stderr, url).not.toMatch(/\n\s+at /);
+        expect(stderr.trim().split("\n"), url).toHaveLength(1);
+        expect(stderr, url).toContain("Error: invalid registry URL");
         for (const fragment of keep) expect(stderr, url).toContain(fragment);
         expect(stdout, url).not.toContain("EXAMPLE_SECRET");
         expect(stdout, url).not.toContain("EXAMPLE_USER");
@@ -1101,6 +1133,161 @@ describe("registry display safety", () => {
         expect(text, name).toContain("Registry 'https://***@");
         expect(text, name).toContain("not found");
       }
+    }
+  });
+});
+
+describe("registry remove through the real CLI process", () => {
+  function writeIsolatedConfig(root: string, registries: unknown[]): string {
+    const dir = join(root, "config");
+    mkdirSync(dir, { recursive: true });
+    const configPath = join(dir, "config.yaml");
+    writeFileSync(configPath, dump({ registries }), "utf-8");
+    return configPath;
+  }
+
+  it("requires --yes on non-TTY stdin and leaves the config unchanged", () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-registry-remove-cli-"));
+    try {
+      const configPath = writeIsolatedConfig(root, [
+        { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+        { name: "custom", url: "https://github.com/acme/custom" },
+      ]);
+      const before = readFileSync(configPath, "utf-8");
+
+      const run = runRoleboxCli(["registry", "remove", "custom"], {
+        cwd: root,
+        env: isolatedCliEnv(root),
+      });
+
+      expect(run.exitCode).toBe(1);
+      expect(run.stdout).toBe("");
+      expect(run.stderr.trim()).toBe(
+        "Error: registry remove requires an interactive terminal for confirmation. Re-run with --yes to remove the source.",
+      );
+      expect(readFileSync(configPath, "utf-8")).toBe(before);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses registry remove --json without --yes on non-TTY stdin and leaves the config unchanged", () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-registry-remove-json-cli-"));
+    try {
+      const configPath = writeIsolatedConfig(root, [
+        { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+        { name: "custom", url: "https://github.com/acme/custom" },
+      ]);
+      const before = readFileSync(configPath, "utf-8");
+
+      const run = runRoleboxCli(["registry", "remove", "custom", "--json"], {
+        cwd: root,
+        env: isolatedCliEnv(root),
+      });
+
+      expect(run.exitCode).toBe(1);
+      expect(run.stdout).toBe("");
+      expect(run.stderr.trim()).toBe(
+        "Error: `registry remove --json` is non-interactive; re-run with --yes to remove the source.",
+      );
+      expect(readFileSync(configPath, "utf-8")).toBe(before);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["--yes", "-y"])("removes the source when %s is passed", (flag) => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-registry-remove-yes-"));
+    try {
+      const configPath = writeIsolatedConfig(root, [
+        { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+        { name: "custom", url: "https://github.com/acme/custom" },
+      ]);
+
+      const run = runRoleboxCli(["registry", "remove", "custom", flag], {
+        cwd: root,
+        env: isolatedCliEnv(root),
+      });
+
+      expect(run.exitCode, run.stderr).toBe(0);
+      expect(run.stdout).toContain("Removed registry 'custom'");
+      expect(run.stderr).toBe("");
+      const parsed = load(readFileSync(configPath, "utf-8")) as { registries: Array<{ name: string }> };
+      expect(parsed.registries.map((entry) => entry.name)).toEqual(["oh-my-role"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("prints a clean error for an unknown source after confirmation", () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-registry-remove-missing-"));
+    try {
+      writeIsolatedConfig(root, [{ name: "custom", url: "https://github.com/acme/custom" }]);
+
+      const run = runRoleboxCli(["registry", "remove", "nope", "--yes"], {
+        cwd: root,
+        env: isolatedCliEnv(root),
+      });
+
+      expect(run.exitCode).toBe(1);
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain("Error: Registry 'nope' not found");
+      expect(run.stderr).not.toContain("[cause]");
+      expect(run.stderr).not.toMatch(/\n\s+at /);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("declines the interactive TTY confirmation and leaves the config unchanged", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-registry-remove-cancel-"));
+    try {
+      const configPath = writeIsolatedConfig(root, [
+        { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+        { name: "custom", url: "https://github.com/acme/custom" },
+      ]);
+      const before = readFileSync(configPath, "utf-8");
+
+      const run = await runRoleboxCliWithStdinTty(["registry", "remove", "custom"], {
+        cwd: root,
+        env: isolatedCliEnv(root),
+        input: "n\n",
+      });
+
+      expect(run.exitCode, run.stderr).toBe(0);
+      expect(run.stdout).toContain("Remove role source custom? (y/N)");
+      expect(run.stdout).toContain("Cancelled.");
+      expect(run.stdout).not.toContain("Removed registry");
+      expect(run.stderr).toBe("");
+      expect(readFileSync(configPath, "utf-8")).toBe(before);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts the interactive TTY confirmation and removes the source", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-registry-remove-confirm-"));
+    try {
+      const configPath = writeIsolatedConfig(root, [
+        { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+        { name: "custom", url: "https://github.com/acme/custom" },
+      ]);
+
+      const run = await runRoleboxCliWithStdinTty(["registry", "remove", "custom"], {
+        cwd: root,
+        env: isolatedCliEnv(root),
+        input: "y\n",
+      });
+
+      expect(run.exitCode, run.stderr).toBe(0);
+      expect(run.stdout).toContain("Remove role source custom? (y/N)");
+      expect(run.stdout).not.toContain("Cancelled.");
+      expect(run.stdout).toContain("Removed registry 'custom'");
+      expect(run.stderr).toBe("");
+      const parsed = load(readFileSync(configPath, "utf-8")) as { registries: Array<{ name: string }> };
+      expect(parsed.registries.map((entry) => entry.name)).toEqual(["oh-my-role"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

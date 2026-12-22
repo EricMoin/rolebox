@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { dump } from "js-yaml";
 import type { RegistryManifest } from "../../../src/cli/types.ts";
+import { isolatedCliEnv, runRoleboxCliAsync } from "../../helpers/cli-process.ts";
+import { serve } from "../../helpers/http-server.ts";
 
 const mockFetchManifest = vi.fn();
 
@@ -54,8 +56,11 @@ afterAll(() => {
 });
 
 let tmpConfigDir: string;
+let origExitCode: typeof process.exitCode;
 
 beforeEach(() => {
+  origExitCode = process.exitCode;
+  process.exitCode = 0;
   tmpConfigDir = mkdtempSync(join(tmpdir(), "rolebox-search-config-"));
 
   process.env.XDG_CONFIG_HOME = tmpConfigDir;
@@ -80,6 +85,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  process.exitCode = origExitCode;
   delete process.env.XDG_CONFIG_HOME;
   rmSync(tmpConfigDir, { recursive: true, force: true });
   vi.restoreAllMocks();
@@ -122,6 +128,7 @@ describe("search", () => {
 
     expect(logs.some((l) => l.includes("software-architect"))).toBe(true);
     expect(logs.some((l) => l.includes("code-reviewer"))).toBe(false);
+    expect(process.exitCode ?? 0).toBe(0);
   });
 
   it("matches against description and tags", async () => {
@@ -162,6 +169,7 @@ describe("search", () => {
 
     expect(warnings.some((w) => w.includes("Warning"))).toBe(true);
     expect(warnings.some((w) => w.includes("network error"))).toBe(true);
+    expect(process.exitCode).toBe(1);
   });
 
   it("no roles and no query shows helpful message", async () => {
@@ -348,6 +356,37 @@ describe("search source selection", () => {
     expect(warnings.some((w) => w.includes("could not fetch any configured registry (1/1)"))).toBe(true);
     expect(warnings.some((w) => w.includes("result is unknown, not empty"))).toBe(true);
     expect(logs.some((l) => l.includes("No roles found in any registry."))).toBe(true);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("keeps exit code 1 on a partial source failure while printing available results", async () => {
+    const configDir = join(tmpConfigDir, "rolebox");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, "config.yaml"),
+      dump({
+        registries: [
+          { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+          { name: "community", url: "https://github.com/community/roles" },
+        ],
+      }),
+      "utf-8",
+    );
+    mockFetchManifest.mockImplementation(async (registry: { name: string }) => {
+      if (registry.name === "community") throw new Error("community down");
+      return sampleManifest;
+    });
+
+    const { search } = await importSearch();
+    const { logs, warnings, run } = captureOutput(async () => {
+      await search("software", false);
+    });
+    await run();
+
+    expect(process.exitCode).toBe(1);
+    expect(warnings.some((w) => w.includes("community down"))).toBe(true);
+    expect(logs.some((l) => l.includes("software-architect"))).toBe(true);
+    expect(logs.some((l) => l.includes("Results from oh-my-role"))).toBe(true);
   });
 
   it("keeps the empty-result message for a reachable but empty source", async () => {
@@ -366,6 +405,159 @@ describe("search source selection", () => {
 
     expect(logs.some((l) => l.includes("No roles found in any registry."))).toBe(true);
     expect(warnings.some((w) => w.includes("result is unknown"))).toBe(false);
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+});
+
+describe("search concurrent registry fetches", () => {
+  function deferred<T>(): {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason?: unknown) => void;
+  } {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function writeRegistries(): void {
+    const configDir = join(tmpConfigDir, "rolebox");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, "config.yaml"),
+      dump({
+        registries: [
+          { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+          { name: "alpha", url: "https://github.com/example/alpha" },
+          { name: "beta", url: "https://github.com/example/beta" },
+        ],
+      }),
+      "utf-8",
+    );
+  }
+
+  function manifestFor(name: string, roleId: string, version: string): RegistryManifest {
+    return {
+      name,
+      description: "",
+      url: `https://example.com/${name}`,
+      roles: {
+        [roleId]: { version, description: `${roleId} role`, tags: [] },
+      },
+    };
+  }
+
+  it("starts every registry fetch concurrently and prints results in source order", async () => {
+    writeRegistries();
+    const gates = new Map<string, ReturnType<typeof deferred<RegistryManifest>>>();
+    const calls: string[] = [];
+    mockFetchManifest.mockClear();
+    mockFetchManifest.mockImplementation((registry: { name: string }) => {
+      calls.push(registry.name);
+      const gate = deferred<RegistryManifest>();
+      gates.set(registry.name, gate);
+      return gate.promise;
+    });
+    const events: Array<{ stream: "out" | "warn"; text: string }> = [];
+    const origLog = console.log;
+    const origWarn = console.warn;
+    console.log = (...args: unknown[]) => {
+      events.push({ stream: "out", text: args.map(String).join(" ") });
+    };
+    console.warn = (...args: unknown[]) => {
+      events.push({ stream: "warn", text: args.map(String).join(" ") });
+    };
+    try {
+      const { search } = await importSearch();
+      const pending = search(undefined, false);
+      await Promise.resolve();
+      expect(calls).toEqual(["oh-my-role", "alpha", "beta"]);
+      expect(mockFetchManifest).toHaveBeenCalledTimes(3);
+
+      gates.get("beta")!.resolve(manifestFor("beta", "beta-role", "3.0.0"));
+      await Promise.resolve();
+      gates.get("alpha")!.resolve(manifestFor("alpha", "alpha-role", "2.0.0"));
+      await Promise.resolve();
+      gates.get("oh-my-role")!.resolve(manifestFor("oh-my-role", "base-role", "1.0.0"));
+      await pending;
+    } finally {
+      console.log = origLog;
+      console.warn = origWarn;
+    }
+
+    expect(process.exitCode ?? 0).toBe(0);
+    const texts = events.map((event) => event.text);
+    const roleOrder = ["base-role", "alpha-role", "beta-role"].map((roleId) =>
+      texts.findIndex((text) => text.includes(roleId)),
+    );
+    expect(roleOrder[0]).toBeGreaterThan(-1);
+    expect(roleOrder[0]).toBeLessThan(roleOrder[1]!);
+    expect(roleOrder[1]).toBeLessThan(roleOrder[2]!);
+    expect(texts.findIndex((text) => text.includes("Results from oh-my-role"))).toBeLessThan(
+      texts.findIndex((text) => text.includes("Results from alpha")),
+    );
+    expect(texts.findIndex((text) => text.includes("Results from alpha"))).toBeLessThan(
+      texts.findIndex((text) => text.includes("Results from beta")),
+    );
+  });
+
+  it("reports failures in source order even when a later source settles first", async () => {
+    writeRegistries();
+    const alphaGate = deferred<RegistryManifest>();
+    const baseGate = deferred<RegistryManifest>();
+    const calls: string[] = [];
+    mockFetchManifest.mockClear();
+    mockFetchManifest.mockImplementation((registry: { name: string }) => {
+      calls.push(registry.name);
+      if (registry.name === "oh-my-role") return baseGate.promise;
+      if (registry.name === "alpha") return alphaGate.promise;
+      return Promise.reject(new Error("beta down"));
+    });
+    const events: Array<{ stream: "out" | "warn"; text: string }> = [];
+    const origLog = console.log;
+    const origWarn = console.warn;
+    console.log = (...args: unknown[]) => {
+      events.push({ stream: "out", text: args.map(String).join(" ") });
+    };
+    console.warn = (...args: unknown[]) => {
+      events.push({ stream: "warn", text: args.map(String).join(" ") });
+    };
+    try {
+      const { search } = await importSearch();
+      const pending = search(undefined, false);
+      await Promise.resolve();
+      expect(calls).toEqual(["oh-my-role", "alpha", "beta"]);
+
+      // Base source succeeds; alpha fails after beta has already rejected.
+      baseGate.resolve(manifestFor("oh-my-role", "base-role", "1.0.0"));
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      alphaGate.reject(new Error("alpha down"));
+      await pending;
+    } finally {
+      console.log = origLog;
+      console.warn = origWarn;
+    }
+
+    expect(process.exitCode).toBe(1);
+    const warningTexts = events
+      .filter((event) => event.stream === "warn")
+      .map((event) => event.text);
+    expect(warningTexts).toHaveLength(2);
+    expect(warningTexts[0]).toContain("alpha down");
+    expect(warningTexts[1]).toContain("beta down");
+    const alphaIndex = events.findIndex((event) => event.text.includes("alpha down"));
+    const betaIndex = events.findIndex((event) => event.text.includes("beta down"));
+    expect(alphaIndex).toBeLessThan(betaIndex);
+    expect(
+      events.some(
+        (event) => event.stream === "out" && event.text.includes("Results from oh-my-role"),
+      ),
+    ).toBe(true);
   });
 });
 
@@ -504,5 +696,243 @@ describe("search display safety", () => {
     expect(output).not.toContain("upstream\u001b");
     expect(output).toContain("upstream\\x1B[31m\\x0Afailure");
     expect(output).toContain("no\\x1Bmatch\\x0Ahere");
+  });
+});
+
+describe("search --json output", () => {
+  function writeRegistries(
+    registries: Array<{ name: string; url: string; default?: boolean; ref?: string }>,
+  ): void {
+    const configDir = join(tmpConfigDir, "rolebox");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, "config.yaml"), dump({ registries }), "utf-8");
+  }
+
+  const communityManifest: RegistryManifest = {
+    name: "community",
+    description: "Community registry",
+    url: "https://github.com/community/roles",
+    roles: {
+      "react-expert": {
+        version: "3.0.0",
+        description: "React expert role",
+        tags: ["react", "frontend"],
+      },
+    },
+  };
+
+  it("emits one JSON document with candidate sources and the ambiguous flag", async () => {
+    writeRegistries([
+      { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+      { name: "community", url: "https://github.com/community/roles" },
+    ]);
+    const sharedCommunity: RegistryManifest = {
+      ...communityManifest,
+      roles: {
+        ...communityManifest.roles,
+        "software-architect": {
+          version: "9.0.0",
+          description: "Community software architect",
+          tags: ["community"],
+        },
+      },
+    };
+    mockFetchManifest.mockImplementation(async (registry: { name: string }) =>
+      registry.name === "community" ? sharedCommunity : sampleManifest,
+    );
+
+    const { search } = await importSearch();
+    const c = captureOutput(() => search("software", false, undefined, true));
+    await c.run();
+
+    expect(process.exitCode ?? 0).toBe(0);
+    expect(c.warnings).toEqual([]);
+    expect(c.logs).toHaveLength(1);
+    const raw = c.logs[0]!;
+    expect(raw).not.toContain("Results from");
+    expect(raw).not.toContain("Note:");
+    expect(JSON.parse(raw)).toEqual({
+      query: "software",
+      results: [{
+        role: "software-architect",
+        version: "1.0.0",
+        description: "Software architect role for system design",
+        tags: ["architecture", "design"],
+        ambiguous: true,
+        sources: [
+          {
+            name: "oh-my-role",
+            version: "1.0.0",
+            description: "Software architect role for system design",
+            tags: ["architecture", "design"],
+          },
+          {
+            name: "community",
+            version: "9.0.0",
+            description: "Community software architect",
+            tags: ["community"],
+          },
+        ],
+      }],
+      registries: [
+        { name: "oh-my-role", ok: true, roleCount: 3 },
+        { name: "community", ok: true, roleCount: 2 },
+      ],
+    });
+  });
+
+  it("keeps warnings out of stdout, reports failed registries and exits 1", async () => {
+    writeRegistries([
+      { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+      { name: "community", url: "https://github.com/community/roles" },
+    ]);
+    mockFetchManifest.mockImplementation(async (registry: { name: string }) => {
+      if (registry.name === "community") {
+        throw new Error("failed https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/a");
+      }
+      return sampleManifest;
+    });
+
+    const { search } = await importSearch();
+    const c = captureOutput(() => search("software", false, undefined, true));
+    await c.run();
+
+    expect(process.exitCode).toBe(1);
+    expect(c.logs).toHaveLength(1);
+    const raw = c.logs[0]!;
+    expect(raw).not.toContain("EXAMPLE_USER");
+    expect(raw).not.toContain("EXAMPLE_SECRET");
+    expect(raw).toContain("***@");
+    const parsed = JSON.parse(raw);
+    expect(parsed.query).toBe("software");
+    expect(parsed.results).toHaveLength(1);
+    expect(parsed.results[0]).toMatchObject({
+      role: "software-architect",
+      ambiguous: false,
+    });
+    expect(parsed.results[0].sources.map((source: { name: string }) => source.name)).toEqual([
+      "oh-my-role",
+    ]);
+    expect(parsed.registries).toEqual([
+      { name: "oh-my-role", ok: true, roleCount: 3 },
+      {
+        name: "community",
+        ok: false,
+        error: expect.stringContaining("failed https://***@example.com/a"),
+      },
+    ]);
+    expect(c.warnings).toHaveLength(1);
+    expect(c.warnings[0]).toContain('could not fetch registry "community"');
+    expect(c.warnings[0]).not.toContain("EXAMPLE_USER");
+    expect(c.warnings[0]).not.toContain("EXAMPLE_SECRET");
+    expect(c.warnings[0]).toContain("***@");
+  });
+
+  it("emits query:null and an empty result list when no query is given or nothing matches", async () => {
+    mockFetchManifest.mockImplementation(async () => ({
+      name: "empty",
+      description: "Empty registry",
+      url: "https://example.com/registry.yaml",
+      roles: {},
+    }));
+
+    const { search } = await importSearch();
+    const c = captureOutput(() => search(undefined, false, undefined, true));
+    await c.run();
+
+    expect(process.exitCode ?? 0).toBe(0);
+    expect(c.warnings).toEqual([]);
+    expect(c.logs).toHaveLength(1);
+    expect(JSON.parse(c.logs[0]!)).toEqual({
+      query: null,
+      results: [],
+      registries: [{ name: "oh-my-role", ok: true, roleCount: 0 }],
+    });
+  });
+
+  it("passes noCache to every selected source fetch", async () => {
+    writeRegistries([
+      { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+      { name: "community", url: "https://github.com/community/roles" },
+    ]);
+    mockFetchManifest.mockImplementation(async (registry: { name: string }) =>
+      registry.name === "community" ? communityManifest : sampleManifest,
+    );
+    mockFetchManifest.mockClear();
+
+    const { search } = await importSearch();
+    const c = captureOutput(() => search(undefined, true, undefined, true));
+    await c.run();
+
+    expect(mockFetchManifest).toHaveBeenCalledTimes(2);
+    for (const call of mockFetchManifest.mock.calls) {
+      expect(call[2]).toEqual({ noCache: true });
+    }
+    expect(c.logs).toHaveLength(1);
+    expect(JSON.parse(c.logs[0]!).results.map((result: { role: string }) => result.role)).toEqual([
+      "software-architect",
+      "code-reviewer",
+      "devops-engineer",
+      "react-expert",
+    ]);
+  });
+
+  it("serves --json through the real CLI process with clean streams", async () => {
+
+    const root = mkdtempSync(join(tmpdir(), "rolebox-search-cli-json-"));
+    const server = await serve(() => new Response(dump({
+      name: "local",
+      description: "Local registry",
+      url: "http://127.0.0.1/registry.yaml",
+      roles: {
+        "react-expert": {
+          version: "1.0.0",
+          description: "React expert",
+          tags: ["react"],
+        },
+      },
+    }), { status: 200, headers: { "content-type": "text/yaml" } }));
+    try {
+      const configDir = join(root, "config");
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        dump({
+          registries: [{
+            name: "local",
+            url: `http://127.0.0.1:${server.port}/registry.yaml`,
+            default: true,
+          }],
+        }),
+        "utf-8",
+      );
+      const result = await runRoleboxCliAsync(["search", "react", "--registry", "local", "--json"], {
+        cwd: root,
+        env: isolatedCliEnv(root),
+      });
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stderr).toBe("");
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed).toEqual({
+        query: "react",
+        results: [{
+          role: "react-expert",
+          version: "1.0.0",
+          description: "React expert",
+          tags: ["react"],
+          ambiguous: false,
+          sources: [{
+            name: "local",
+            version: "1.0.0",
+            description: "React expert",
+            tags: ["react"],
+          }],
+        }],
+        registries: [{ name: "local", ok: true, roleCount: 1 }],
+      });
+    } finally {
+      await server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

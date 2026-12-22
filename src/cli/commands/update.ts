@@ -1,158 +1,206 @@
 import { defineCommand } from "citty";
-import { loadConfig, loadLock, findInLock, findAllInLock } from "../config.ts";
+import { loadConfig, loadLock } from "../config.ts";
 import { fetchRegistryManifest } from "../registry-client.ts";
 import { escapeErrorForDisplay, escapeForDisplay } from "../display-safety.ts";
 import { installVerifiedRole } from "../install-role.ts";
+import { isLocalLockEntry, isRegistryLockEntry } from "../lock-entries.ts";
 import { displayRoleSpecPart, parseRoleSpec } from "../role-spec.ts";
 import { effectiveRegistries } from "../sources.ts";
+import type { ResolvedRegistry } from "../sources.ts";
 import { DownloadProgress } from "../download-progress.ts";
-import type { LockEntry } from "../types.ts";
+import { compareVersions } from "../support/version.ts";
+import { writeJson, writeStdoutLine, writeWarningLine } from "../support/output.ts";
+import type { LockEntry, RegistryLockEntry, RegistryManifest } from "../types.ts";
+
+export { compareVersions } from "../support/version.ts";
 
 export interface UpdateOptions {
   quiet?: boolean;       // suppress non-error output
   verbose?: boolean;     // emit per-phase detail
   noProgress?: boolean;  // force degraded line-based progress
+  json?: boolean;        // emit a machine-readable result document
 }
 
-interface ParsedVersion {
-  core: bigint[];
-  prerelease?: string[];
-}
-
-/**
- * Parse a semver-like version for precedence comparison. Tolerates an optional
- * leading `v`, ignores build metadata, and treats missing core segments as 0
- * (so legacy "1.0" compares equal to "1.0.0").
- */
-function parseComparableVersion(input: string): ParsedVersion {
-  let text = input.trim();
-  if (/^[vV]\d/.test(text)) text = text.slice(1);
-  const plusIndex = text.indexOf("+");
-  if (plusIndex !== -1) text = text.slice(0, plusIndex);
-  const dashIndex = text.indexOf("-");
-  const coreText = dashIndex === -1 ? text : text.slice(0, dashIndex);
-  const prereleaseText = dashIndex === -1 ? undefined : text.slice(dashIndex + 1);
-  const core = coreText.split(".").map((segment) => {
-    const digits = /^\d+/.exec(segment);
-    return digits ? BigInt(digits[0]) : 0n;
-  });
-  const prerelease = prereleaseText === undefined
-    ? undefined
-    : prereleaseText.split(".");
-  return { core, prerelease };
-}
-
-function compareCoreVersions(a: bigint[], b: bigint[]): number {
-  const length = Math.max(a.length, b.length);
-  for (let i = 0; i < length; i++) {
-    const av = a[i] ?? 0n;
-    const bv = b[i] ?? 0n;
-    if (av !== bv) return av > bv ? 1 : -1;
-  }
-  return 0;
-}
-
-function comparePrereleaseIdentifiers(a?: string[], b?: string[]): number {
-  if (a === undefined && b === undefined) return 0;
-  if (a === undefined) return 1; // A release outranks any prerelease of it.
-  if (b === undefined) return -1;
-  const length = Math.max(a.length, b.length);
-  for (let i = 0; i < length; i++) {
-    if (i >= a.length) return -1; // Fewer identifiers lose when all prior match.
-    if (i >= b.length) return 1;
-    const left = a[i]!;
-    const right = b[i]!;
-    const leftNumeric = /^\d+$/.test(left);
-    const rightNumeric = /^\d+$/.test(right);
-    if (leftNumeric && rightNumeric) {
-      const l = BigInt(left);
-      const r = BigInt(right);
-      if (l !== r) return l > r ? 1 : -1;
-      continue;
-    }
-    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1; // Numeric < alphanumeric.
-    if (left !== right) return left > right ? 1 : -1;
-  }
-  return 0;
-}
-
-/**
- * Full semver precedence comparison (numeric core + prerelease identifiers,
- * build metadata ignored, leading `v` tolerated, missing core segments = 0).
- * Returns 1 if a > b, -1 if a < b, 0 if equal.
- */
-export function compareVersions(a: string, b: string): number {
-  const parsedA = parseComparableVersion(a);
-  const parsedB = parseComparableVersion(b);
-  const coreDiff = compareCoreVersions(parsedA.core, parsedB.core);
-  if (coreDiff !== 0) return coreDiff;
-  return comparePrereleaseIdentifiers(parsedA.prerelease, parsedB.prerelease);
+interface UpdateRoleResult {
+  role: string;
+  source?: "local";
+  registry?: string;
+  from?: string;
+  to?: string;
+  sourcePath?: string;
+  status: "updated" | "up-to-date" | "failed" | "skipped";
+  reason?: string;
+  error?: string;
+  carriedOverModel?: { model: string; replacedModel?: string };
+  oldVersionRemovalFailed?: string;
 }
 
 export async function update(specificRole: string | undefined, noCache: boolean, opts: UpdateOptions = {}): Promise<void> {
+  const jsonOutput = opts.json === true;
   const progress = new DownloadProgress({
-    quiet: opts.quiet,
+    quiet: opts.quiet || jsonOutput,
     verbose: opts.verbose,
     noProgress: opts.noProgress,
+    ...(jsonOutput ? { write: () => {} } : {}),
   });
-  const out = (msg: string) => { if (!opts.quiet) console.log(msg); };
+  const out = (msg: string) => { if (!opts.quiet && !jsonOutput) writeStdoutLine(msg); };
   const config = loadConfig();
   const lock = loadLock();
   const sources = new Map(effectiveRegistries(config).map((r) => [r.name, r]));
 
   let updated = 0;
   let upToDate = 0;
+  let failures = 0;
+  let skippedLocal = 0;
+  const roleResults: UpdateRoleResult[] = [];
+
+  type ManifestOutcome =
+    | { ok: true; manifest: RegistryManifest }
+    | { ok: false; error: unknown };
+  const manifestCache = new Map<string, Promise<ManifestOutcome>>();
+  const loadManifest = (registryName: string, registryConfig: ResolvedRegistry): Promise<ManifestOutcome> => {
+    let pending = manifestCache.get(registryName);
+    if (pending === undefined) {
+      pending = (async (): Promise<ManifestOutcome> => {
+        try {
+          return {
+            ok: true,
+            manifest: await fetchRegistryManifest(registryConfig, registryConfig.ref, { noCache }),
+          };
+        } catch (error) {
+          return { ok: false, error };
+        }
+      })();
+      manifestCache.set(registryName, pending);
+    }
+    return pending;
+  };
 
   // A `registry:role` spec selects that source's copy; a bare role updates
-  // EVERY installed copy, one source at a time.
+  // EVERY installed copy, one source at a time. A version specifier is not
+  // meaningful for an update; reject it explicitly instead of ignoring it.
   const parsed = specificRole ? parseRoleSpec(specificRole) : undefined;
-  const rolesToUpdate: LockEntry[] = parsed
-    ? (parsed.registry
-        ? [findInLock(parsed.roleId, parsed.registry)].filter((e): e is LockEntry => e !== undefined)
-        : findAllInLock(parsed.roleId))
-    : lock.roles;
+  if (parsed?.version !== undefined) {
+    throw new Error(
+      `rolebox update does not accept a version specifier ('${escapeForDisplay(parsed.version)}'). Update installs the latest version; use 'rolebox install <role>@<version>' to install a specific version.`,
+    );
+  }
+  let rolesToUpdate: LockEntry[];
+  if (parsed) {
+    const allForRole = lock.roles.filter((entry) => entry.role === parsed.roleId);
+    if (parsed.registry === "local") {
+      rolesToUpdate = allForRole.filter(isLocalLockEntry);
+      if (rolesToUpdate.length === 0) {
+        rolesToUpdate = allForRole.filter(
+          (entry): entry is RegistryLockEntry =>
+            isRegistryLockEntry(entry) && entry.registry === "local",
+        );
+      }
+    } else if (parsed.registry !== undefined) {
+      rolesToUpdate = allForRole.filter(
+        (entry): entry is RegistryLockEntry =>
+          isRegistryLockEntry(entry) && entry.registry === parsed.registry,
+      );
+    } else {
+      rolesToUpdate = allForRole;
+    }
+  } else {
+    rolesToUpdate = lock.roles;
+  }
 
   if (rolesToUpdate.length === 0) {
     if (parsed && specificRole) {
-      out(`Role '${displayRoleSpecPart(specificRole, parsed.roleId)}' is not installed.`);
+      const label = displayRoleSpecPart(specificRole, parsed.roleId);
+      out(`Role '${label}' is not installed.`);
+      if (jsonOutput) {
+        writeJson({
+          updated: 0,
+          upToDate: 0,
+          failed: 0,
+          roles: [],
+          notInstalled: [label],
+        });
+      }
+      process.exitCode = 1;
     } else {
       out("No roles installed. Nothing to update.");
+      if (jsonOutput) {
+        writeJson({ updated: 0, upToDate: 0, failed: 0, roles: [] });
+      }
     }
     return;
   }
 
   for (const entry of rolesToUpdate) {
-    const registryConfig = sources.get(entry.registry);
-    if (!registryConfig) {
-      console.warn(
-        `Warning: registry '${escapeForDisplay(entry.registry)}' not found in config, skipping '${escapeForDisplay(entry.role)}'`,
+    if (isLocalLockEntry(entry)) {
+      skippedLocal++;
+      out(
+        `Skipped local role '${escapeForDisplay(entry.role)}' (edited in place at ${escapeForDisplay(entry.sourcePath)}; registries do not update local roles)`,
       );
+      roleResults.push({
+        role: entry.role,
+        source: "local",
+        sourcePath: entry.sourcePath,
+        status: "skipped",
+        reason: "local",
+      });
       continue;
     }
 
-    let manifest;
+    const registryConfig = sources.get(entry.registry);
+    if (!registryConfig) {
+      failures++;
+      writeWarningLine(
+        `Warning: registry '${escapeForDisplay(entry.registry)}' not found in config, skipping '${escapeForDisplay(entry.role)}'`,
+      );
+      roleResults.push({
+        role: entry.role,
+        registry: entry.registry,
+        from: entry.version,
+        status: "failed",
+        error: `registry '${entry.registry}' not found in config`,
+      });
+      continue;
+    }
+
     progress.phaseStart("resolving", escapeForDisplay(entry.role));
-    try {
-      manifest = await fetchRegistryManifest(registryConfig, registryConfig.ref, { noCache });
-    } catch (err) {
+    const outcome = await loadManifest(entry.registry, registryConfig);
+    if (!outcome.ok) {
+      failures++;
       progress.phaseFail("resolving", {
         asset: `${escapeForDisplay(entry.role)}@${escapeForDisplay(entry.version)}`,
-        reason: escapeErrorForDisplay(err),
+        reason: escapeErrorForDisplay(outcome.error),
         attempt: 1,
         maxAttempts: 1,
       });
-      console.warn(
-        `Warning: could not fetch registry '${escapeForDisplay(entry.registry)}': ${escapeErrorForDisplay(err)}. Check your network connection, or verify the registry URL with: rolebox registry list`,
+      writeWarningLine(
+        `Warning: could not fetch registry '${escapeForDisplay(entry.registry)}': ${escapeErrorForDisplay(outcome.error)}. Check your network connection, or verify the registry URL with: rolebox registry list`,
       );
+      roleResults.push({
+        role: entry.role,
+        registry: entry.registry,
+        from: entry.version,
+        status: "failed",
+        error: outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
+      });
       continue;
     }
     progress.phaseComplete("resolving");
 
+    const manifest = outcome.manifest;
     const roleInfo = manifest.roles[entry.role];
     if (!roleInfo) {
-      console.warn(
+      failures++;
+      writeWarningLine(
         `Warning: role '${escapeForDisplay(entry.role)}' not found in registry '${escapeForDisplay(entry.registry)}', skipping`,
       );
+      roleResults.push({
+        role: entry.role,
+        registry: entry.registry,
+        from: entry.version,
+        status: "failed",
+        error: `role '${entry.role}' not found in registry '${entry.registry}'`,
+      });
       continue;
     }
 
@@ -160,6 +208,12 @@ export async function update(specificRole: string | undefined, noCache: boolean,
 
     if (compareVersions(latestVersion, entry.version) <= 0) {
       upToDate++;
+      roleResults.push({
+        role: entry.role,
+        registry: entry.registry,
+        from: entry.version,
+        status: "up-to-date",
+      });
       continue;
     }
 
@@ -184,7 +238,7 @@ export async function update(specificRole: string | undefined, noCache: boolean,
         );
       }
       if (placed.oldVersionRemovalFailed) {
-        console.warn(
+        writeWarningLine(
           `Warning: could not remove the previous version directory ${escapeForDisplay(placed.oldVersionRemovalFailed)}; remove it manually.`,
         );
       }
@@ -195,25 +249,59 @@ export async function update(specificRole: string | undefined, noCache: boolean,
       }
 
       const doneLabel = `${escapeForDisplay(entry.role)}@${escapeForDisplay(latestVersion)}`;
-      progress.phaseStart("done", doneLabel);
-      progress.phaseComplete("done", doneLabel);
+      if (!jsonOutput) {
+        progress.phaseStart("done", doneLabel);
+        progress.phaseComplete("done", doneLabel);
+      }
       out(
         `✓ Updated ${escapeForDisplay(entry.role)} (${escapeForDisplay(entry.registry)}) from ${escapeForDisplay(entry.version)} to ${escapeForDisplay(latestVersion)}`,
       );
+      roleResults.push({
+        role: entry.role,
+        registry: entry.registry,
+        from: entry.version,
+        to: latestVersion,
+        status: "updated",
+        ...(placed.carriedOverModel !== undefined ? { carriedOverModel: placed.carriedOverModel } : {}),
+        ...(placed.oldVersionRemovalFailed !== undefined
+          ? { oldVersionRemovalFailed: placed.oldVersionRemovalFailed }
+          : {}),
+      });
       updated++;
     } catch (err) {
-      console.warn(
+      failures++;
+      writeWarningLine(
         `Warning: failed to update '${escapeForDisplay(entry.role)}': ${escapeErrorForDisplay(err)}`,
       );
+      roleResults.push({
+        role: entry.role,
+        registry: entry.registry,
+        from: entry.version,
+        status: "failed",
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
   const parts: string[] = [];
   if (updated > 0) parts.push(`Updated ${updated} roles`);
   if (upToDate > 0) parts.push(`${upToDate} already up to date`);
-  out(parts.join(". ") + ".");
+  if (skippedLocal > 0) parts.push(`${skippedLocal} local role(s) skipped`);
+  if (parts.length > 0) out(parts.join(". ") + ".");
   if (updated > 0) {
     out("Run `rolebox sync` to deploy changes");
+  }
+  if (jsonOutput) {
+    writeJson({
+      updated,
+      upToDate,
+      failed: failures,
+      ...(skippedLocal > 0 ? { skippedLocal } : {}),
+      roles: roleResults,
+    });
+  }
+  if (failures > 0) {
+    process.exitCode = 1;
   }
 }
 
@@ -248,12 +336,17 @@ export default defineCommand({
       alias: ["no-progress"],
       description: "Disable progress bars",
     },
+    json: {
+      type: "boolean",
+      description: "Output update results as JSON",
+    },
   },
   async run({ args }) {
     await update(args.role, args.noCache ?? false, {
       quiet: args.quiet,
       verbose: args.verbose,
       noProgress: args.noProgress,
+      json: args.json,
     });
   },
 });

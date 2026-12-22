@@ -172,15 +172,14 @@ describe("lookupOrder", () => {
 });
 
 describe("resolveRoleSource", () => {
-  it("takes the first match in lookup order and reuses the fetched manifest", async () => {
+  it("consults every source and keeps the first match in lookup order with its manifest", async () => {
     const cfg = config([
       { name: "custom", url: "https://github.com/acme/custom", default: true },
     ]);
     const customManifest = manifest("custom", ["shared-role"]);
+    const builtinManifest = manifest(BUILTIN_REGISTRY_NAME, ["shared-role"]);
     const fetchManifest = vi.fn<FetchManifest>(async (registry) =>
-      registry.name === "custom"
-        ? customManifest
-        : manifest(BUILTIN_REGISTRY_NAME, ["shared-role"]),
+      registry.name === "custom" ? customManifest : builtinManifest,
     );
 
     const result = await resolveRoleSource("shared-role", cfg, { fetchManifest, noCache: true });
@@ -189,12 +188,27 @@ describe("resolveRoleSource", () => {
     // The manifest the role was found in is handed back — the caller never
     // needs a second fetch for the version.
     expect(result.match?.manifest).toBe(customManifest);
-    expect(fetchManifest).toHaveBeenCalledTimes(1);
+    // Every source is consulted to detect ambiguity; lookup order decides the
+    // matched candidate kept for callers that need one.
+    expect(result.matches.map((entry) => entry.registry.name)).toEqual([
+      "custom",
+      BUILTIN_REGISTRY_NAME,
+    ]);
+    expect(result.matches.map((entry) => entry.manifest)).toEqual([
+      customManifest,
+      builtinManifest,
+    ]);
+    expect(fetchManifest).toHaveBeenCalledTimes(2);
+    expect(fetchManifest.mock.calls.map((call) => call[0].name)).toEqual([
+      "custom",
+      BUILTIN_REGISTRY_NAME,
+    ]);
     expect(fetchManifest.mock.calls[0][0]).toMatchObject({
       name: "custom",
       url: "https://github.com/acme/custom",
     });
     expect(fetchManifest.mock.calls[0][2]).toEqual({ noCache: true });
+    expect(fetchManifest.mock.calls[1][2]).toEqual({ noCache: true });
     expect(result.failures).toEqual([]);
     expect(result.searched).toEqual([]);
   });
@@ -211,6 +225,9 @@ describe("resolveRoleSource", () => {
     const result = await resolveRoleSource("wanted", cfg, { fetchManifest });
 
     expect(result.match?.registry.name).toBe(BUILTIN_REGISTRY_NAME);
+    expect(result.matches.map((entry) => entry.registry.name)).toEqual([
+      BUILTIN_REGISTRY_NAME,
+    ]);
     expect(result.failures).toHaveLength(1);
     expect(result.failures[0].registry.name).toBe("broken");
     expect(result.failures[0].message).toBe("network error");
@@ -224,6 +241,7 @@ describe("resolveRoleSource", () => {
     const result = await resolveRoleSource("missing", cfg, { fetchManifest });
 
     expect(result.match).toBeUndefined();
+    expect(result.matches).toEqual([]);
     expect(result.searched).toEqual([BUILTIN_REGISTRY_NAME, "a"]);
     expect(result.failures).toEqual([]);
   });
@@ -237,26 +255,43 @@ describe("resolveRoleSource", () => {
     const result = await resolveRoleSource("wanted", cfg, { fetchManifest });
 
     expect(result.match).toBeUndefined();
+    expect(result.matches).toEqual([]);
     expect(result.failures.map((f) => f.registry.name)).toEqual(["a", BUILTIN_REGISTRY_NAME]);
     expect(result.failures.map((f) => f.message)).toEqual(["offline", "offline"]);
     expect(result.searched).toEqual([]);
   });
 
-  it("passes the entry's ref, falling back to the default branch", async () => {
-    // The source under test claims the default, so it is consulted first and
-    // matches: one fetch per lookup.
+  it("passes each entry's ref, falling back to the default branch for every source", async () => {
+    // Every source is consulted, so each lookup fetches both the configured
+    // entry (in lookup order) and the built-in source.
     const fetchManifest = vi.fn<FetchManifest>(async (registry) => manifest(registry.name, ["r"]));
 
-    await resolveRoleSource("r", config([{ name: "pinned", url: "u", ref: "v2", default: true }]), {
-      fetchManifest,
-    });
-    await resolveRoleSource("r", config([{ name: "unpinned", url: "u", default: true }]), {
-      fetchManifest,
-    });
+    const pinned = await resolveRoleSource(
+      "r",
+      config([{ name: "pinned", url: "u", ref: "v2", default: true }]),
+      { fetchManifest },
+    );
+    const unpinned = await resolveRoleSource(
+      "r",
+      config([{ name: "unpinned", url: "u", default: true }]),
+      { fetchManifest },
+    );
 
-    expect(fetchManifest).toHaveBeenCalledTimes(2);
-    expect(fetchManifest.mock.calls[0][1]).toBe("v2");
-    expect(fetchManifest.mock.calls[1][1]).toBe("main");
+    expect(pinned.matches.map((entry) => entry.registry.name)).toEqual([
+      "pinned",
+      BUILTIN_REGISTRY_NAME,
+    ]);
+    expect(unpinned.matches.map((entry) => entry.registry.name)).toEqual([
+      "unpinned",
+      BUILTIN_REGISTRY_NAME,
+    ]);
+    expect(fetchManifest).toHaveBeenCalledTimes(4);
+    expect(fetchManifest.mock.calls.map((call) => [call[0].name, call[1]])).toEqual([
+      ["pinned", "v2"],
+      [BUILTIN_REGISTRY_NAME, "main"],
+      ["unpinned", "main"],
+      [BUILTIN_REGISTRY_NAME, "main"],
+    ]);
   });
 
   it("finds nothing when no source is configured", async () => {
@@ -265,6 +300,7 @@ describe("resolveRoleSource", () => {
     const result = await resolveRoleSource("r", config([]), { fetchManifest });
 
     expect(result.match).toBeUndefined();
+    expect(result.matches).toEqual([]);
     expect(result.failures).toEqual([]);
     expect(result.searched).toEqual([]);
     expect(fetchManifest).not.toHaveBeenCalled();

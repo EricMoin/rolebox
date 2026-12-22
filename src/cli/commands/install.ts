@@ -1,15 +1,19 @@
 import { defineCommand } from "citty";
-import * as clack from "@clack/prompts";
 import { loadConfig, loadLock, addToLock, findInLock } from "../config.ts";
-import { assertInteractiveContext, pickRegistryAndRole } from "../pick.ts";
-import type { PromptApi } from "../pick.ts";
+import { pickRegistryAndRole } from "../pick.ts";
 import { fetchRegistryManifest, resolveVersion } from "../registry-client.ts";
 import { escapeErrorForDisplay, escapeForDisplay, sanitizeErrorForDisplay } from "../display-safety.ts";
 import { installVerifiedRole } from "../install-role.ts";
 import { DownloadProgress } from "../download-progress.ts";
 import { getRolePath } from "../paths.ts";
-import { displayRoleSpecPart, parseRoleSpec } from "../role-spec.ts";
+import { displayRoleSpecPart, formatRoleSpec, parseRoleSpec } from "../role-spec.ts";
 import { findRegistry, effectiveRegistries, resolveRoleSource } from "../sources.ts";
+import { writeJson, writeStdoutLine, writeWarningLine } from "../support/output.ts";
+import {
+  assertInteractiveContext,
+  realPrompts,
+  type PromptApi,
+} from "../support/prompt.ts";
 import type { ResolvedRegistry } from "../sources.ts";
 import type { LockEntry, RegistryManifest } from "../types.ts";
 
@@ -19,6 +23,16 @@ export interface InstallOptions {
   quiet?: boolean;       // suppress non-error output
   verbose?: boolean;     // emit per-phase detail
   noProgress?: boolean;  // force degraded line-based progress
+  noCache?: boolean;     // bypass registry manifest cache
+  json?: boolean;        // emit a machine-readable result document
+}
+
+function installedPathFor(registry: string, roleId: string, version: string): string | undefined {
+  try {
+    return getRolePath(registry, roleId, version);
+  } catch {
+    return undefined;
+  }
 }
 
 // Specifier parsing lives in ../role-spec.ts so every command shares it; it is
@@ -31,7 +45,7 @@ export { parseRoleSpec } from "../role-spec.ts";
  * performed, false when the user cancelled (or nothing was installed).
  * `prompts` is injectable for tests; production callers use real clack.
  */
-export async function installInteractive(prompts: PromptApi = clack): Promise<boolean> {
+export async function installInteractive(prompts: PromptApi = realPrompts): Promise<boolean> {
   assertInteractiveContext(
     "install",
     "Pass a role specifier explicitly, e.g. `rolebox install software-architect`.",
@@ -62,41 +76,64 @@ export async function installInteractive(prompts: PromptApi = clack): Promise<bo
  * Install a role from a registry.
  */
 export async function install(spec: string, opts: InstallOptions = {}): Promise<void> {
+  const jsonOutput = opts.json === true;
   const progress = new DownloadProgress({
-    quiet: opts.quiet,
+    quiet: opts.quiet || jsonOutput,
     verbose: opts.verbose,
     noProgress: opts.noProgress,
+    ...(jsonOutput ? { write: () => {} } : {}),
   });
-  const out = (msg: string) => { if (!opts.quiet) console.log(msg); };
+  const out = (msg: string) => { if (!opts.quiet && !jsonOutput) writeStdoutLine(msg); };
 
   // 1. Parse role spec
   const parsed = parseRoleSpec(spec);
+  if (parsed.version !== undefined && parsed.version.trim() === "") {
+    throw new Error("Version specifier after '@' cannot be empty.");
+  }
   // Errors/progress show the user-provided spec in a display-safe form: a
   // URL-shaped spec is split by parseRoleSpec, and a fragment alone could no
   // longer be recognized as containing URL userinfo.
   const roleLabel = displayRoleSpecPart(spec, parsed.roleId);
 
+  const flagRegistry = opts.registry?.trim();
+  if (opts.registry !== undefined && flagRegistry === "") {
+    throw new Error("Registry name cannot be empty");
+  }
+  if (flagRegistry && parsed.registry && flagRegistry !== parsed.registry) {
+    throw new Error(
+      `Conflicting registry selection: the role spec names '${displayRoleSpecPart(spec, parsed.registry)}' but --registry/--source selects '${escapeForDisplay(flagRegistry)}'.`,
+    );
+  }
+  const selectedRegistry = parsed.registry ?? (flagRegistry || undefined);
+
   // 2. Load config to find the configured sources
   const config = loadConfig();
 
-  // 3. Resolve the source and its manifest. An explicit `registry:role` spec
-  //    pins one source; an unprefixed spec walks the sources in resolution order
-  //    (default source first, then config order) and takes the first that
-  //    publishes the role.
+  // 3. Resolve the source and its manifest. An explicit `registry:role` spec or
+  //    `--registry` pins one source; an unprefixed spec checks every configured
+  //    source in resolution order and refuses to guess when several publish the
+  //    role.
   progress.phaseStart("resolving", roleLabel);
 
   let source: ResolvedRegistry;
   let manifest: RegistryManifest;
 
-  if (parsed.registry) {
-    const found = findRegistry(config, parsed.registry);
+  if (selectedRegistry) {
+    const found = findRegistry(config, selectedRegistry);
     if (!found) {
       const configured = effectiveRegistries(config).map((r) => escapeForDisplay(r.name)).join(", ") || "(none)";
-      throw new Error(`Registry '${displayRoleSpecPart(spec, parsed.registry)}' not found. Configured registries: ${configured}`);
+      const registryLabel = parsed.registry
+        ? displayRoleSpecPart(spec, parsed.registry)
+        : escapeForDisplay(selectedRegistry);
+      throw new Error(`Registry '${registryLabel}' not found. Configured registries: ${configured}`);
     }
     source = found;
     try {
-      manifest = await fetchRegistryManifest(source, source.ref);
+      manifest = await fetchRegistryManifest(
+        source,
+        source.ref,
+        opts.noCache ? { noCache: true } : undefined,
+      );
     } catch (error) {
       throw new Error(escapeErrorForDisplay(error), { cause: sanitizeErrorForDisplay(error) });
     }
@@ -107,9 +144,10 @@ export async function install(spec: string, opts: InstallOptions = {}): Promise<
 
     const lookup = await resolveRoleSource(parsed.roleId, config, {
       fetchManifest: fetchRegistryManifest,
+      noCache: opts.noCache,
     });
 
-    if (!lookup.match) {
+    if (lookup.matches.length === 0) {
       if (lookup.failures.length > 0 && lookup.searched.length === 0) {
         // Every source failed: the role is unknown, not absent.
         throw new Error(
@@ -125,17 +163,36 @@ export async function install(spec: string, opts: InstallOptions = {}): Promise<
       );
     }
 
-    // A source that could not be reached is skipped, never silently: a later
+    if (lookup.matches.length > 1) {
+      const candidates = lookup.matches.map(({ registry, manifest: candidateManifest }) => {
+        const info = candidateManifest.roles[parsed.roleId];
+        const versionPart = info?.version ? `@${escapeForDisplay(info.version)}` : "";
+        return `${escapeForDisplay(registry.name)}:${escapeForDisplay(parsed.roleId)}${versionPart}`;
+      });
+      const example = formatRoleSpec({
+        registry: lookup.matches[0]!.registry.name,
+        roleId: parsed.roleId,
+      });
+      const unreachable = lookup.failures
+        .map((f) => `${escapeForDisplay(f.registry.name)} (${escapeForDisplay(f.message)})`)
+        .join(", ");
+      const suffix = unreachable ? `; sources that could not be checked: ${unreachable}` : "";
+      throw new Error(
+        `Role '${roleLabel}' is published by multiple sources: ${candidates.join(", ")}. Choose one explicitly, for example 'rolebox install ${escapeForDisplay(example)}' or pass --registry <source>${suffix}.`,
+      );
+    }
+
+    // A source that could not be reached is skipped, never silently: another
     // source may answer, but the reason the earlier one did not belongs in the
     // output. The no-match path above names the same sources in its error.
     for (const failure of lookup.failures) {
-      console.warn(
+      writeWarningLine(
         `Warning: could not fetch registry "${escapeForDisplay(failure.registry.name)}": ${escapeForDisplay(failure.message)}`,
       );
     }
 
-    source = lookup.match.registry;
-    manifest = lookup.match.manifest;
+    source = lookup.matches[0]!.registry;
+    manifest = lookup.matches[0]!.manifest;
   }
 
   const registryName = source.name;
@@ -163,6 +220,18 @@ export async function install(spec: string, opts: InstallOptions = {}): Promise<
   //    install and is not treated as satisfying this request.
   const existing = findInLock(parsed.roleId, registryName);
   if (existing && existing.version === version) {
+    if (jsonOutput) {
+      const installedPath = installedPathFor(registryName, parsed.roleId, version);
+      writeJson({
+        role: parsed.roleId,
+        registry: registryName,
+        version,
+        ...(installedPath !== undefined ? { path: installedPath } : {}),
+        status: "already-installed",
+        integrity: existing.integrity,
+      });
+      return;
+    }
     out(`Role "${roleLabel}@${escapeForDisplay(version)}" is already installed from ${escapeForDisplay(existing.registry)}`);
     return;
   }
@@ -184,22 +253,41 @@ export async function install(spec: string, opts: InstallOptions = {}): Promise<
     operation: "install",
   });
 
-  if (opts.verbose && !roleInfo?.integrity) {
+  if (opts.verbose && !roleInfo?.integrity && !jsonOutput) {
     out(
       `Computed integrity for ${roleLabel}@${escapeForDisplay(version)} (no expected value in manifest): ${escapeForDisplay(placed.integrity)}`,
     );
   }
   if (placed.oldVersionRemovalFailed) {
-    console.warn(
+    writeWarningLine(
       `Warning: could not remove the previous version directory ${escapeForDisplay(placed.oldVersionRemovalFailed)}; remove it manually.`,
     );
   }
 
   // 7. Print success
   const installedLabel = `${roleLabel}@${escapeForDisplay(version)}`;
-  progress.phaseStart("done", installedLabel);
-  progress.phaseComplete("done", installedLabel);
-  out(`✓ Installed ${roleLabel}@${escapeForDisplay(version)} from ${escapeForDisplay(registryName)}`);
+  if (!jsonOutput) {
+    progress.phaseStart("done", installedLabel);
+    progress.phaseComplete("done", installedLabel);
+    out(`✓ Installed ${roleLabel}@${escapeForDisplay(version)} from ${escapeForDisplay(registryName)}`);
+  }
+
+  if (jsonOutput) {
+    writeJson({
+      role: parsed.roleId,
+      registry: registryName,
+      version,
+      path: placed.targetDir,
+      status: "installed",
+      integrity: placed.integrity,
+      ...(roleInfo?.integrity !== undefined ? { expectedIntegrity: roleInfo.integrity } : {}),
+      ...(placed.carriedOverModel !== undefined ? { carriedOverModel: placed.carriedOverModel } : {}),
+      ...(placed.oldVersionRemovalFailed !== undefined
+        ? { oldVersionRemovalFailed: placed.oldVersionRemovalFailed }
+        : {}),
+    });
+    return;
+  }
 
   // 8. Print hint
   out(`Run \`rolebox sync\` to deploy`);
@@ -232,9 +320,38 @@ export default defineCommand({
       alias: ["no-progress"],
       description: "Disable progress bars",
     },
+    noCache: {
+      type: "boolean",
+      alias: ["no-cache"],
+      description: "Bypass registry cache",
+    },
+    registry: {
+      type: "string",
+      alias: ["source"],
+      description: "Select the source registry explicitly (same as registry:role)",
+    },
+    json: {
+      type: "boolean",
+      description: "Output the installed role result as JSON",
+    },
   },
   async run({ args }) {
+    const argsRecord = args as Record<string, unknown>;
+    const registryArg =
+      typeof argsRecord.registry === "string"
+        ? argsRecord.registry
+        : typeof argsRecord.source === "string"
+          ? argsRecord.source
+          : undefined;
     if (!args.role) {
+      if (args.json) {
+        throw new Error(
+          "`rolebox install --json` requires an explicit role specifier so the JSON output stays machine-readable. Use `rolebox install <role> --json`.",
+        );
+      }
+      if (registryArg !== undefined) {
+        throw new Error("`--registry`/`--source` requires a role specifier.");
+      }
       await installInteractive();
       return;
     }
@@ -242,6 +359,9 @@ export default defineCommand({
       quiet: args.quiet,
       verbose: args.verbose,
       noProgress: args.noProgress,
+      noCache: args.noCache,
+      json: args.json,
+      registry: registryArg,
     });
   },
 });

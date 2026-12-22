@@ -59,8 +59,11 @@ const sampleManifest: RegistryManifest = {
 let tmpConfigDir: string;
 let tmpDataDir: string;
 let tmpExtractedDir: string;
+let origExitCode: typeof process.exitCode;
 
 beforeEach(() => {
+  origExitCode = process.exitCode;
+  process.exitCode = 0;
   tmpConfigDir = mkdtempSync(join(tmpdir(), "rolebox-update-config-"));
   tmpDataDir = mkdtempSync(join(tmpdir(), "rolebox-update-data-"));
   tmpExtractedDir = mkdtempSync(join(tmpdir(), "rolebox-update-extracted-"));
@@ -84,6 +87,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  process.exitCode = origExitCode;
   delete process.env.XDG_CONFIG_HOME;
   delete process.env.XDG_DATA_HOME;
   rmSync(tmpConfigDir, { recursive: true, force: true });
@@ -133,6 +137,16 @@ function setupLock(entries: Array<{
         integrity: e.integrity ?? "sha256-abc123",
       })),
     }),
+    "utf-8",
+  );
+}
+
+function setupLockEntries(entries: Array<Record<string, unknown>>): void {
+  const configDir = join(tmpConfigDir, "rolebox");
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(
+    join(configDir, "rolebox.lock"),
+    dump({ version: 1, roles: entries }),
     "utf-8",
   );
 }
@@ -243,6 +257,7 @@ describe("update", () => {
     const parsed = load(readFileSync(lockPath, "utf-8")) as any;
     expect(parsed.roles).toHaveLength(1);
     expect(parsed.roles[0].version).toBe("2.0.0");
+    expect(process.exitCode ?? 0).toBe(0);
   });
 
   it("does not update when already at latest version", async () => {
@@ -272,6 +287,7 @@ describe("update", () => {
     await run();
 
     expect(logs.some((c) => c.includes("not installed"))).toBe(true);
+    expect(process.exitCode).toBe(1);
   });
 
   it("shows message when no roles are installed at all", async () => {
@@ -284,6 +300,7 @@ describe("update", () => {
     await run();
 
     expect(logs.some((c) => c.includes("No roles installed"))).toBe(true);
+    expect(process.exitCode ?? 0).toBe(0);
   });
 
   it("updates only the specified role", async () => {
@@ -364,6 +381,50 @@ describe("update", () => {
     await run();
 
     expect(logs.some((c) => c.includes("not found in config"))).toBe(true);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("sets exit code 1 when a locked role is missing from the fetched manifest", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    setupLock([{ role: "removed-role", registry: "oh-my-role", version: "1.0.0" }]);
+    mockFetchManifest.mockImplementation(async () => sampleManifest);
+
+    const { update } = await importUpdate();
+    const { logs, run } = captureLogs(async () => {
+      await update(undefined, false);
+    });
+    await run();
+
+    expect(process.exitCode).toBe(1);
+    expect(
+      logs.some((line) =>
+        line.includes("Warning: role 'removed-role' not found in registry 'oh-my-role', skipping"),
+      ),
+    ).toBe(true);
+    expect(logs.some((line) => line.includes("Updated"))).toBe(false);
+  });
+
+  it("keeps exit code 1 on a partial failure while still updating the healthy role", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    setupLock([
+      { role: "software-architect", registry: "oh-my-role", version: "1.0.0" },
+      { role: "orphaned-role", registry: "deleted-registry", version: "1.0.0" },
+    ]);
+
+    mockFetchManifest.mockImplementation(async () => sampleManifest);
+    mockDownloadRole.mockImplementation(async () => createMockExtractedDir("software-architect"));
+    mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
+
+    const { update } = await importUpdate();
+    const { logs, run } = captureLogs(async () => {
+      await update(undefined, false);
+    });
+    await run();
+
+    expect(process.exitCode).toBe(1);
+    expect(logs.some((line) => line.includes("not found in config"))).toBe(true);
+    expect(logs.some((line) => line.includes("Updated software-architect"))).toBe(true);
+    expect(existsSync(join(tmpDataDir, "rolebox", "roles", "oh-my-role", "software-architect@2.0.0"))).toBe(true);
   });
 });
 
@@ -553,6 +614,7 @@ describe("update install transaction regressions", () => {
     expect(rendered).toContain("integrity check failed");
     expect(logs.join("\n")).toContain("failed to update 'software-architect'");
     expect(logs.join("\n")).toContain("refusing to update");
+    expect(process.exitCode).toBe(1);
   });
 
   it("cleans only the updated source's old version directory", async () => {
@@ -585,10 +647,99 @@ describe("update install transaction regressions", () => {
 });
 
 
+describe("update manifest reuse", () => {
+  const customManifest: RegistryManifest = {
+    name: "custom",
+    description: "Custom registry",
+    url: "https://github.com/custom/registry",
+    roles: {
+      "shared-role": {
+        version: "2.0.0",
+        description: "Shared role",
+        tags: [],
+      },
+    },
+  };
+
+  it("--no-cache fetches each registry manifest once per update run", async () => {
+    setupConfig([
+      { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+      { name: "custom", url: "https://github.com/custom/registry" },
+    ]);
+    setupLock([
+      { role: "software-architect", registry: "oh-my-role", version: "1.0.0" },
+      { role: "code-reviewer", registry: "oh-my-role", version: "1.0.0" },
+      { role: "shared-role", registry: "custom", version: "1.0.0" },
+    ]);
+
+    mockFetchManifest.mockReset();
+    mockFetchManifest.mockImplementation(async (registry: { name: string }) =>
+      registry.name === "custom" ? customManifest : sampleManifest,
+    );
+    let downloadIndex = 0;
+    mockDownloadRole.mockReset();
+    mockDownloadRole.mockImplementation(async () =>
+      createMockExtractedDir(`update-role-${downloadIndex++}`),
+    );
+    mockComputeIntegrity.mockReset();
+    mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
+
+    const { update } = await importUpdate();
+    const { logs, run } = captureLogs(async () => {
+      await update(undefined, true);
+    });
+    await run();
+
+    expect(mockFetchManifest).toHaveBeenCalledTimes(2);
+    expect(mockFetchManifest.mock.calls.map((call) => call[0].name)).toEqual([
+      "oh-my-role",
+      "custom",
+    ]);
+    for (const call of mockFetchManifest.mock.calls) {
+      expect(call[2]).toEqual({ noCache: true });
+    }
+    for (const [registry, role] of [
+      ["oh-my-role", "software-architect"],
+      ["oh-my-role", "code-reviewer"],
+      ["custom", "shared-role"],
+    ] as const) {
+      expect(
+        existsSync(join(tmpDataDir, "rolebox", "roles", registry, `${role}@2.0.0`)),
+      ).toBe(true);
+    }
+    expect(logs.some((line) => line.includes("Updated 3 roles"))).toBe(true);
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+
+  it("--no-cache caches a failed registry fetch for the rest of the run", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    setupLock([
+      { role: "software-architect", registry: "oh-my-role", version: "1.0.0" },
+      { role: "code-reviewer", registry: "oh-my-role", version: "1.0.0" },
+    ]);
+    mockFetchManifest.mockReset();
+    mockFetchManifest.mockRejectedValue(new Error("upstream down"));
+
+    const { update } = await importUpdate();
+    const { logs, run } = captureLogs(async () => {
+      await update(undefined, true);
+    });
+    await run();
+
+    expect(mockFetchManifest).toHaveBeenCalledTimes(1);
+    expect(mockFetchManifest.mock.calls[0][2]).toEqual({ noCache: true });
+    expect(process.exitCode).toBe(1);
+    const warnings = logs.filter((line) =>
+      String(line).includes("could not fetch registry 'oh-my-role'"),
+    );
+    expect(warnings).toHaveLength(2);
+  });
+});
+
 // ── H4: update output escaping ────────────────────────────────────
 
 describe("update display safety", () => {
-  it("redacts URL-shaped specs in not-installed output", async () => {
+  it("escapes version fragments when rejecting URL-shaped versioned specs", async () => {
     const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
     setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
     for (const spec of [
@@ -598,16 +749,19 @@ describe("update display safety", () => {
       "https://[bad/EXAMPLE_USER:EXAMPLE_SECRET@host/a",
     ]) {
       const { update } = await importUpdate();
-      const { logs, run } = captureLogs(async () => {
+      let error: unknown;
+      try {
         await update(spec, false);
-      });
-      await run();
-      const output = logs.join("\n");
-      expect(RAW_CONTROL_RE.test(output), spec).toBe(false);
-      expect(output, spec).not.toContain("EXAMPLE_USER");
-      expect(output, spec).not.toContain("EXAMPLE_SECRET");
-      expect(output, spec).toContain("https://***@");
-      expect(output, spec).toContain("is not installed");
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, spec).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(RAW_CONTROL_RE.test(message), spec).toBe(false);
+      expect(message, spec).not.toContain("EXAMPLE_USER");
+      expect(message, spec).not.toContain("EXAMPLE_SECRET");
+      expect(message, spec).toContain("does not accept a version specifier");
+      expect(message, spec).toContain("rolebox install <role>@<version>");
     }
   });
 
@@ -615,12 +769,20 @@ describe("update display safety", () => {
     setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
     const { update } = await importUpdate();
     const { logs, run } = captureLogs(async () => {
-      await update("my-registry:my-role@2.0.0", false);
+      await update("my-registry:my-role", false);
     });
     await run();
     const output = logs.join("\n");
     expect(output).toContain("Role 'my-role' is not installed.");
     expect(output).not.toContain("***@");
+  });
+
+  it("rejects an explicit @version specifier instead of ignoring it", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    const { update } = await importUpdate();
+    await expect(update("my-registry:my-role@2.0.0", false)).rejects.toThrow(
+      /rolebox update does not accept a version specifier \('2\.0\.0'\)\. Update installs the latest version; use 'rolebox install <role>@<version>' to install a specific version\./,
+    );
   });
 
   it("escapes role/registry fields in warnings", async () => {
@@ -654,6 +816,8 @@ describe("update display safety", () => {
     const output = logs.join("\n");
     expect(output).not.toContain("\u001b");
     expect(output).toContain("upstream\\x1B[31m\\x0Afailure");
+    expect(output).toContain("Warning: could not fetch registry 'oh-my-role'");
+    expect(process.exitCode).toBe(1);
   });
 
   it("updates a prerelease install to the final release", async () => {
@@ -765,6 +929,379 @@ describe("update display safety", () => {
     const all = [logs.join("\n"), writes.join("")].join("\n");
     expect(all).not.toContain("\u2028");
     expect(logs.join("\n")).toContain("2.0\\x2028bad");
+  });
+});
+
+describe("update --json output", () => {
+  function captureJson(fn: () => Promise<void>): {
+    stdout: string[];
+    warnings: string[];
+    run: () => Promise<void>;
+  } {
+    const stdout: string[] = [];
+    const warnings: string[] = [];
+    const origLog = console.log;
+    const origWarn = console.warn;
+    console.log = (...args: unknown[]) => {
+      stdout.push(args.map(String).join(" "));
+    };
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    return {
+      stdout,
+      warnings,
+      run: async () => {
+        try {
+          await fn();
+        } finally {
+          console.log = origLog;
+          console.warn = origWarn;
+        }
+      },
+    };
+  }
+
+  it("prints updated and up-to-date roles as one JSON document", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true }]);
+    setupLock([
+      { role: "software-architect", registry: "oh-my-role", version: "1.0.0" },
+      { role: "code-reviewer", registry: "oh-my-role", version: "2.0.0" },
+    ]);
+    mockFetchManifest.mockImplementation(async () => sampleManifest);
+    mockDownloadRole.mockImplementation(async () => createMockExtractedDir("software-architect"));
+    mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
+
+    const { update } = await importUpdate();
+    const capture = captureJson(() => update(undefined, false, { json: true }));
+    await capture.run();
+
+    expect(capture.warnings).toEqual([]);
+    expect(capture.stdout).toHaveLength(1);
+    const parsed = JSON.parse(capture.stdout[0]!);
+    expect(parsed).toEqual({
+      updated: 1,
+      upToDate: 1,
+      failed: 0,
+      roles: [
+        {
+          role: "software-architect",
+          registry: "oh-my-role",
+          from: "1.0.0",
+          to: "2.0.0",
+          status: "updated",
+        },
+        {
+          role: "code-reviewer",
+          registry: "oh-my-role",
+          from: "2.0.0",
+          status: "up-to-date",
+        },
+      ],
+    });
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+
+  it("reports a not-installed explicit role as JSON and exits 1", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    setupLock([]);
+
+    const { update } = await importUpdate();
+    const capture = captureJson(() => update("ghost-role", false, { json: true }));
+    await capture.run();
+
+    expect(process.exitCode).toBe(1);
+    expect(capture.warnings).toEqual([]);
+    expect(capture.stdout).toHaveLength(1);
+    expect(JSON.parse(capture.stdout[0]!)).toEqual({
+      updated: 0,
+      upToDate: 0,
+      failed: 0,
+      roles: [],
+      notInstalled: ["ghost-role"],
+    });
+  });
+
+  it("keeps failed role entries and warnings out of JSON stdout while exiting 1", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    setupLock([{ role: "software-architect", registry: "oh-my-role", version: "1.0.0" }]);
+    mockFetchManifest.mockImplementation(async () => ({
+      ...sampleManifest,
+      roles: { "code-reviewer": sampleManifest.roles["code-reviewer"]! },
+    }));
+
+    const { update } = await importUpdate();
+    const capture = captureJson(() => update(undefined, false, { json: true }));
+    await capture.run();
+
+    expect(process.exitCode).toBe(1);
+    expect(capture.warnings).toEqual([
+      "Warning: role 'software-architect' not found in registry 'oh-my-role', skipping",
+    ]);
+    expect(capture.stdout).toHaveLength(1);
+    expect(JSON.parse(capture.stdout[0]!)).toEqual({
+      updated: 0,
+      upToDate: 0,
+      failed: 1,
+      roles: [{
+        role: "software-architect",
+        registry: "oh-my-role",
+        from: "1.0.0",
+        status: "failed",
+        error: "role 'software-architect' not found in registry 'oh-my-role'",
+      }],
+    });
+  });
+});
+
+describe("update local roles", () => {
+  function makeLocalSource(roleId: string): string {
+    const dir = join(tmpDataDir, "local-sources", roleId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "role.yaml"), `name: ${roleId}\nmodel: old/model\n`, "utf-8");
+    writeFileSync(join(dir, "NOTES.md"), "authored notes\n", "utf-8");
+    return dir;
+  }
+
+  function captureJson(fn: () => Promise<void>): {
+    stdout: string[];
+    warnings: string[];
+    run: () => Promise<void>;
+  } {
+    const stdout: string[] = [];
+    const warnings: string[] = [];
+    const origLog = console.log;
+    const origWarn = console.warn;
+    console.log = (...args: unknown[]) => {
+      stdout.push(args.map(String).join(" "));
+    };
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    return {
+      stdout,
+      warnings,
+      run: async () => {
+        try {
+          await fn();
+        } finally {
+          console.log = origLog;
+          console.warn = origWarn;
+        }
+      },
+    };
+  }
+
+  it("skips a local role with a clear non-failure human report and no registry fetch", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    const sourcePath = makeLocalSource("local-role");
+    const lockFile = join(tmpConfigDir, "rolebox", "rolebox.lock");
+    setupLockEntries([{
+      role: "local-role",
+      source: "local",
+      sourcePath,
+      installedAt: "2025-01-01T00:00:00Z",
+    }]);
+    const lockBefore = readFileSync(lockFile, "utf-8");
+    mockFetchManifest.mockClear();
+    mockDownloadRole.mockClear();
+
+    const { update } = await importUpdate();
+    const { logs, run } = captureLogs(async () => {
+      await update(undefined, false);
+    });
+    await run();
+
+    const output = logs.join("\n");
+    expect(output).toContain(
+      `Skipped local role 'local-role' (edited in place at ${sourcePath}; registries do not update local roles)`,
+    );
+    expect(output).toContain("1 local role(s) skipped.");
+    expect(output).not.toContain("Updated");
+    expect(mockFetchManifest).not.toHaveBeenCalled();
+    expect(mockDownloadRole).not.toHaveBeenCalled();
+    expect(process.exitCode ?? 0).toBe(0);
+    expect(readFileSync(lockFile, "utf-8")).toBe(lockBefore);
+    expect(readFileSync(join(sourcePath, "NOTES.md"), "utf-8")).toBe("authored notes\n");
+  });
+
+  it("supports the explicit local: selector and emits skipped JSON without touching a registry copy", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    const sourcePath = makeLocalSource("software-architect");
+    const lockFile = join(tmpConfigDir, "rolebox", "rolebox.lock");
+    setupLockEntries([
+      {
+        role: "software-architect",
+        registry: "oh-my-role",
+        version: "1.0.0",
+        installedAt: "2025-01-01T00:00:00Z",
+        integrity: "sha256-abc",
+      },
+      {
+        role: "software-architect",
+        source: "local",
+        sourcePath,
+        installedAt: "2025-02-01T00:00:00Z",
+      },
+    ]);
+    const lockBefore = readFileSync(lockFile, "utf-8");
+    mockFetchManifest.mockClear();
+    mockDownloadRole.mockClear();
+
+    const { update } = await importUpdate();
+    const capture = captureJson(() => update("local:software-architect", false, { json: true }));
+    await capture.run();
+
+    expect(capture.warnings).toEqual([]);
+    expect(capture.stdout).toHaveLength(1);
+    expect(JSON.parse(capture.stdout[0]!)).toEqual({
+      updated: 0,
+      upToDate: 0,
+      failed: 0,
+      skippedLocal: 1,
+      roles: [{
+        role: "software-architect",
+        source: "local",
+        sourcePath,
+        status: "skipped",
+        reason: "local",
+      }],
+    });
+    expect(mockFetchManifest).not.toHaveBeenCalled();
+    expect(process.exitCode ?? 0).toBe(0);
+    expect(readFileSync(lockFile, "utf-8")).toBe(lockBefore);
+    expect(readFileSync(join(sourcePath, "NOTES.md"), "utf-8")).toBe("authored notes\n");
+  });
+
+  it("updates registry copies while skipping local copies for a bare role", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true }]);
+    const sourcePath = makeLocalSource("software-architect");
+    const lockFile = join(tmpConfigDir, "rolebox", "rolebox.lock");
+    setupLockEntries([
+      {
+        role: "software-architect",
+        registry: "oh-my-role",
+        version: "1.0.0",
+        installedAt: "2025-01-01T00:00:00Z",
+        integrity: "sha256-abc",
+      },
+      {
+        role: "software-architect",
+        source: "local",
+        sourcePath,
+        installedAt: "2025-02-01T00:00:00Z",
+      },
+    ]);
+    mockFetchManifest.mockImplementation(async () => sampleManifest);
+    mockDownloadRole.mockImplementation(async () => createMockExtractedDir("software-architect"));
+    mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
+
+    const { update } = await importUpdate();
+    const capture = captureJson(() => update("software-architect", false, { json: true }));
+    await capture.run();
+
+    expect(capture.warnings).toEqual([]);
+    expect(capture.stdout).toHaveLength(1);
+    expect(JSON.parse(capture.stdout[0]!)).toEqual({
+      updated: 1,
+      upToDate: 0,
+      failed: 0,
+      skippedLocal: 1,
+      roles: [
+        {
+          role: "software-architect",
+          registry: "oh-my-role",
+          from: "1.0.0",
+          to: "2.0.0",
+          status: "updated",
+        },
+        {
+          role: "software-architect",
+          source: "local",
+          sourcePath,
+          status: "skipped",
+          reason: "local",
+        },
+      ],
+    });
+    expect(process.exitCode ?? 0).toBe(0);
+    const lock = load(readFileSync(lockFile, "utf-8")) as {
+      roles: Array<Record<string, unknown>>;
+    };
+    expect(lock.roles).toEqual([
+      {
+        role: "software-architect",
+        registry: "oh-my-role",
+        version: "2.0.0",
+        installedAt: expect.any(String),
+        integrity: "sha256-abc123",
+      },
+      {
+        role: "software-architect",
+        source: "local",
+        sourcePath,
+        installedAt: "2025-02-01T00:00:00Z",
+      },
+    ]);
+    expect(readFileSync(join(sourcePath, "NOTES.md"), "utf-8")).toBe("authored notes\n");
+  });
+
+  it("falls back to a configured registry named local for the local: selector", async () => {
+    setupConfig([{ name: "local", url: "https://github.com/example/local-registry" }]);
+    const lockFile = join(tmpConfigDir, "rolebox", "rolebox.lock");
+    setupLockEntries([{
+      role: "x",
+      registry: "local",
+      version: "1.0.0",
+      installedAt: "2025-01-01T00:00:00Z",
+      integrity: "sha256-old",
+    }]);
+    const manifest: RegistryManifest = {
+      name: "local",
+      description: "Local-named registry",
+      url: "https://github.com/example/local-registry",
+      roles: {
+        x: {
+          version: "2.0.0",
+          description: "Registry role x",
+          tags: [],
+        },
+      },
+    };
+    mockFetchManifest.mockResolvedValue(manifest);
+    mockDownloadRole.mockImplementation(async () => createMockExtractedDir("x"));
+    mockComputeIntegrity.mockResolvedValue("sha256-new");
+
+    const { update } = await importUpdate();
+    const capture = captureJson(() => update("local:x", false, { json: true }));
+    await capture.run();
+
+    expect(capture.warnings).toEqual([]);
+    expect(capture.stdout).toHaveLength(1);
+    expect(JSON.parse(capture.stdout[0]!)).toEqual({
+      updated: 1,
+      upToDate: 0,
+      failed: 0,
+      roles: [{
+        role: "x",
+        registry: "local",
+        from: "1.0.0",
+        to: "2.0.0",
+        status: "updated",
+      }],
+    });
+    expect(process.exitCode ?? 0).toBe(0);
+    const lock = load(readFileSync(lockFile, "utf-8")) as {
+      roles: Array<Record<string, unknown>>;
+    };
+    expect(lock.roles).toEqual([{
+      role: "x",
+      registry: "local",
+      version: "2.0.0",
+      installedAt: expect.any(String),
+      integrity: "sha256-new",
+    }]);
+    expect(existsSync(join(tmpDataDir, "rolebox", "roles", "local", "x@2.0.0", "role.yaml"))).toBe(true);
   });
 });
 

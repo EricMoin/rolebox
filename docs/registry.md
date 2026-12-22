@@ -50,9 +50,27 @@ replacing the built-in one:
 ```bash
 rolebox registry list                       # Every effective source
 rolebox registry add https://github.com/your-org/your-registry
+rolebox registry show your-registry         # URL, ref, kind, cache and installed roles
+rolebox registry update your-registry --ref v2
+rolebox registry ref your-registry v2       # Set/clear a ref directly (--clear)
+rolebox registry refresh your-registry      # Force-refresh the cached manifest
+rolebox registry cache list                 # Inspect cached manifests
+rolebox registry cache clear your-registry --yes  # Clear one source's cache (or --all)
 rolebox registry default your-registry      # Resolve unprefixed roles here first
-rolebox registry remove your-registry
+rolebox registry remove your-registry --yes # Remove a source (prompts on a TTY without --yes)
 ```
+
+Reading registry configuration is side-effect free: `rolebox registry list`,
+`show`, `cache list` and other read commands do not create `config.yaml` when it is
+absent (the built-in source is returned in memory). `registry add`, `update`, `ref`,
+`remove` and `default` write the file through a locked read-modify-write; `add`,
+`update` and `ref` validate the manifest before taking the lock, and every write
+preserves unrelated top-level keys. `registry update` can change an existing
+source's URL, ref or name (`--url`, `--ref`/`--clear-ref`, `--name`), validating a
+new URL/ref with one network fetch before applying it; renaming warns about roles
+still locked under the old source name. `registry cache clear` is destructive and
+follows the CLI confirmation policy (`--dry-run` previews, `--yes` skips the prompt;
+`--json` requires `--yes` unless `--dry-run`).
 
 Each source is a registry repository, and each may pin the branch or tag its
 `registry.yaml` and role tarballs are read from:
@@ -69,7 +87,12 @@ registries:
 
 A source without `ref` is read from `main`. The same repository can be added twice
 under different names to expose two branches, and every source is cached separately
-(the cache is keyed by source name, URL and resolved branch). See
+under `<rolebox-data-home>/cache/<safe-name>-<digest>/` (the cache key covers source
+name, URL and resolved branch). Each cache directory holds `registry.yaml`,
+`.timestamp` and optional `.meta.json` metadata; `rolebox registry show` reports the
+current cache entry, `registry refresh` rewrites it from the network with
+`noCache`, and `registry cache list|clear` inspects or removes entries (only direct
+children of the cache root can be removed). See
 [Source kinds](#source-kinds) below for GitLab and plain HTTP sources.
 
 ### Source kinds
@@ -185,13 +208,21 @@ A source is chosen by you, but everything it *returns* is treated as untrusted:
   directory — `..` traversal, absolute names, escaping symlinks, hardlinks whose
   partner lies outside the tree — are refused, and the role directory actually
   delivered must be a real directory inside the tree.
-- **Text is escaped where it is printed.** Every CLI command escapes control
-  characters from manifests, lock entries, config values, errors and progress lines
-  as `\xNN` instead of emitting them to the terminal. A password or username embedded
-  in a URL is redacted to `***@` in all human output, warnings, errors, progress and
-  JSON (`status` registries, `registry list`), including malformed or unparseable URL
-  values and URL-shaped names/specs in error messages; other JSON values keep their
-  data semantics (embedded URL userinfo is still redacted).
+- **Text is escaped where it is printed.** Every CLI command routes terminal output
+  through the display-safety helpers: control characters and data-derived SGR
+  sequences from manifests, lock entries, config values, errors, progress lines,
+  memory entries, monitor state, checkpoint tables, benchmark output and log views
+  render as `\xNN` instead of driving the terminal. A password or username embedded
+  in a URL is redacted to `***@` in human output, warnings, errors, progress and
+  JSON (`status` registries, `registry list`, and all JSON/NDJSON output through the
+  redacting JSON serializer), including malformed or unparseable URL values and
+  URL-shaped names/specs in error messages; other JSON values stay valid JSON and
+  keep their data semantics (embedded URL userinfo is still redacted).
+  Pre-serialized JSON/NDJSON records (logs query/follow and benchmark comparison
+  output) use the structured writer, so line-separator/C1 values remain valid JSON
+  values while credential-shaped text is still redacted. CLI YAML readers parse
+  through the safe parser, whose errors keep the reason and position but drop the
+  offending source-line snippet.
 - **Shared verified-placement transaction.** `install` and `update` download and
   integrity-check in a temp tree, stage beside the destination, swap with rollback
   and only then write the lock entry; failures leave the previously installed copy
@@ -206,20 +237,26 @@ A source is chosen by you, but everything it *returns* is treated as untrusted:
 
 ### Resolution order
 
-`rolebox install <role>` resolves an unprefixed role in this order:
+`rolebox install <role>` resolves an unprefixed role by consulting every configured
+source in this order:
 
 1. the **default** source: the first entry flagged `default: true`, or the built-in
    source when no entry claims it;
 2. then the remaining sources in config order.
 
-The first source that publishes the role wins: the version, the tarball and the lock
-entry all come from it. A source that cannot be fetched is skipped with a `Warning:`
-line rather than failing the lookup, even when a later source answers. When no source
-publishes the role, the error names the sources that were searched and any that could
-not be reached; when none of them could be reached at all, it says that instead of
-reporting the role as absent. When several sources publish the same role,
-`rolebox search` notes the alternatives and a `source:role` spec (for example
-`rolebox install your-registry:role-a`) selects one explicitly.
+When exactly one reachable source publishes the role, the version, the tarball and
+the lock entry all come from it. When more than one source publishes it, `install`
+does **not** silently pick the first: it fails with an actionable error listing the
+candidate `source:role@version` specs and accepts an explicit selection through a
+`source:role` spec (for example `rolebox install your-registry:role-a`) or
+`--registry your-registry`/`--source your-registry`. A source that cannot be
+fetched is skipped with a `Warning:` line rather than failing the lookup, even when
+another source answers; ambiguity and not-found errors also name sources that could
+not be checked. When no source publishes the role, the error names the sources that
+were searched; when none of them could be reached at all, it says that instead of
+reporting the role as absent. `rolebox search` notes the alternatives in human output
+and includes candidate sources in `--json`; `--no-cache` bypasses cached manifests
+for `install`, `search`, `update`, and `status --check-updates`.
 
 `rolebox update <role>` does not resolve through this order: it walks the copies
 recorded in the lock file and updates each one from the source it was installed from,

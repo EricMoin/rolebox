@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { dump, load } from "js-yaml";
 import type { RegistryManifest } from "../../../src/cli/types.ts";
+import { isolatedCliEnv, runRoleboxCli, runRoleboxCliAsync } from "../../helpers/cli-process.ts";
+import { serve } from "../../helpers/http-server.ts";
+import { hasTar } from "../../helpers/tar.ts";
+import { spawnProcess } from "../../../scripts/node-process.ts";
 
 const mockFetchManifest = vi.fn();
 const mockDownloadRole = vi.fn();
@@ -331,6 +335,15 @@ describe("install", () => {
     await expect(install("")).rejects.toThrow();
   });
 
+  it("rejects an empty @version specifier before fetching", async () => {
+    mockFetchManifest.mockClear();
+    const { install } = await importInstall();
+    await expect(install("software-architect@")).rejects.toThrow(
+      "Version specifier after '@' cannot be empty.",
+    );
+    expect(mockFetchManifest).not.toHaveBeenCalled();
+  });
+
   it("throws error for explicitly versioned role not in manifest", async () => {
     mockFetchManifest.mockImplementation(async () => sampleManifest);
 
@@ -608,7 +621,7 @@ describe("install across sources", () => {
     ]);
   });
 
-  it("prefers the default source when both publish the role", async () => {
+  it("fails with candidate specs when multiple sources publish a bare role", async () => {
     twoSources();
     mockFetchManifest.mockImplementation(async (registry: { name: string }) =>
       registry.name === "custom"
@@ -623,13 +636,78 @@ describe("install across sources", () => {
     mockDownloadRole.mockClear();
 
     const { install } = await importInstall();
-    await install("software-architect");
+    await expect(install("software-architect")).rejects.toThrow(
+      /Role 'software-architect' is published by multiple sources: oh-my-role:software-architect@1\.0\.0, custom:software-architect@3\.0\.0\. Choose one explicitly, for example 'rolebox install oh-my-role:software-architect' or pass --registry <source>/,
+    );
 
-    expect(mockFetchManifest).toHaveBeenCalledTimes(1);
-    expect(mockDownloadRole.mock.calls[0][0]).toMatchObject({ name: "oh-my-role" });
+    // Ambiguity is detected from every source's manifest before any download or
+    // lock/data mutation happens.
+    expect(mockFetchManifest.mock.calls.map((call: any[]) => call[0].name)).toEqual([
+      "oh-my-role",
+      "custom",
+    ]);
+    expect(mockDownloadRole).not.toHaveBeenCalled();
+    expect(existsSync(lockPath())).toBe(false);
+    expect(existsSync(join(tmpDataDir, "rolebox", "roles"))).toBe(false);
+  });
+
+  it("installs an explicitly selected source when multiple sources publish the role", async () => {
+    twoSources();
+    mockFetchManifest.mockImplementation(async (registry: { name: string }) =>
+      registry.name === "custom"
+        ? customManifest(["software-architect"])
+        : sampleManifest,
+    );
+    mockResolveVersion.mockImplementation(() => "1.0.0");
+    mockDownloadRole.mockImplementation(async (name?: string) => createMockExtractedDir("software-architect"));
+    mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
+
+    const { install } = await importInstall();
+    await install("custom:software-architect");
+    expect(existsSync(join(tmpDataDir, "rolebox", "roles", "custom", "software-architect@1.0.0"))).toBe(true);
+
+    await install("software-architect", { registry: "oh-my-role" });
+    expect(existsSync(join(tmpDataDir, "rolebox", "roles", "oh-my-role", "software-architect@1.0.0"))).toBe(true);
 
     const parsed = load(readFileSync(lockPath(), "utf-8")) as any;
-    expect(parsed.roles[0].registry).toBe("oh-my-role");
+    expect(parsed.roles.map((entry: any) => entry.registry).sort()).toEqual(["custom", "oh-my-role"]);
+  });
+
+  it("rejects conflicting role-spec and --registry selections before fetching", async () => {
+    twoSources();
+    mockFetchManifest.mockClear();
+    const { install } = await importInstall();
+    await expect(
+      install("custom:software-architect", { registry: "oh-my-role" }),
+    ).rejects.toThrow(
+      /Conflicting registry selection: the role spec names 'custom' but --registry\/--source selects 'oh-my-role'/,
+    );
+    expect(mockFetchManifest).not.toHaveBeenCalled();
+  });
+
+  it("names sources that could not be checked alongside the ambiguous candidates", async () => {
+    writeRegistries([
+      { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+      { name: "custom", url: "https://github.com/custom/registry" },
+      { name: "offline", url: "https://github.com/offline/registry" },
+    ]);
+    mockFetchManifest.mockImplementation(async (registry: { name: string }) => {
+      if (registry.name === "offline") throw new Error("offline");
+      return registry.name === "custom"
+        ? customManifest(["software-architect"])
+        : sampleManifest;
+    });
+    mockFetchManifest.mockClear();
+
+    const { install } = await importInstall();
+    await expect(install("software-architect")).rejects.toThrow(
+      /published by multiple sources: oh-my-role:software-architect@1\.0\.0, custom:software-architect@3\.0\.0\..*sources that could not be checked: offline \(offline\)/,
+    );
+    expect(mockFetchManifest.mock.calls.map((call: any[]) => call[0].name)).toEqual([
+      "oh-my-role",
+      "custom",
+      "offline",
+    ]);
   });
 
   it("warns about a source it could not reach when another one answers", async () => {
@@ -705,7 +783,7 @@ describe("install across sources", () => {
     mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
 
     const { install } = await importInstall();
-    await install("software-architect");
+    await install("oh-my-role:software-architect");
 
     const { logs, run } = captureLogs(async () => {
       await install("custom:software-architect");
@@ -717,6 +795,352 @@ describe("install across sources", () => {
 
     const parsed = load(readFileSync(lockPath(), "utf-8")) as any;
     expect(parsed.roles.map((r: any) => r.registry).sort()).toEqual(["custom", "oh-my-role"]);
+  });
+});
+
+describe("install --json and --no-cache", () => {
+  function writeRegistries(
+    registries: Array<{ name: string; url: string; default?: boolean; ref?: string }>,
+  ): void {
+    const configDir = join(tmpConfigDir, "rolebox");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, "config.yaml"), dump({ registries }), "utf-8");
+  }
+
+  function twoSources(): void {
+    writeRegistries([
+      { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+      { name: "custom", url: "https://github.com/custom/registry" },
+    ]);
+  }
+
+  it("prints one machine-readable document for installed and already-installed results", async () => {
+    twoSources();
+    const manifestWithIntegrity: RegistryManifest = {
+      ...sampleManifest,
+      roles: {
+        ...sampleManifest.roles,
+        "software-architect": {
+          ...sampleManifest.roles["software-architect"]!,
+          integrity: "sha256-expected",
+        },
+      },
+    };
+    mockFetchManifest.mockImplementation(async () => manifestWithIntegrity);
+    mockResolveVersion.mockImplementation(() => "1.0.0");
+    mockDownloadRole.mockImplementation(async () => createMockExtractedDir("software-architect"));
+    mockComputeIntegrity.mockImplementation(async () => "sha256-expected");
+    mockFetchManifest.mockClear();
+    mockDownloadRole.mockClear();
+
+    const { install } = await importInstall();
+    const first = captureLogs(() => install("oh-my-role:software-architect", { json: true }));
+    await first.run();
+    expect(first.logs).toHaveLength(1);
+    const installed = JSON.parse(first.logs[0]!);
+    expect(installed).toEqual({
+      role: "software-architect",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      path: join(tmpDataDir, "rolebox", "roles", "oh-my-role", "software-architect@1.0.0"),
+      status: "installed",
+      integrity: "sha256-expected",
+      expectedIntegrity: "sha256-expected",
+    });
+    expect(mockDownloadRole).toHaveBeenCalledTimes(1);
+
+    const second = captureLogs(() => install("oh-my-role:software-architect", { json: true }));
+    await second.run();
+    expect(second.logs).toHaveLength(1);
+    const already = JSON.parse(second.logs[0]!);
+    expect(already).toEqual({
+      role: "software-architect",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      path: join(tmpDataDir, "rolebox", "roles", "oh-my-role", "software-architect@1.0.0"),
+      status: "already-installed",
+      integrity: "sha256-expected",
+    });
+    expect(mockDownloadRole).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes noCache to an explicit source manifest fetch", async () => {
+    writeRegistries([
+      { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+      { name: "custom", url: "https://github.com/custom/registry", ref: "v2" },
+    ]);
+    mockFetchManifest.mockImplementation(async () => sampleManifest);
+    mockResolveVersion.mockImplementation(() => "1.0.0");
+    mockDownloadRole.mockImplementation(async () => createMockExtractedDir("software-architect"));
+    mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
+    mockFetchManifest.mockClear();
+
+    const { install } = await importInstall();
+    await install("custom:software-architect", { noCache: true });
+
+    expect(mockFetchManifest).toHaveBeenCalledTimes(1);
+    const [entry, ref, options] = mockFetchManifest.mock.calls[0]!;
+    expect(entry).toMatchObject({ name: "custom" });
+    expect(ref).toBe("v2");
+    expect(options).toEqual({ noCache: true });
+  });
+
+  it("passes noCache to every source reached by a bare role lookup", async () => {
+    writeRegistries([
+      { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role", default: true },
+      { name: "custom", url: "https://github.com/custom/registry" },
+    ]);
+    mockFetchManifest.mockImplementation(async (registry: { name: string }) => {
+      if (registry.name === "custom") {
+        return {
+          name: "custom",
+          description: "Custom registry",
+          url: "https://github.com/custom/registry",
+          roles: {
+            "custom-role": { version: "3.0.0", description: "custom role", tags: [] },
+          },
+        };
+      }
+      return sampleManifest;
+    });
+    mockResolveVersion.mockImplementation(() => "3.0.0");
+    mockDownloadRole.mockImplementation(async () => createMockExtractedDir("custom-role"));
+    mockComputeIntegrity.mockImplementation(async () => "sha256-custom");
+    mockFetchManifest.mockClear();
+
+    const { install } = await importInstall();
+    await install("custom-role", { noCache: true });
+
+    expect(mockFetchManifest).toHaveBeenCalledTimes(2);
+    expect(mockFetchManifest.mock.calls.map((call: any[]) => call[0].name)).toEqual([
+      "oh-my-role",
+      "custom",
+    ]);
+    for (const call of mockFetchManifest.mock.calls) {
+      expect(call[2]).toEqual({ noCache: true });
+    }
+  });
+});
+
+describe("install ambiguity through the real CLI process", () => {
+  it("fails a bare role published by multiple sources with candidates and exit 1", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-install-ambiguous-cli-"));
+    const manifests: Record<string, { name: string; roles: Record<string, unknown> }> = {
+      "/builtin/registry.yaml": { name: "oh-my-role", roles: {} },
+      "/one/registry.yaml": {
+        name: "one",
+        roles: { "shared-role": { version: "1.0.0", description: "One", tags: [] } },
+      },
+      "/two/registry.yaml": {
+        name: "two",
+        roles: { "shared-role": { version: "2.0.0", description: "Two", tags: [] } },
+      },
+    };
+    const server = await serve((request) => {
+      const path = new URL(request.url).pathname;
+      const manifest = manifests[path];
+      if (!manifest) return new Response("Not Found", { status: 404 });
+      return new Response(
+        dump({
+          ...manifest,
+          description: `${manifest.name} registry`,
+          url: `http://127.0.0.1${path}`,
+        }),
+        { status: 200, headers: { "content-type": "text/yaml" } },
+      );
+    });
+    try {
+      const configDir = join(root, "config");
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(
+        join(configDir, "config.yaml"),
+        dump({
+          registries: [
+            {
+              name: "oh-my-role",
+              url: `http://127.0.0.1:${server.port}/builtin/registry.yaml`,
+            },
+            { name: "one", url: `http://127.0.0.1:${server.port}/one/registry.yaml` },
+            { name: "two", url: `http://127.0.0.1:${server.port}/two/registry.yaml` },
+          ],
+        }),
+        "utf-8",
+      );
+
+      const result = await runRoleboxCliAsync(["install", "shared-role", "--json"], {
+        cwd: root,
+        env: isolatedCliEnv(root),
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr.trim()).toBe(
+        "Error: Role 'shared-role' is published by multiple sources: one:shared-role@1.0.0, two:shared-role@2.0.0. Choose one explicitly, for example 'rolebox install one:shared-role' or pass --registry <source>.",
+      );
+      expect(existsSync(join(root, "config", "rolebox.lock"))).toBe(false);
+      expect(existsSync(join(root, "data", "roles"))).toBe(false);
+    } finally {
+      await server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("install explicit source through the real CLI process", () => {
+  it.skipIf(!hasTar()).each(["--source", "--registry"])(
+    "installs from the chosen source with %s when multiple sources publish the role",
+    async (flag) => {
+      const root = mkdtempSync(join(tmpdir(), "rolebox-install-source-cli-"));
+      const archiveFixture = join(root, "archive-fixture");
+      const roleSource = join(archiveFixture, "shared-role-src");
+      mkdirSync(roleSource, { recursive: true });
+      writeFileSync(
+        join(roleSource, "role.yaml"),
+        dump({
+          name: "Shared Role",
+          description: "Shared role",
+          prompt: "You are the shared role.",
+        }),
+        "utf-8",
+      );
+      const archivePath = join(root, "shared-role.tar.gz");
+      const tarProc = spawnProcess([
+        "tar",
+        "czf",
+        archivePath,
+        "-C",
+        archiveFixture,
+        "shared-role-src",
+      ]);
+      expect(await tarProc.exited).toBe(0);
+      const archiveBytes = new Uint8Array(readFileSync(archivePath));
+
+      const manifests: Record<string, { name: string; roles: Record<string, unknown> }> = {
+        "/builtin/registry.yaml": { name: "oh-my-role", roles: {} },
+        "/one/registry.yaml": {
+          name: "one",
+          roles: { "shared-role": { version: "1.0.0", description: "One", tags: [] } },
+        },
+        "/two/registry.yaml": {
+          name: "two",
+          roles: { "shared-role": { version: "2.0.0", description: "Two", tags: [] } },
+        },
+      };
+      const requests: string[] = [];
+      const server = await serve((request) => {
+        const path = new URL(request.url).pathname;
+        requests.push(path);
+        if (path.endsWith(".tar.gz")) {
+          return new Response(new Blob([Uint8Array.from(archiveBytes).buffer]), {
+            status: 200,
+            headers: { "content-type": "application/gzip" },
+          });
+        }
+        const manifest = manifests[path];
+        if (!manifest) return new Response("Not Found", { status: 404 });
+        return new Response(
+          dump({
+            ...manifest,
+            description: `${manifest.name} registry`,
+            url: `http://127.0.0.1${path}`,
+          }),
+          { status: 200, headers: { "content-type": "text/yaml" } },
+        );
+      });
+      try {
+        const configDir = join(root, "config");
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(
+          join(configDir, "config.yaml"),
+          dump({
+            registries: [
+              {
+                name: "oh-my-role",
+                url: `http://127.0.0.1:${server.port}/builtin/registry.yaml`,
+              },
+              { name: "one", url: `http://127.0.0.1:${server.port}/one/registry.yaml` },
+              { name: "two", url: `http://127.0.0.1:${server.port}/two/registry.yaml` },
+            ],
+          }),
+          "utf-8",
+        );
+
+        const result = await runRoleboxCliAsync(
+          ["install", "shared-role", flag, "two", "--json"],
+          { cwd: root, env: isolatedCliEnv(root) },
+        );
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(result.stderr).toBe("");
+        const parsed = JSON.parse(result.stdout);
+        expect(parsed).toMatchObject({
+          role: "shared-role",
+          registry: "two",
+          version: "2.0.0",
+          status: "installed",
+          path: join(root, "data", "roles", "two", "shared-role@2.0.0"),
+        });
+        expect(parsed.integrity).toMatch(/^sha256-/);
+        expect(existsSync(join(parsed.path, "role.yaml"))).toBe(true);
+
+        const lock = load(readFileSync(join(configDir, "rolebox.lock"), "utf-8")) as {
+          roles: Array<{ role: string; registry: string; version: string }>;
+        };
+        expect(lock.roles).toHaveLength(1);
+        expect(lock.roles[0]).toMatchObject({
+          role: "shared-role",
+          registry: "two",
+          version: "2.0.0",
+        });
+        expect(requests).toContain("/two/registry.yaml");
+        expect(requests).not.toContain("/one/registry.yaml");
+      } finally {
+        await server.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe("install TTY gate through the real CLI process", () => {
+  it("no-role install fails with one clean Error line on non-TTY stdin", () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-install-tty-"));
+    try {
+      const result = runRoleboxCli(["install"], {
+        cwd: root,
+        env: isolatedCliEnv(root),
+      });
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr.trim()).toBe(
+        "Error: Interactive role selection for `rolebox install` requires a TTY. Pass a role specifier explicitly, e.g. `rolebox install software-architect`.",
+      );
+      expect(result.stderr).not.toContain("[cause]");
+      expect(result.stderr).not.toMatch(/\n\s+at /);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("no-role install --json fails cleanly without starting the picker", () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-install-json-tty-"));
+    try {
+      const env = isolatedCliEnv(root);
+      const result = runRoleboxCli(["install", "--json"], { cwd: root, env });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr.trim()).toBe(
+        "Error: `rolebox install --json` requires an explicit role specifier so the JSON output stays machine-readable. Use `rolebox install <role> --json`.",
+      );
+
+      const registryOnly = runRoleboxCli(["install", "--registry", "custom"], { cwd: root, env });
+      expect(registryOnly.exitCode).toBe(1);
+      expect(registryOnly.stdout).toBe("");
+      expect(registryOnly.stderr.trim()).toBe(
+        "Error: `--registry`/`--source` requires a role specifier.",
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

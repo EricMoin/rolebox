@@ -4,12 +4,37 @@ import { fetchRegistryManifest } from "../registry-client.ts";
 import { escapeErrorForDisplay, escapeForDisplay } from "../display-safety.ts";
 import { formatRoleSpec } from "../role-spec.ts";
 import { effectiveRegistries } from "../sources.ts";
+import { writeJson, writeStdoutLine, writeWarningLine } from "../support/output.ts";
 import type { RegistryManifest } from "../types.ts";
+
+export interface SearchJson {
+  query: string | null;
+  results: Array<{
+    role: string;
+    version: string;
+    description: string;
+    tags: string[];
+    sources: Array<{
+      name: string;
+      version: string;
+      description: string;
+      tags: string[];
+    }>;
+    ambiguous: boolean;
+  }>;
+  registries: Array<{
+    name: string;
+    ok: boolean;
+    roleCount?: number;
+    error?: string;
+  }>;
+}
 
 export async function search(
   query: string | undefined,
   noCache: boolean,
   registryFilter?: string,
+  jsonOutput = false,
 ): Promise<void> {
   const config = loadConfig();
   const normalizedQuery = query?.toLowerCase();
@@ -31,25 +56,65 @@ export async function search(
   const failed: string[] = [];
   // roleId -> the selected sources that publish it, in lookup order.
   const publishers = new Map<string, string[]>();
+  // roleId -> full candidate source metadata, in source order.
+  const candidateSources = new Map<string, SearchJson["results"][number]["sources"]>();
+  // roleId -> first-display order for matching roles.
   const displayed = new Set<string>();
+  const displayedOrder: string[] = [];
+  const registryStatus: SearchJson["registries"] = [];
 
-  for (const registry of sources) {
-    let manifest: RegistryManifest;
+  // Start every registry fetch concurrently but consume the results in source
+  // order, so output and failure reporting stay deterministic.
+  type ManifestOutcome =
+    | { ok: true; manifest: RegistryManifest }
+    | { ok: false; error: unknown };
+  const pending = sources.map((registry): Promise<ManifestOutcome> => {
     try {
-      manifest = await fetchRegistryManifest(registry, registry.ref, { noCache });
-    } catch (err) {
+      return fetchRegistryManifest(registry, registry.ref, { noCache }).then(
+        (manifest) => ({ ok: true as const, manifest }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+    } catch (error) {
+      return Promise.resolve({ ok: false as const, error });
+    }
+  });
+
+  for (let index = 0; index < sources.length; index++) {
+    const registry = sources[index]!;
+    const outcome = await pending[index]!;
+    if (!outcome.ok) {
       failed.push(registry.name);
-      console.warn(
-        `Warning: could not fetch registry "${escapeForDisplay(registry.name)}": ${escapeErrorForDisplay(err)}`,
+      registryStatus.push({
+        name: registry.name,
+        ok: false,
+        error: outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
+      });
+      writeWarningLine(
+        `Warning: could not fetch registry "${escapeForDisplay(registry.name)}": ${escapeErrorForDisplay(outcome.error)}`,
       );
       continue;
     }
 
+    const manifest = outcome.manifest;
     const entries = Object.entries(manifest.roles);
-    for (const [roleId] of entries) {
+    registryStatus.push({
+      name: registry.name,
+      ok: true,
+      roleCount: entries.length,
+    });
+    for (const [roleId, info] of entries) {
       const names = publishers.get(roleId);
       if (names) names.push(registry.name);
       else publishers.set(roleId, [registry.name]);
+      const candidates = candidateSources.get(roleId);
+      const candidate = {
+        name: registry.name,
+        version: info.version,
+        description: info.description,
+        tags: [...info.tags],
+      };
+      if (candidates) candidates.push(candidate);
+      else candidateSources.set(roleId, [candidate]);
     }
 
     const filtered = normalizedQuery
@@ -63,37 +128,69 @@ export async function search(
     if (filtered.length === 0) continue;
 
     foundAny = true;
-    console.log(`Results from ${escapeForDisplay(registry.name)}:`);
+    if (!jsonOutput) writeStdoutLine(`Results from ${escapeForDisplay(registry.name)}:`);
     for (const [roleId, info] of filtered) {
-      displayed.add(roleId);
-      const padded = escapeForDisplay(roleId).padEnd(24);
-      console.log(`  ${padded} ${escapeForDisplay(info.version)}  ${escapeForDisplay(info.description)}`);
+      if (!displayed.has(roleId)) {
+        displayed.add(roleId);
+        displayedOrder.push(roleId);
+      }
+      if (!jsonOutput) {
+        const padded = escapeForDisplay(roleId).padEnd(24);
+        writeStdoutLine(`  ${padded} ${escapeForDisplay(info.version)}  ${escapeForDisplay(info.description)}`);
+      }
     }
   }
 
   // A role published by more than one selected source is ambiguous to an
   // unprefixed `rolebox install <role>` — name the candidates.
-  for (const [roleId, names] of publishers) {
-    if (names.length < 2 || !displayed.has(roleId)) continue;
-    const example = formatRoleSpec({ registry: names[0]!, roleId });
-    console.log(
-      `Note: '${escapeForDisplay(roleId)}' is published by ${names.length} sources (${names.map(escapeForDisplay).join(", ")}) — choose one with 'rolebox install ${escapeForDisplay(example)}'.`,
-    );
+  if (!jsonOutput) {
+    for (const [roleId, names] of publishers) {
+      if (names.length < 2 || !displayed.has(roleId)) continue;
+      const example = formatRoleSpec({ registry: names[0]!, roleId });
+      writeStdoutLine(
+        `Note: '${escapeForDisplay(roleId)}' is published by ${names.length} sources (${names.map(escapeForDisplay).join(", ")}) — choose one with 'rolebox install ${escapeForDisplay(example)}'.`,
+      );
+    }
   }
 
   if (!foundAny) {
     if (sources.length > 0 && failed.length === sources.length) {
-      console.warn(
+      writeWarningLine(
         `Warning: could not fetch any configured registry (${failed.length}/${sources.length}) — the result is unknown, not empty.`,
       );
     }
-    if (normalizedQuery) {
-      console.log(
-        `No roles matching '${escapeForDisplay(normalizedQuery)}'. Try a different search term.`,
-      );
-    } else {
-      console.log("No roles found in any registry.");
+    if (!jsonOutput) {
+      if (normalizedQuery) {
+        writeStdoutLine(
+          `No roles matching '${escapeForDisplay(normalizedQuery)}'. Try a different search term.`,
+        );
+      } else {
+        writeStdoutLine("No roles found in any registry.");
+      }
     }
+  }
+
+  if (jsonOutput) {
+    const results: SearchJson["results"] = displayedOrder.map((roleId) => {
+      const candidateList = candidateSources.get(roleId) ?? [];
+      const first = candidateList[0];
+      return {
+        role: roleId,
+        version: first?.version ?? "",
+        description: first?.description ?? "",
+        tags: first ? [...first.tags] : [],
+        sources: candidateList,
+        ambiguous: candidateList.length > 1,
+      };
+    });
+    writeJson({
+      query: query ?? null,
+      results,
+      registries: registryStatus,
+    } satisfies SearchJson);
+  }
+  if (failed.length > 0) {
+    process.exitCode = 1;
   }
 }
 
@@ -117,8 +214,12 @@ export default defineCommand({
       type: "string",
       description: "Search only these sources (comma-separated names)",
     },
+    json: {
+      type: "boolean",
+      description: "Output results with candidate source info as JSON",
+    },
   },
   async run({ args }) {
-    await search(args.query, args.noCache ?? false, args.registry);
+    await search(args.query, args.noCache ?? false, args.registry, args.json ?? false);
   },
 });

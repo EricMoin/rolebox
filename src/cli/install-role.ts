@@ -19,7 +19,7 @@ import { getRolePath } from "./paths.ts";
 import { ensureWritableDir, moveDir, removeTreeBestEffort } from "./fs-utils.ts";
 import { escapeErrorForDisplay, escapeForDisplay, sanitizeErrorForDisplay } from "./display-safety.ts";
 import type { DownloadProgress } from "./download-progress.ts";
-import type { LockEntry, RegistryEntry } from "./types.ts";
+import type { RegistryLockEntry, RegistryEntry } from "./types.ts";
 
 export interface InstallVerifiedRoleInput {
   /** Source used for the archive download. */
@@ -30,7 +30,7 @@ export interface InstallVerifiedRoleInput {
   expectedIntegrity?: string;
   archivePath?: string;
   /** Existing lock entry for the same (registry, role), for old-version cleanup. */
-  existing?: LockEntry;
+  existing?: RegistryLockEntry;
   progress?: DownloadProgress;
   /** Only affects the legacy error wording. */
   operation: "install" | "update";

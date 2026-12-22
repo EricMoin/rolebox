@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, renameSync, realpathSync, lstatSync, readlinkSync } from "node:fs";
-import { join, sep } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, renameSync, realpathSync, lstatSync, readlinkSync, rmSync } from "node:fs";
+import { dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -18,10 +18,13 @@ import {
   formatUrlForDisplay,
   sanitizeErrorForDisplay,
 } from "./display-safety.ts";
+
 import { removeTreeBestEffort } from "./fs-utils.ts";
 import { readBodyCapped } from "../utils/http-body.ts";
+import { writeWarningLine } from "./support/output.ts";
 
 export { escapeForDisplay, redactUrlForDisplay } from "./display-safety.ts";
+export { resolveVersion } from "./support/version.ts";
 
 // Defaults for the hardened download path. Both are overridable per-call via
 // {@link DownloadRoleOptions} so tests can exercise timeout / retry cheaply.
@@ -158,21 +161,6 @@ async function fetchSourceUrl(
   throw new Error(
     `too many redirects (more than ${MAX_SOURCE_REDIRECTS}) fetching ${formatUrlForDisplay(url)}`,
   );
-}
-
-// ── Version Resolution ────────────────────────────────────────────
-
-/**
- * Resolve the version for a role from the registry manifest.
- */
-export function resolveVersion(manifest: RegistryManifest, roleId: string): string {
-  const role = manifest.roles[roleId];
-  if (!role) {
-    throw new Error(
-      `role "${escapeForDisplay(roleId)}" not found in registry "${escapeForDisplay(manifest.name)}"`,
-    );
-  }
-  return role.version;
 }
 
 // ── Registry Manifest Fetching ────────────────────────────────────
@@ -335,13 +323,212 @@ export async function fetchRegistryManifest(
   // Cache
   try {
     mkdirSync(cacheDir, { recursive: true });
+    const fetchedAt = new Date().toISOString();
     writeFileSync(cacheFile, yaml, "utf-8");
-    writeFileSync(timestampFile, new Date().toISOString(), "utf-8");
+    writeFileSync(timestampFile, fetchedAt, "utf-8");
+    try {
+      writeFileSync(
+        join(cacheDir, ".meta.json"),
+        JSON.stringify({ registry: registry.name, url: registry.url, branch, fetchedAt }),
+        "utf-8",
+      );
+    } catch {
+      // Metadata is optional; the cached manifest and timestamp remain usable.
+    }
   } catch {
     // Non-fatal: cache write failure
   }
 
   return manifest;
+}
+
+// ── Registry Cache Inspection and Cleanup ─────────────────────────
+
+/** One cached registry manifest directory under `<dataDir>/cache`. */
+export interface RegistryCacheEntry {
+  /** Cache directory path. */
+  path: string;
+  /** Cached `registry.yaml` path. */
+  manifestPath: string;
+  /** Directory name (cache key). */
+  dirName: string;
+  /** Source name from metadata or a matching configured source. */
+  registry?: string;
+  /** Branch/tag the cached manifest was fetched for. */
+  branch: string;
+  /** ISO timestamp of the cached fetch, when known. */
+  cachedAt?: string;
+  /** Age of the cache entry in milliseconds, when the timestamp parses. */
+  ageMs?: number;
+  /** Number of roles in the cached manifest, when it parses. */
+  roles?: number;
+  /** Total file bytes in the cache directory. */
+  bytes: number;
+  /** Whether the cached manifest file is present. */
+  manifestPresent: boolean;
+  /** Whether the entry matches a currently configured source and branch. */
+  configured: boolean;
+}
+
+function directoryBytes(dir: string): number {
+  let total = 0;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    try {
+      if (entry.isDirectory()) total += directoryBytes(full);
+      else if (entry.isFile()) total += statSync(full).size;
+    } catch {
+      // Ignore files that disappear while measuring.
+    }
+  }
+  return total;
+}
+
+function parseCacheMetadata(cacheDir: string): {
+  registry?: string;
+  branch?: string;
+  fetchedAt?: string;
+} {
+  const metaPath = join(cacheDir, ".meta.json");
+  if (!existsSync(metaPath)) return {};
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(metaPath, "utf-8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const record = parsed as Record<string, unknown>;
+    return {
+      ...(typeof record.registry === "string" ? { registry: record.registry } : {}),
+      ...(typeof record.branch === "string" ? { branch: record.branch } : {}),
+      ...(typeof record.fetchedAt === "string" ? { fetchedAt: record.fetchedAt } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** List the registry manifest cache entries under `<dataDir>/cache`. */
+export function listRegistryCaches(
+  registries: readonly RegistryEntry[],
+): RegistryCacheEntry[] {
+  const cacheRoot = join(getDataDir(), "cache");
+  if (!existsSync(cacheRoot)) return [];
+
+  const configuredByPath = new Map<string, { name: string; branch: string }>();
+  for (const registry of registries) {
+    const branch = registry.ref ?? DEFAULT_GIT_BRANCH;
+    try {
+      configuredByPath.set(registryCacheDir(registry, branch), { name: registry.name, branch });
+    } catch {
+      // An invalid configured URL cannot have a valid cache entry.
+    }
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(cacheRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const results: RegistryCacheEntry[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const cacheDir = join(cacheRoot, entry.name);
+    const meta = parseCacheMetadata(cacheDir);
+    const configured = configuredByPath.get(cacheDir);
+    let registryName = meta.registry ?? configured?.name;
+    if (registryName === undefined) {
+      const prefixMatches = registries.filter((registry) =>
+        entry.name.startsWith(`${safeCacheName(registry.name)}-`),
+      );
+      const names = [...new Set(prefixMatches.map((registry) => registry.name))];
+      if (names.length === 1) registryName = names[0];
+    }
+    const branch = meta.branch ?? configured?.branch ?? "unknown";
+    const timestampFile = join(cacheDir, ".timestamp");
+    let cachedAt = meta.fetchedAt;
+    if (cachedAt === undefined && existsSync(timestampFile)) {
+      try {
+        cachedAt = readFileSync(timestampFile, "utf-8").trim() || undefined;
+      } catch {
+        cachedAt = undefined;
+      }
+    }
+    const parsedTime = cachedAt === undefined ? NaN : Date.parse(cachedAt);
+    const manifestPath = join(cacheDir, "registry.yaml");
+    const manifestPresent = existsSync(manifestPath);
+    let roles: number | undefined;
+    if (manifestPresent) {
+      try {
+        const manifest = parseRegistryManifestFromYaml(readFileSync(manifestPath, "utf-8"));
+        roles = Object.keys(manifest.roles).length;
+      } catch {
+        roles = undefined;
+      }
+    }
+    results.push({
+      path: cacheDir,
+      manifestPath,
+      dirName: entry.name,
+      ...(registryName !== undefined ? { registry: registryName } : {}),
+      branch,
+      ...(cachedAt !== undefined ? { cachedAt } : {}),
+      ...(Number.isFinite(parsedTime) ? { ageMs: Math.max(0, Date.now() - parsedTime) } : {}),
+      ...(roles !== undefined ? { roles } : {}),
+      bytes: directoryBytes(cacheDir),
+      manifestPresent,
+      configured: configured !== undefined,
+    });
+  }
+
+  results.sort((a, b) => {
+    const left = a.registry ?? a.dirName;
+    const right = b.registry ?? b.dirName;
+    return left.localeCompare(right) || a.branch.localeCompare(b.branch) || a.path.localeCompare(b.path);
+  });
+  return results;
+}
+
+/** Remove listed cache entries (or report what a dry run would remove). */
+export function clearRegistryCacheEntries(
+  entries: readonly RegistryCacheEntry[],
+  options: { dryRun?: boolean } = {},
+): {
+  removed: Array<{ path: string; registry?: string; branch: string; bytes: number }>;
+  freedBytes: number;
+} {
+  const cacheRoot = join(getDataDir(), "cache");
+  const removed: Array<{ path: string; registry?: string; branch: string; bytes: number }> = [];
+  let freedBytes = 0;
+  for (const entry of entries) {
+    // Only ever remove a direct child of the cache root.
+    if (dirname(entry.path) !== cacheRoot) {
+      throw new Error(`Refusing to clear cache path outside ${cacheRoot}: ${entry.path}`);
+    }
+    if (!options.dryRun) {
+      try {
+        rmSync(entry.path, { recursive: true, force: true });
+      } catch (error) {
+        throw new Error(
+          `Failed to clear registry cache ${escapeForDisplay(entry.path)}: ${escapeErrorForDisplay(error)}`,
+          { cause: sanitizeErrorForDisplay(error) },
+        );
+      }
+    }
+    removed.push({
+      path: entry.path,
+      ...(entry.registry !== undefined ? { registry: entry.registry } : {}),
+      branch: entry.branch,
+      bytes: entry.bytes,
+    });
+    freedBytes += entry.bytes;
+  }
+  return { removed, freedBytes };
 }
 
 // ── Role Download ─────────────────────────────────────────────────
@@ -708,7 +895,7 @@ export async function downloadRole(
       // if the role dir actually landed. Otherwise this is a real failure.
       const degradedRoleDir = resolveExtractedRoleDir(extractDir, roleId, parsed.kind);
       if (process.platform === "win32" && degradedRoleDir !== undefined) {
-        console.warn(
+        writeWarningLine(
           `Warning: tar reported failure (exit ${exitCode}) extracting role "${roleLabel}" on Windows; this is usually caused by symlink creation requiring elevated privileges (Developer Mode). Degrading to a copy of the extracted files; symlinks may be missing or materialized as regular files.`,
         );
       } else {
@@ -880,7 +1067,7 @@ function assertExtractionWithinDir(root: string, roleId: string): void {
     } catch {
       // Broken symlink or unreadable entry.
       if (process.platform === "win32") {
-        console.warn(
+        writeWarningLine(
           `Warning: entry "${escapeForDisplay(rel)}" in role "${escapeForDisplay(roleId)}" is a broken symlink; on Windows symlink creation may require elevated privileges. Skipping entry (degraded extraction).`,
         );
         continue;

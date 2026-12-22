@@ -142,6 +142,7 @@ describe("installVerifiedRole success", () => {
       version: "1.0.0",
       integrity: "sha256-new",
     });
+    if (!("registry" in entry)) throw new Error("expected a registry lock entry");
     expect(Number.isFinite(Date.parse(entry.installedAt))).toBe(true);
 
     expect(result.integrity).toBe("sha256-new");
