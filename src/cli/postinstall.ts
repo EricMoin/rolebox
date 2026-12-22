@@ -1,8 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync } from "node:fs";
 import { PLATFORM_REGISTRY } from "../platform/registry.ts";
 import { syncBuiltinSkills } from "../sync/builtin-skills.ts";
+import { sanitizeTextForDisplay } from "./display-safety.ts";
+import { isColorSupported } from "./support/terminal.ts";
+import { readRoleboxPackage } from "./support/version.ts";
 
 // ── 24-bit ANSI helpers (self-contained, no imports from format.ts) ──
 
@@ -26,9 +27,9 @@ function diagnosticsEnabled(): boolean {
 function reportDiagnostic(scope: string, error: unknown): void {
   if (!diagnosticsEnabled()) return;
   const reason = error instanceof Error ? error.message : String(error);
-  const line = reason.replace(/\s+/g, " ").trim().slice(0, 500);
+  const line = sanitizeTextForDisplay(reason.replace(/\s+/g, " ").trim().slice(0, 500));
   try {
-    process.stderr.write(`[rolebox] ${scope}: ${line}\n`);
+    process.stderr.write(`[rolebox] ${sanitizeTextForDisplay(scope)}: ${line}\n`);
   } catch {
     // stderr is unavailable; install must still continue quietly.
   }
@@ -50,26 +51,17 @@ const WORDMARK_COLORS = [sky600, sky600, sky500, sky500, sky400, sky400];
 // ── Main ──
 
 export function showWelcome(): void {
-  // ── Guard: not a TTY ──────────────────────────────────────────
-  if (!process.stdout.isTTY) return;
-  // ── Guard: CI (core-js style) ─────────────────────────────────
-  if (process.env["CI"]) return;
+  // ── Guard: shared color/TTY policy (TTY, not CI/TERM=dumb/NO_COLOR) ──
+  if (!isColorSupported(process.stdout)) return;
   // ── Guard: opt-out env var ────────────────────────────────────
   if (process.env["ROLEBOX_NO_WELCOME"]) return;
 
   try {
-    // ── Read version from shipped package.json ──────────────────
-    // Compiled file lives at dist/cli/postinstall.js, so package.json
-    // is two directories up.
-    const __dirname = dirname(fileURLToPath(import.meta.url));
-    const pkgPath = join(__dirname, "..", "..", "package.json");
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
-      version: string;
-      repository?: { url?: string };
-    };
-    const version = pkg.version ?? "unknown";
+    // ── Read version and repository from shipped package.json ─────
+    const pkg = readRoleboxPackage("unknown");
+    const version = pkg.version;
     const repoUrl =
-      pkg.repository?.url?.replace(/^git\+/, "").replace(/\.git$/, "") ??
+      pkg.repositoryUrl?.replace(/^git\+/, "").replace(/\.git$/, "") ??
       "https://github.com/EricMoin/rolebox";
 
     const cliName = "rolebox";

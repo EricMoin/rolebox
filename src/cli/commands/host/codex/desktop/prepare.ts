@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { defineCommand } from "citty";
 import { DesktopLauncherError, parseCodexDesktopLauncherConfig, prepareCodexDesktopLauncher } from "../../../../../platform/adapters/codex/desktop/launcher.ts";
+import { writeStdoutLine } from "../../../../support/output.ts";
 
 export default defineCommand({
   meta: { name: "prepare", description: "Prepare an experimental desktop-owned shared Codex launcher (Unix)" },
@@ -13,6 +14,6 @@ export default defineCommand({
     try { config = parseCodexDesktopLauncherConfig(JSON.parse(readFileSync(args.config, "utf8"))); }
     catch { throw new DesktopLauncherError("invalid_config"); }
     prepareCodexDesktopLauncher(config, args.output);
-    process.stdout.write("Desktop launcher prepared. Activate it through the desktop launch environment.\n");
+    writeStdoutLine("Desktop launcher prepared. Activate it through the desktop launch environment.");
   },
 });

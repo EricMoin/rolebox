@@ -3,6 +3,7 @@ import { inspect } from "node:util";
 import {
   escapeErrorForDisplay,
   escapeForDisplay,
+  escapeMultilineForDisplay,
   formatUrlForDisplay,
   redactUrlForDisplay,
   sanitizeErrorForDisplay,
@@ -65,6 +66,122 @@ describe("escapeForDisplay", () => {
       expect(sanitizeTextForDisplay(value)).toBe(value);
       expect(redactCredentialsInText(value)).toBe(value);
     }
+  });
+
+  it("preserves surrounding text when redacting composite scheme-less credentials", () => {
+    const cases: Array<[string, string]> = [
+      [
+        'task_duration_ms{source="EXAMPLE_USER:EXAMPLE_SECRET@example.com/hist"}',
+        'task_duration_ms{source="***@example.com/hist"}',
+      ],
+      [
+        "metric{endpoint=EXAMPLE_USER:EXAMPLE_SECRET@example.com}",
+        "metric{endpoint=***@example.com}",
+      ],
+    ];
+    for (const [input, expected] of cases) {
+      for (const [name, helper] of [
+        ["escapeForDisplay", escapeForDisplay],
+        ["sanitizeTextForDisplay", sanitizeTextForDisplay],
+        ["redactCredentialsInText", redactCredentialsInText],
+      ] as const) {
+        const output = helper(input);
+        expect(output, `${name} ${input}`).toBe(expected);
+        expect(output, `${name} ${input}`).not.toContain("EXAMPLE_USER");
+        expect(output, `${name} ${input}`).not.toContain("EXAMPLE_SECRET");
+      }
+      const parsed = JSON.parse(stringifyJsonForDisplay({ value: input })) as { value: string };
+      expect(parsed.value, input).toBe(expected);
+      expect(parsed.value, input).not.toContain("EXAMPLE_USER");
+      expect(parsed.value, input).not.toContain("EXAMPLE_SECRET");
+    }
+  });
+
+  it("redacts the whole scheme-less userinfo for Unicode and URL-punctuation usernames", () => {
+    const cases: Array<{ input: string; expected: string; leaks: string[] }> = [
+      { input: "用户名:密码@host/unicode", expected: "***@host/unicode", leaks: ["用户名", "密码"] },
+      { input: "user~name:secret@host/tilde", expected: "***@host/tilde", leaks: ["user~name", "secret"] },
+      { input: "user!name:secret@host/bang", expected: "***@host/bang", leaks: ["user!name", "secret"] },
+    ];
+    const helpers = [
+      ["escapeForDisplay", escapeForDisplay],
+      ["sanitizeTextForDisplay", sanitizeTextForDisplay],
+      ["redactCredentialsInText", redactCredentialsInText],
+    ] as const;
+
+    for (const { input, expected, leaks } of cases) {
+      for (const [name, helper] of helpers) {
+        const output = helper(input);
+        expect(output, `${name} ${input}`).toBe(expected);
+        for (const leak of leaks) expect(output, `${name} ${input}`).not.toContain(leak);
+      }
+
+      for (const [composite, compositeExpected] of [
+        [`task_duration_ms{source="${input}"}`, `task_duration_ms{source="${expected}"}`],
+        [`metric{endpoint=${input}}`, `metric{endpoint=${expected}}`],
+      ] as const) {
+        for (const [name, helper] of helpers) {
+          const output = helper(composite);
+          expect(output, `${name} ${composite}`).toBe(compositeExpected);
+          for (const leak of leaks) expect(output, `${name} ${composite}`).not.toContain(leak);
+        }
+      }
+
+      const rawJson = stringifyJsonForDisplay({ [input]: input, normal: "ok" });
+      for (const leak of leaks) expect(rawJson, input).not.toContain(leak);
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      expect(parsed, input).toEqual({ [expected]: expected, normal: "ok" });
+    }
+
+    const ordinarySpecs = [
+      "my-registry:my-role@2.0.0",
+      'my-registry:my-role@2.0.0="spec"',
+    ];
+    for (const spec of ordinarySpecs) {
+      for (const [name, helper] of helpers) {
+        expect(helper(spec), `${name} ${spec}`).toBe(spec);
+      }
+      expect(JSON.parse(stringifyJsonForDisplay({ [spec]: spec })), spec).toEqual({ [spec]: spec });
+    }
+  });
+
+  it("keeps ordinary role-spec field syntax byte-identical while redacting real credentials", () => {
+    for (const text of [
+      'my-registry:my-role@2.0.0="spec"',
+      'my-registry:my-role@latest="v"',
+      'my-registry:my-role@1.2.3-rc.1="pre"',
+    ]) {
+      expect(escapeForDisplay(text), text).toBe(text);
+      expect(sanitizeTextForDisplay(text), text).toBe(text);
+      expect(redactCredentialsInText(text), text).toBe(text);
+    }
+    expect(escapeForDisplay('source="EXAMPLE_USER:EXAMPLE_SECRET@example.com/hist"')).toBe(
+      'source="***@example.com/hist"',
+    );
+    expect(escapeForDisplay('endpoint="https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/x"')).toBe(
+      'endpoint="https://***@example.com/x"',
+    );
+  });
+});
+
+describe("escapeMultilineForDisplay", () => {
+  it("keeps newline structure and escapes/redacts every line", () => {
+    const output = escapeMultilineForDisplay(
+      "line1\u001b[31m\nline2 https://user:EXAMPLE_SECRET@example.com/x\r\t\nline3\u2028",
+    );
+    const lines = output.split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toBe("line1\\x1B[31m");
+    expect(lines[1]).toBe("line2 https://***@example.com/x\\x0D\\x09");
+    expect(lines[2]).toBe("line3\\x2028");
+    expect(output).not.toContain("EXAMPLE_SECRET");
+    expect(RAW_CONTROL_RE.test(output)).toBe(false);
+  });
+
+  it("coerces non-string values like escapeForDisplay", () => {
+    expect(escapeMultilineForDisplay(42)).toBe("42");
+    expect(escapeMultilineForDisplay(null)).toBe("null");
+    expect(escapeMultilineForDisplay("")).toBe("");
   });
 });
 
@@ -150,6 +267,24 @@ describe("redactUrlForDisplay", () => {
         expect(output, input).not.toContain("EXAMPLE_USER");
         expect(output, input).not.toContain("EXAMPLE_SECRET");
         expect(output, input).toContain(expected);
+      }
+    }
+  });
+
+  it("redacts scheme-less Unicode and URL-punctuation usernames through the URL helpers", () => {
+    const cases: Array<{ input: string; expected: string; leaks: string[] }> = [
+      { input: "用户名:密码@host/unicode", expected: "***@host/unicode", leaks: ["用户名", "密码"] },
+      { input: "user~name:secret@host/tilde", expected: "***@host/tilde", leaks: ["user~name", "secret"] },
+      { input: "user!name:secret@host/bang", expected: "***@host/bang", leaks: ["user!name", "secret"] },
+    ];
+    for (const { input, expected, leaks } of cases) {
+      for (const [name, output] of [
+        ["redactUrlForDisplay", redactUrlForDisplay(input)],
+        ["formatUrlForDisplay", formatUrlForDisplay(input)],
+        ["escapeForDisplay", escapeForDisplay(input)],
+      ] as const) {
+        expect(output, `${name} ${input}`).toBe(expected);
+        for (const leak of leaks) expect(output, `${name} ${input}`).not.toContain(leak);
       }
     }
   });
@@ -406,6 +541,51 @@ describe("sanitizeTextForDisplay", () => {
     expect(output).toContain("***@example.com");
     expect(output).not.toContain("u:p@");
   });
+
+  it("redacts bare userinfo whose password is the mask characters without leaking the username", () => {
+    const helpers = {
+      escapeForDisplay,
+      sanitizeTextForDisplay,
+      redactCredentialsInText,
+    };
+    const cases: ReadonlyArray<readonly [string, string, string]> = [
+      ["user:***@host/path", "***@host/path", "user"],
+      ["endpoint:***@example.com", "***@example.com", "endpoint"],
+    ];
+    for (const [input, expected, username] of cases) {
+      for (const [name, helper] of Object.entries(helpers)) {
+        const output = helper(input);
+        expect(output, `${name} ${input}`).toBe(expected);
+        expect(output, `${name} ${input}`).not.toContain(username);
+      }
+      const parsedValue = JSON.parse(stringifyJsonForDisplay({ value: input })) as { value: string };
+      expect(parsedValue.value, input).toBe(expected);
+      expect(parsedValue.value, input).not.toContain(username);
+      const parsedKey = JSON.parse(stringifyJsonForDisplay({ [input]: "kept" })) as Record<string, unknown>;
+      expect(Object.keys(parsedKey), input).toEqual([expected]);
+      expect(Object.keys(parsedKey).join(" "), input).not.toContain(username);
+    }
+  });
+
+  it("is idempotent for already-masked labels and JSON", () => {
+    for (const masked of [
+      "***@example.com",
+      "https://***@example.com/x",
+      'source="***@example.com/hist"',
+      '{"key":"***@example.com"}',
+    ]) {
+      expect(sanitizeTextForDisplay(masked), masked).toBe(masked);
+      const once = sanitizeTextForDisplay(masked);
+      expect(sanitizeTextForDisplay(once), masked).toBe(once);
+    }
+
+    const json = stringifyJsonForDisplay({
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/key": "credential",
+      endpoint: "https://user:SECRET@example.com/x",
+      normal: "ok",
+    });
+    expect(stringifyJsonForDisplay(JSON.parse(json))).toBe(json);
+  });
 });
 
 describe("sanitizeErrorForDisplay", () => {
@@ -504,6 +684,157 @@ describe("JSON display helpers", () => {
     }));
     expect(parsed.value).not.toContain("EXAMPLE_USER");
     expect(parsed.value).toContain("***@example.com/a");
+  });
+
+  it("redacts credential-shaped object keys at every depth and leaves ordinary keys unchanged", () => {
+    const input = {
+      normal: "ok",
+      "user@example.com": "email-key",
+      "my-registry:my-role@2.0.0": "spec-key",
+      "https://example.com/plain": "plain-url",
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/top": "top",
+      "https://ONLY_USER@example.com/username": "username",
+      "https://:ONLY_PASSWORD@example.com/password": "password",
+      nested: {
+        "EXAMPLE_USER:EXAMPLE_SECRET@example.com/bare": "bare",
+        "3:4": "ratio",
+      },
+      list: [
+        { "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/in-array": "array" },
+      ],
+    };
+
+    const output = stringifyJsonForDisplay(input);
+    expect(output).not.toContain("EXAMPLE_USER");
+    expect(output).not.toContain("EXAMPLE_SECRET");
+    expect(output).not.toContain("ONLY_USER");
+    expect(output).not.toContain("ONLY_PASSWORD");
+    const parsed = JSON.parse(output) as Record<string, unknown>;
+    expect(Object.keys(parsed).sort()).toEqual([
+      "https://***@example.com/password",
+      "https://***@example.com/top",
+      "https://***@example.com/username",
+      "https://example.com/plain",
+      "list",
+      "my-registry:my-role@2.0.0",
+      "nested",
+      "normal",
+      "user@example.com",
+    ].sort());
+    expect(parsed.normal).toBe("ok");
+    expect(parsed["user@example.com"]).toBe("email-key");
+    expect(parsed["my-registry:my-role@2.0.0"]).toBe("spec-key");
+    expect(parsed["https://example.com/plain"]).toBe("plain-url");
+    expect(parsed["https://***@example.com/top"]).toBe("top");
+    expect(parsed["https://***@example.com/username"]).toBe("username");
+    expect(parsed["https://***@example.com/password"]).toBe("password");
+
+    const nested = parsed.nested as Record<string, unknown>;
+    expect(nested["***@example.com/bare"]).toBe("bare");
+    expect(nested["3:4"]).toBe("ratio");
+    const list = parsed.list as Array<Record<string, unknown>>;
+    expect(list[0]!["https://***@example.com/in-array"]).toBe("array");
+    expect(output).toBe(stringifyJsonForDisplay(input));
+  });
+
+  it("resolves colliding credential-shaped keys deterministically without dropping entries", () => {
+    const input = {
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/shared": "credential-a",
+      "https://OTHER_USER:OTHER_SECRET@example.com/shared": "credential-b",
+      "https://***@example.com/shared": "literal",
+      normal: "untouched",
+    };
+
+    const output = stringifyJsonForDisplay(input);
+    expect(output).not.toContain("EXAMPLE_USER");
+    expect(output).not.toContain("EXAMPLE_SECRET");
+    expect(output).not.toContain("OTHER_USER");
+    expect(output).not.toContain("OTHER_SECRET");
+    expect(output).toBe(stringifyJsonForDisplay(input));
+
+    const parsed = JSON.parse(output) as Record<string, unknown>;
+    expect(Object.entries(parsed)).toHaveLength(4);
+    const keyByValue = new Map<unknown, string>(
+      Object.entries(parsed).map(([key, value]) => [value, key]),
+    );
+    expect(keyByValue.size).toBe(4);
+    // An ordinary key that happens to equal the redacted spelling stays intact.
+    expect(parsed["https://***@example.com/shared"]).toBe("literal");
+    expect(parsed.normal).toBe("untouched");
+    const keyA = keyByValue.get("credential-a");
+    const keyB = keyByValue.get("credential-b");
+    expect(keyA).toBeDefined();
+    expect(keyB).toBeDefined();
+    expect(keyA).not.toBe(keyB);
+    expect(keyA).not.toBe("https://***@example.com/shared");
+    expect(keyB).not.toBe("https://***@example.com/shared");
+    expect(keyA).toContain("***@example.com/shared");
+    expect(keyB).toContain("***@example.com/shared");
+    for (const key of Object.keys(parsed)) {
+      expect(key).not.toContain("EXAMPLE_USER");
+      expect(key).not.toContain("EXAMPLE_SECRET");
+      expect(key).not.toContain("OTHER_USER");
+      expect(key).not.toContain("OTHER_SECRET");
+    }
+  });
+
+  it("preserves JSON.stringify semantics for dates, arrays, omitted values, toJSON, cycles and BigInt", () => {
+    const parsed = JSON.parse(stringifyJsonForDisplay({
+      date: new Date("2025-01-01T00:00:00.000Z"),
+      array: [1, undefined, "x"],
+      skipped: undefined,
+      custom: {
+        toJSON: () => ({ "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/custom": "v" }),
+      },
+    })) as Record<string, unknown>;
+    expect(parsed).toEqual({
+      date: "2025-01-01T00:00:00.000Z",
+      array: [1, null, "x"],
+      custom: { "https://***@example.com/custom": "v" },
+    });
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(() => stringifyJsonForDisplay(cyclic)).toThrow(/circular/i);
+    expect(() => stringifyJsonForDisplay({ big: 1n })).toThrow(/BigInt/i);
+  });
+
+  it("preserves surrounding key text when a scheme-less credential is embedded in a key", () => {
+    const rawKey = 'task_duration_ms{source="EXAMPLE_USER:EXAMPLE_SECRET@example.com/hist"}';
+    const output = stringifyJsonForDisplay({ [rawKey]: 1 });
+    expect(output).not.toContain("EXAMPLE_USER");
+    expect(output).not.toContain("EXAMPLE_SECRET");
+    const parsed = JSON.parse(output) as Record<string, unknown>;
+    expect(Object.keys(parsed)).toEqual(['task_duration_ms{source="***@example.com/hist"}']);
+    expect(parsed['task_duration_ms{source="***@example.com/hist"}']).toBe(1);
+  });
+
+  it("matches JSON.stringify for boxed primitives and still redacts wrapped strings", () => {
+    const boxed = {
+      falseFlag: new Boolean(false),
+      trueFlag: new Boolean(true),
+      zero: new Number(0),
+      text: new String("text"),
+      nested: [new Boolean(false), new Number(0), new String("x")],
+    };
+    const parsed = JSON.parse(stringifyJsonForDisplay(boxed)) as Record<string, unknown>;
+    expect(parsed.falseFlag).toBe(false);
+    expect(parsed.trueFlag).toBe(true);
+    expect(parsed.zero).toBe(0);
+    expect(parsed.text).toBe("text");
+    expect(parsed.nested).toEqual([false, 0, "x"]);
+    expect(parsed).toEqual(JSON.parse(JSON.stringify(boxed)));
+
+    const wrapped = stringifyJsonForDisplay({
+      secret: new String("https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/wrapped"),
+    });
+    expect(wrapped).not.toContain("EXAMPLE_USER");
+    expect(wrapped).not.toContain("EXAMPLE_SECRET");
+    expect((JSON.parse(wrapped) as { secret: string }).secret).toBe(
+      "https://***@example.com/wrapped",
+    );
+
+    expect(() => stringifyJsonForDisplay({ big: Object(1n) })).toThrow(/BigInt/i);
   });
 });
 

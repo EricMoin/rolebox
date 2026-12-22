@@ -177,6 +177,27 @@ describe("NO_COLOR / TERM=dumb ANSI suppression", () => {
     expect(joined).not.toContain("\r");
     expect(joined).toContain("→");
   });
+
+  it("treats NO_COLOR=0 as an opt-out but still redraws in place", () => {
+    const { chunks, progress } = makeHarness(true, { NO_COLOR: "0" });
+    progress.phaseStart("downloading", "acme/architect@2.0.0");
+    progress.update({ received: 512, total: 1024 });
+    const joined = chunks.join("");
+    expect(joined).not.toContain("\x1b");
+    expect(chunks[chunks.length - 1]!.startsWith("\r")).toBe(true);
+    expect(joined).toContain("[");
+  });
+
+  it("degrades to plain lines when CI is set even on a TTY", () => {
+    const { chunks, progress, advance } = makeHarness(true, { CI: "1" });
+    progress.phaseStart("downloading", "acme/architect@2.0.0");
+    advance(2100);
+    progress.update({ received: 1024, total: 2048 });
+    const joined = chunks.join("");
+    expect(joined).not.toContain("\x1b");
+    expect(joined).not.toContain("\r");
+    expect(joined).toContain("→");
+  });
 });
 
 // ── Quiet mode ───────────────────────────────────────────────

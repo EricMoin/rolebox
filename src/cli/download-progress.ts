@@ -2,6 +2,8 @@ import { bar, SYM_ARROW, SYM_OK, SYM_FAIL } from "./format.ts";
 import { formatDuration } from "../utils/display-helpers.ts";
 import { formatBytes as formatBytesText } from "../utils/text-format.ts";
 import { escapeForDisplay } from "./display-safety.ts";
+import { ansiPalette, type AnsiPalette } from "./support/color.ts";
+import { isCiEnvironment, isColorSupported, isDumbTerminal, isTTY as streamIsTTY } from "./support/terminal.ts";
 
 /**
  * Self-contained progress reporting for the role download/install pipeline.
@@ -111,6 +113,7 @@ export class DownloadProgress {
 
   private readonly degraded: boolean;
   private readonly useColor: boolean;
+  private readonly styles: AnsiPalette;
 
   private startMs: number;
   private downloadStartMs = -1;
@@ -125,20 +128,19 @@ export class DownloadProgress {
   constructor(opts: DownloadProgressOptions = {}) {
     this.write = opts.write ?? ((chunk) => process.stdout.write(chunk));
     this.now = opts.now ?? Date.now;
-    this.isTTY = opts.isTTY ?? process.stdout.isTTY ?? false;
+    this.isTTY = opts.isTTY ?? streamIsTTY(process.stdout);
     this.env = opts.env ?? (process.env as Record<string, string | undefined>);
     this.noProgress = opts.noProgress ?? false;
     this.quiet = opts.quiet ?? false;
     this.verbose = opts.verbose ?? false;
 
-    const isCI = Boolean(this.env["CI"]);
-    const term = this.env["TERM"];
-    const noColor = Boolean(this.env["NO_COLOR"]);
+    const isCI = isCiEnvironment(this.env);
     // Degraded = non-interactive: plain line-based logging, no bars/spinners,
     // no `\r`-overwriting, no ANSI. Covers !isTTY, CI, TERM=dumb, noProgress.
-    this.degraded = !this.isTTY || isCI || term === "dumb" || this.noProgress;
+    this.degraded = !this.isTTY || isCI || isDumbTerminal(this.env) || this.noProgress;
     // Color is additionally suppressed by NO_COLOR even in interactive mode.
-    this.useColor = !this.degraded && !noColor;
+    this.useColor = !this.degraded && isColorSupported({ isTTY: this.isTTY }, this.env);
+    this.styles = ansiPalette(this.useColor);
     this.startMs = this.now();
   }
 
@@ -162,7 +164,7 @@ export class DownloadProgress {
     this.endProgressLine();
     this.progressPhase = null;
     this.progressDetail = "";
-    const mark = this.useColor ? SYM_OK : "✓";
+    const mark = this.styles.green(SYM_OK);
     let line = this.phaseLine(phase, escapeForDisplay(detail));
     line += `  ${mark}`;
     if (this.verbose) {
@@ -183,7 +185,7 @@ export class DownloadProgress {
     this.endProgressLine();
     this.progressPhase = null;
     this.progressDetail = "";
-    const mark = this.useColor ? SYM_FAIL : "✗";
+    const mark = this.styles.red(SYM_FAIL);
     const safeAsset = escapeForDisplay(failure.asset);
     const safeReason = escapeForDisplay(failure.reason);
     const isFinal = failure.attempt >= failure.maxAttempts;
@@ -288,7 +290,7 @@ export class DownloadProgress {
   }
 
   private arrow(): string {
-    return this.useColor ? SYM_ARROW : "→";
+    return this.styles.dim(SYM_ARROW);
   }
 
   private writeLine(s: string): void {

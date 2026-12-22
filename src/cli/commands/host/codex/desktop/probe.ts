@@ -4,6 +4,8 @@ import { defineCommand } from "citty";
 import { codexRecord } from "../../../../../platform/adapters/codex/app-server/app-server.ts";
 import { DEFAULT_DESKTOP_BRIDGE_RESPONSE_BYTES, probeCodexDesktopBridge, type CodexDesktopBinding } from "../../../../../platform/adapters/codex/desktop/bridge.ts";
 import { CodexParentNotifications } from "../../../../../platform/adapters/codex/graph/parent-notifications.ts";
+import { stringifyJsonForDisplay } from "../../../../display-safety.ts";
+import { writeStdoutRaw } from "../../../../support/output.ts";
 
 export function readCodexDesktopBinding(path: string): CodexDesktopBinding {
   try {
@@ -39,12 +41,12 @@ export default defineCommand({
         maxResponseBytes: Number(args["max-response-bytes"]), signal: abort.signal });
       const report = { bridge, parentNotificationAvailableAfter: (await parent.inspect(threadId)).available,
         hostConfigurationChanged: false };
-      const text = `${JSON.stringify(report, null, 2)}\n`;
+      const text = `${stringifyJsonForDisplay(report, 2)}\n`;
       if (args.report) {
         mkdirSync(dirname(args.report), { recursive: true });
         writeFileSync(args.report, text, { mode: 0o600 }); chmodSync(args.report, 0o600);
       }
-      process.stdout.write(text);
+      writeStdoutRaw(text);
       if (bridge.status !== "ready") process.exitCode = 2;
     } finally {
       process.removeListener("SIGINT", cancel); process.removeListener("SIGTERM", cancel); parent.close();

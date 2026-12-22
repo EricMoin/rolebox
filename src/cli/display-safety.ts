@@ -57,17 +57,22 @@ const HOSTISH_TOKEN_RE =
 /**
  * A scheme-less `user:password@host` fragment, e.g. a parser snippet that
  * windowed a long line around the failure or a role spec split into fields.
- * Complete URLs are handled before this pass.
+ * Complete URLs are handled before this pass. The username class accepts
+ * Unicode and URL userinfo punctuation (`~`, `!`, …) while stopping at
+ * whitespace and composite-key punctuation (`{`, `"`, `=`, …) so an embedded
+ * credential keeps its surrounding metric or field prefix intact.
  */
-const BARE_CREDENTIAL_USERINFO_RE = /([^\s/@:?#]*):([^\s/@?#]+)@/g;
+const BARE_CREDENTIAL_USERINFO_RE =
+  /([^\s/@:?#"'`{}\[\](),;<>|=]*):([^\s/@?#]+)@/g;
 
 /**
  * `registry:role@version` is the ordinary role spec shape, not userinfo. Only
  * a version-looking suffix is exempted, so a scheme-less `user:pass@host`
- * fragment is still redacted.
+ * fragment is still redacted. The version may be followed by field syntax such
+ * as `="value"`, not just the end of the token.
  */
 const VERSION_LIKE_SUFFIX_RE =
-  /^(?:v?\d+(?:\.\d+){0,3}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?|latest)$/i;
+  /^(?:v?\d+(?:\.\d+){0,3}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?|latest)(?=$|[\s"'`=,;!?)\]}<>])/i;
 
 const URL_SCHEME_IN_TEXT_RE = /[A-Za-z][A-Za-z0-9+.-]*:[\\/]{1,}/;
 
@@ -228,7 +233,7 @@ function skipBareCredentialMatch(text: string, start: number, end: number): bool
   return VERSION_LIKE_SUFFIX_RE.test(suffix);
 }
 
-const BARE_USERNAME_WORD_RE = /^[A-Za-z0-9._%+-]+$/;
+const BARE_USERNAME_WORD_RE = /^[^\s/@:?#"'`{}\[\](),;<>|=]+$/;
 const LEADING_DISPLAY_PUNCTUATION_RE = /^["'`([{<]+/;
 
 /**
@@ -238,6 +243,10 @@ const LEADING_DISPLAY_PUNCTUATION_RE = /^["'`([{<]+/;
  * line boundary; the whole username is replaced instead of leaking its prefix.
  */
 function extendBareCredentialStart(text: string, start: number, floor: number): number {
+  // Only a standalone username word can be extended across spaces. A
+  // credential embedded after composite punctuation (`source="user:pass@…`)
+  // must keep that prefix byte-identical.
+  if (start > floor && !isWhitespace(text[start - 1])) return start;
   let extended = start;
   let wordStart = start;
   while (wordStart > floor && !isWhitespace(text[wordStart - 1])) wordStart--;
@@ -256,10 +265,24 @@ function extendBareCredentialStart(text: string, start: number, floor: number): 
     let previous = text.slice(previousStart, separator + 1);
     const leadingPunctuation = previous.match(LEADING_DISPLAY_PUNCTUATION_RE)?.[0] ?? "";
     previous = previous.slice(leadingPunctuation.length);
-    if (!BARE_USERNAME_WORD_RE.test(previous) || !/[A-Za-z0-9]/.test(previous)) return extended;
+    if (!BARE_USERNAME_WORD_RE.test(previous) || !/[\p{L}\p{N}]/u.test(previous)) return extended;
     extended = previousStart + leadingPunctuation.length;
     wordStart = previousStart;
   }
+}
+
+/**
+ * Whether a bare-credential match is already the `***@` mask produced by an
+ * earlier sanitization. A JSON delimiter (`"key":"***@host"`) can otherwise
+ * look like a new `username:password@` credential, so re-sanitizing already-
+ * safe JSON output would corrupt it. A non-empty username before the mask is
+ * still userinfo (`user:***@host`, `endpoint:***@example.com`) and must be
+ * redacted so the credential prefix cannot leak.
+ */
+function isAlreadyRedactedBareCredential(username: string, password: string): boolean {
+  if (username !== "") return false;
+  const masked = password.replace(/^["'`([{<]+/, "");
+  return masked === "***";
 }
 
 /** Redact scheme-less credential fragments left after URL prefix handling. */
@@ -271,7 +294,11 @@ function redactBareCredentials(text: string): string {
   while ((match = BARE_CREDENTIAL_USERINFO_RE.exec(text)) !== null) {
     const end = match.index + match[0].length;
     if (skipBareCredentialMatch(text, match.index, end)) continue;
-    const start = Math.max(cursor, extendBareCredentialStart(text, match.index, cursor));
+    if (isAlreadyRedactedBareCredential(match[1] ?? "", match[2] ?? "")) continue;
+    const credentialStart = match[1] === ""
+      ? match.index
+      : extendBareCredentialStart(text, match.index, cursor);
+    const start = Math.max(cursor, credentialStart);
     result += `${text.slice(cursor, start)}***@`;
     cursor = end;
   }
@@ -294,6 +321,18 @@ function redactCredentialPatterns(text: string): string {
  */
 export function escapeForDisplay(value: unknown): string {
   return redactCredentialPatterns(escapeControlCharacters(String(value)));
+}
+
+/**
+ * Escape each line of a multi-line text value while preserving the line
+ * structure itself as output structure (newlines are not emitted from the
+ * untrusted value's other control characters).
+ */
+export function escapeMultilineForDisplay(value: unknown): string {
+  return String(value)
+    .split("\n")
+    .map((line) => escapeForDisplay(line))
+    .join("\n");
 }
 
 /**
@@ -343,18 +382,98 @@ export function redactCredentialsInText(value: unknown): string {
   return redactCredentialPatterns(String(value));
 }
 
+const JSON_CIRCULAR_ERROR = "Converting circular structure to JSON";
+
 /**
- * `JSON.stringify` for CLI output: every string value is passed through
- * {@link redactCredentialsInText}, while controls/quotes stay JSON-encoded by
- * the serializer itself so the document is valid and fields keep their value
- * semantics. URL-specific fields should still be normalized with
- * {@link redactUrlForDisplay} before stringify so malformed URLs also get the
- * URL-shape fallback.
+ * Resolve a value's `toJSON` hook the way `JSON.stringify` does (objects,
+ * functions and BigInt), so the key-rewriting prepass keeps serialization
+ * semantics for Dates and custom `toJSON` implementations.
+ */
+function resolveJsonToJson(value: unknown, key: string): unknown {
+  let toJSON: unknown;
+  if ((typeof value === "object" && value !== null) || typeof value === "function") {
+    toJSON = (value as { readonly toJSON?: unknown }).toJSON;
+  } else if (typeof value === "bigint") {
+    toJSON = (BigInt.prototype as { toJSON?: unknown }).toJSON;
+  } else {
+    return value;
+  }
+  if (typeof toJSON !== "function") return value;
+  return (toJSON as (this: unknown, key: string) => unknown).call(value, key);
+}
+
+/**
+ * Copy a JSON-bound value, rewriting object keys through
+ * {@link redactCredentialsInText}. `JSON.stringify` cannot rename keys and its
+ * replacer only sees values, so this prepass mirrors its traversal:
+ * `toJSON`/boxed primitives keep their semantics, cycles throw like the
+ * serializer, and redacted-key collisions receive deterministic suffixes
+ * instead of silently dropping an entry. Ordinary keys stay byte-identical.
+ */
+function redactJsonObjectKeys(value: unknown, key: string, ancestors: WeakSet<object>): unknown {
+  const prepared = resolveJsonToJson(value, key);
+  if (typeof prepared !== "object" || prepared === null) return prepared;
+
+  if (prepared instanceof Number) return prepared.valueOf();
+  if (prepared instanceof String) return prepared.valueOf();
+  if (prepared instanceof Boolean) return prepared.valueOf();
+  if (prepared instanceof BigInt) {
+    throw new TypeError("Do not know how to serialize a BigInt");
+  }
+
+  if (ancestors.has(prepared)) throw new TypeError(JSON_CIRCULAR_ERROR);
+  ancestors.add(prepared);
+  try {
+    if (Array.isArray(prepared)) {
+      const result = new Array<unknown>(prepared.length);
+      for (let index = 0; index < prepared.length; index++) {
+        result[index] = redactJsonObjectKeys(prepared[index], String(index), ancestors);
+      }
+      return result;
+    }
+
+    const rawKeys = Object.keys(prepared);
+    const redactedKeys = rawKeys.map((rawKey) => redactCredentialsInText(rawKey));
+    const usedKeys = new Set<string>();
+    for (let index = 0; index < rawKeys.length; index++) {
+      if (redactedKeys[index] === rawKeys[index]) usedKeys.add(rawKeys[index]!);
+    }
+    const result = Object.create(null) as Record<string, unknown>;
+    for (let index = 0; index < rawKeys.length; index++) {
+      const rawKey = rawKeys[index]!;
+      const preferred = redactedKeys[index]!;
+      let outputKey = preferred;
+      if (preferred !== rawKey) {
+        for (let suffix = 2; usedKeys.has(outputKey); suffix++) {
+          outputKey = `${preferred}_${suffix}`;
+        }
+        usedKeys.add(outputKey);
+      }
+      result[outputKey] = redactJsonObjectKeys(
+        (prepared as Record<string, unknown>)[rawKey],
+        rawKey,
+        ancestors,
+      );
+    }
+    return result;
+  } finally {
+    ancestors.delete(prepared);
+  }
+}
+
+/**
+ * `JSON.stringify` for CLI output: credential-shaped text in every string value
+ * and object key is passed through {@link redactCredentialsInText}, while
+ * controls/quotes stay JSON-encoded by the serializer itself so the document is
+ * valid and fields keep their value semantics. Redacted key collisions keep
+ * each entry under a deterministic suffixed key rather than overwriting one.
+ * URL-specific fields should still be normalized with {@link redactUrlForDisplay}
+ * before stringify so malformed URLs also get the URL-shape fallback.
  */
 export function stringifyJsonForDisplay(value: unknown, space: number | string = 2): string {
   return (
     JSON.stringify(
-      value,
+      redactJsonObjectKeys(value, "", new WeakSet<object>()),
       (_key, item) => (typeof item === "string" ? redactCredentialsInText(item) : item),
       space,
     ) ?? "null"
@@ -377,13 +496,13 @@ const MAX_ERROR_CAUSE_DEPTH = 8;
 /**
  * A display-safe copy of a thrown value, for use as an error `cause`.
  *
- * citty's top-level handler prints the whole error object with
- * `console.error(error)`, which makes Node inspect every cause in the chain.
- * Keeping the original error as `cause` would therefore re-print the raw URL,
- * path or control characters that the outer message just sanitized. The copy
- * keeps the escaped/redacted message (diagnostic reason), preserves the error
- * name, and rebuilds the cause chain recursively, but carries over no raw
- * properties. Stacks are new and contain only the sanitized message.
+ * Node's inspection of an error object (`console.error(error)`) prints the
+ * whole cause chain. Keeping the original error as `cause` would therefore
+ * re-print the raw URL, path or control characters that the outer message just
+ * sanitized. The copy keeps the escaped/redacted message (diagnostic reason),
+ * preserves the error name, and rebuilds the cause chain recursively, but
+ * carries over no raw properties. Stacks are new and contain only the
+ * sanitized message.
  */
 export function sanitizeErrorForDisplay(error: unknown): Error {
   return sanitizedError(error, new WeakSet<object>(), 0);

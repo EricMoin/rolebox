@@ -12,33 +12,41 @@ import {
   progressBar,
   stripAnsi as canonicalStripAnsi,
 } from "../utils/text-format.ts";
+import { currentPalette } from "./support/color.ts";
+import { writeStdoutLine } from "./support/output.ts";
 
 // ── ANSI Colors ──────────────────────────────────────────────────
+//
+// Every style helper applies the shared color policy at call time: ANSI is
+// emitted only when stdout is a TTY and NO_COLOR/CI/TERM=dumb are absent.
+// Callers that own an explicit sink/policy (e.g. DownloadProgress) select a
+// palette through `support/color.ts` instead.
 
-export const bold = (s: string) => `\x1b[1m${s}\x1b[22m`;
-export const dim = (s: string) => `\x1b[2m${s}\x1b[22m`;
-export const red = (s: string) => `\x1b[31m${s}\x1b[39m`;
-export const green = (s: string) => `\x1b[32m${s}\x1b[39m`;
-export const yellow = (s: string) => `\x1b[33m${s}\x1b[39m`;
-export const cyan = (s: string) => `\x1b[36m${s}\x1b[39m`;
-export const magenta = (s: string) => `\x1b[35m${s}\x1b[39m`;
-export const white = (s: string) => `\x1b[37m${s}\x1b[39m`;
+export const bold = (s: string) => currentPalette().bold(s);
+export const dim = (s: string) => currentPalette().dim(s);
+export const red = (s: string) => currentPalette().red(s);
+export const green = (s: string) => currentPalette().green(s);
+export const yellow = (s: string) => currentPalette().yellow(s);
+export const cyan = (s: string) => currentPalette().cyan(s);
+export const magenta = (s: string) => currentPalette().magenta(s);
+export const white = (s: string) => currentPalette().white(s);
 
 // ── TUI Color Primitives ───────────────────────────────────────────
 
-export const gray = (s: string) => `\x1b[38;5;244m${s}\x1b[39m`;
-export const soft = (s: string) => `\x1b[38;5;240m${s}\x1b[39m`;
-export const border = (s: string) => `\x1b[38;5;238m${s}\x1b[39m`;
-export const sub = (s: string) => `\x1b[38;5;236m${s}\x1b[39m`;
-export const bright = (s: string) => `\x1b[97m${s}\x1b[39m`;
+export const gray = (s: string) => currentPalette().gray(s);
+export const soft = (s: string) => currentPalette().soft(s);
+export const border = (s: string) => currentPalette().border(s);
+export const sub = (s: string) => currentPalette().sub(s);
+export const bright = (s: string) => currentPalette().bright(s);
 
 // ── Status Symbols ───────────────────────────────────────────────
 
-export const SYM_OK = green("✓");
-export const SYM_FAIL = red("✗");
-export const SYM_WARN = yellow("⚠");
-export const SYM_ARROW = dim("→");
-export const SYM_BULLET = dim("•");
+// Plain glyphs; callers apply the semantic color through the palette helpers.
+export const SYM_OK = "✓";
+export const SYM_FAIL = "✗";
+export const SYM_WARN = "⚠";
+export const SYM_ARROW = "→";
+export const SYM_BULLET = "•";
 
 // ── Phase Status Icons ────────────────────────────────────────────
 
@@ -51,9 +59,9 @@ export const SYM_CANCELLED = "⊘";
 
 // ── Health Indicators ─────────────────────────────────────────────
 
-export const HLTH_OK = green("●");
-export const HLTH_DEGRADED = yellow("●");
-export const HLTH_ERROR = red("●");
+export const HLTH_OK = "●";
+export const HLTH_DEGRADED = "●";
+export const HLTH_ERROR = "●";
 
 // ── Layout Helpers ───────────────────────────────────────────────
 
@@ -91,15 +99,15 @@ export function bar(current: number, total: number, width = 10): string {
 }
 
 export function printHeader(title: string): void {
-  console.log("");
-  console.log(bold(title));
-  console.log(dim("─".repeat(50)));
+  writeStdoutLine("");
+  writeStdoutLine(bold(title));
+  writeStdoutLine(dim("─".repeat(50)));
 }
 
 export function printField(label: string, value: string, indent = 2): void {
   const prefix = " ".repeat(indent);
   const paddedLabel = (label + ":").padEnd(14);
-  console.log(`${prefix}${dim(paddedLabel)} ${value}`);
+  writeStdoutLine(`${prefix}${dim(paddedLabel)} ${value}`);
 }
 
 // ── Symlink Utilities ────────────────────────────────────────────
