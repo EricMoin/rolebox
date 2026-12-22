@@ -186,24 +186,42 @@ Separate CLI state from runtime role settings:
 | File or directory | Purpose |
 | --- | --- |
 | `<rolebox-config-home>/config.yaml` | Role registry sources, global feature gates and the global `copilot.draft` fallback |
-| `<rolebox-config-home>/rolebox.lock` | CLI-managed installed versions and integrity |
-| `<rolebox-data-home>/roles/<registry>/<role-id>@<version>` | Shared installed role source |
-| `<harness-home>/rolebox/<role-id>` | `rolebox sync` link to that source |
+| `<rolebox-config-home>/rolebox.lock` | CLI-managed role registrations: registry entries with version/integrity and local entries (`source: local`, absolute `sourcePath`) |
+| `<rolebox-data-home>/roles/<registry>/<role-id>@<version>` | Shared installed registry role source |
+| `<rolebox-data-home>/cache/<safe-name>-<digest>/` | Cached registry manifests (`registry.yaml`, `.timestamp`, `.meta.json`) |
+| `<harness-home>/rolebox/<role-id>` | `rolebox sync` link to a registry copy or local `sourcePath` |
 | `<harness-home>/role_config.yaml` | Harness-specific model aliases |
 | `<workspace>/.rolebox/config.json` | Project default role, feature gates and the project `copilot.draft` fallback |
 
-`rolebox registry add|remove|default` rewrites only the `registries` key of
-`config.yaml` and preserves every other top-level key, including the global
-feature gates and the `copilot` block.
+Reading `config.yaml` is side-effect free: `status`, `search`, `registry list`,
+`registry show`, `registry cache list`, `doctor`, `info`, interactive pickers and
+other read-only commands use the built-in default registries in memory when the
+file is absent, without creating the config directory or file (so they work with a
+read-only home). Only mutating operations write `config.yaml`.
+
+`rolebox registry add|update|ref|remove|default` rewrites only the `registries`
+key of `config.yaml` and preserves every other top-level key, including the global
+feature gates and the `copilot` block. Each mutation is a locked
+read-modify-write (the same advisory `<file>.lock` pattern as lock-file
+mutations), so concurrent registry changes do not overwrite each other.
+`registry add`/`update`/`ref` validate the manifest over the network outside the
+lock, then apply the change under the lock against the current file.
+`registry update` changes an existing source's URL/ref/name (`--url`, `--ref`
+with `--clear-ref`, `--name`), `registry ref` sets or clears only the pinned ref
+(`--clear`), `registry refresh` force-refreshes the cached manifest, and
+`registry show` reports source details, cache state and installed roles.
+`registry cache list` inspects cached manifests; `registry cache clear <name>` or
+`registry cache clear --all` removes cache entries (`--dry-run` previews, `--yes`
+confirms; `--json` requires `--yes` unless `--dry-run`).
 
 Persistence guarantees for `config.yaml` and `rolebox.lock`: saves write a
 sibling unique temp file, `fsync`, atomically rename, preserve the existing file
-mode, and keep the previous document as `<file>.bak`. `addToLock` and
-`removeFromLock` serialize their whole read-modify-write across processes via an
-advisory `<file>.lock` (bounded wait and dead-PID/stale-lock breaking). Callers
-that separately load, modify and save (such as direct config edits) are not
-transactionally merged across processes. `loadLock` stays strict and does not
-silently auto-fallback to `.bak`.
+mode, and keep the previous document as `<file>.bak`. `addToLock`,
+`removeFromLock` and the config mutations above serialize their whole
+read-modify-write across processes via an advisory `<file>.lock` (bounded wait
+and dead-PID/stale-lock breaking). Direct callers that separately load, modify
+and save (such as manual file edits) are not transactionally merged across
+processes. `loadLock` stays strict and does not silently auto-fallback to `.bak`.
 
 Rolebox config home: `$ROLEBOX_CONFIG_DIR`, then `$XDG_CONFIG_HOME/rolebox`, then
 `%APPDATA%/rolebox` on Windows or `~/.config/rolebox` on Unix/macOS.
@@ -221,16 +239,72 @@ directory (`ROLEBOX_ROLE_MEMORY_DIR` or `~/.rolebox`), is not treated as a
 project root; the normalized start directory is returned instead. Dispatch
 checkpoints under `.rolebox/state/checkpoints/` have no automatic dispatch
 lifecycle writer today; `rolebox checkpoint list|clean` and monitor snapshots
-operate on programmatically or externally written checkpoint files (see
-[Runtime features](runtime.md#dispatch-checkpoints)).
+operate on programmatically or externally written checkpoint files. `checkpoint
+list` accepts `--task <id>` (`-t`) to filter to one task ID. `checkpoint clean`
+supports `--dry-run` previews (`--all`/`-a` removes every checkpoint file);
+expired-only and `--all` deletion prompt on a TTY and require `--yes` (`-y`) in
+non-TTY runs (see [Runtime features](runtime.md#dispatch-checkpoints)).
 
 Cross-project role memories use `~/.rolebox/memory.db` by default.
 `ROLEBOX_ROLE_MEMORY_DIR` overrides the containing directory. Project memories
 use `.rolebox/memory.db` inside each workspace. See [Memory scopes](roles.md#memory).
 
+Administrative memory commands use `MemoryStore` directly and support `--json`
+on every subcommand: `memory list`, `show`, `search`, `add`, `update`, `import`,
+`delete`, `export`, `clean` and `stats`. `memory add <title> --content <text>`
+defaults to `--scope workspace` (stored with `role_id: "shared"`), category
+`note`, relevance `medium`; non-workspace scopes require `--role-id`, and
+`--role-id` is rejected with `workspace`. Title/content must be non-empty and
+titles are capped at 200 characters. `memory update <id>` changes only supplied
+fields (`--title`, `--content`, `--category`, `--relevance`, `--tags`,
+`--session-id`, `--source-sessions`; empty `--tags ""`/`--session-id ""` clear
+them, source sessions merge, scope/role are immutable) and fails on a missing ID.
+`memory export` defaults to Markdown for project scopes and caps at 1,000 most
+recently updated entries in one deterministic order (`updated_at` descending,
+then ID); `--limit`/`--offset` paginate that same ordering and `--all`
+removes the cap without combining with them; `--scope role`/`both` select other
+scopes, `--format json`/`--json` select JSON, and both emit a JSON array even for
+an empty store (Markdown keeps `No memory entries to export.`); `--output <file>`
+writes the array (with `--json`, a `{ exported, output }` summary is printed
+instead of the human `Exported to ...` line); unknown `--scope` values on
+`list`/`search`/`export` exit `1`. `memory import
+<file|-> [--json]` accepts the exported full-entry JSON array, restores IDs,
+scopes, timestamps (ISO-8601 date-time strings with a timezone; non-UTC offsets
+are normalized to canonical UTC), access metadata
+and provenance through the store, skips an
+existing ID with identical content (ignoring access metadata), treats same-ID
+different content as a failed conflict, reports imported/skipped/failed counts
+(JSON plus `errors`), and exits `1` when any entry fails. `memory delete` prompts on a TTY
+or requires `--yes` (also with `--json`); missing `show`/`update`/`delete` IDs
+exit `1`. `memory clean` previews without `--yes` and reports `{ dryRun, deleted,
+candidates, cutoff, minRelevance }` in JSON.
+
 Synced role paths share their source across harnesses. Editing through one link
 changes that shared role. For a project-specific variant, use the workspace role
 tree. Avoid editing generated agent files or the lock file by hand.
+
+Two role sources are registered in `rolebox.lock`: registry entries (historical
+`role`/`registry`/`version`/`installedAt`/`integrity` shape) and local entries
+created by `rolebox init` (`source: local`, absolute `sourcePath`, optional
+`installedAt`; no registry/version/integrity). The authored source directory is
+authoritative: `sync` creates symlinks to it and never copies/moves it, `config`
+edits it, and `uninstall` removes only the lock entry, deployed symlinks and host
+artifacts — never the source directory. Unmanaged directories containing
+`role.yaml` already present in a runtime-active `rolebox/` tree (a harness target's
+or the current workspace's) are discovered read-only by `list`/`status`/`info` as
+`source: local`, `managed: false` with their `sourcePath`. Discovery, `init`,
+`sync` and `uninstall` never auto-register, move, overwrite or delete them;
+explicit `rolebox config` may rewrite only the selected `role.yaml` in place for a
+workspace-active unmanaged role (from `<workspace>/rolebox/<role>`) or a
+target-located unmanaged role (through its target path) without registering,
+copying or moving anything. Rolebox-generated `sync --relink` backups
+(`<role>.backup-<timestamp>`, optional collision suffix `-<n>`) are excluded from
+unmanaged discovery. There is no CLI command to register an existing directory
+after the fact and no option deletes a local authored source directory.
+`local:<role>` selects a registered local entry first and falls back to a
+registry literally named `local` only when no local registration of that role
+exists; when both copies are registered, the registry copy cannot be singled out
+by `local:<role>`.
 
 ## CLI operations
 
@@ -239,21 +313,64 @@ Rolebox requires Node.js 26.4 or later. Common commands:
 ```sh
 rolebox list
 rolebox search reviewer
+rolebox search reviewer --json
 rolebox install example-registry:reviewer@1.0.0
+rolebox install reviewer --registry example-registry --no-cache
 rolebox sync opencode
 rolebox sync pi
 rolebox sync dsh
 rolebox sync codex
 rolebox sync antigravity
+rolebox sync opencode --json
 rolebox config reviewer
 rolebox status --json
-rolebox info reviewer
+rolebox status --check-updates --no-cache
+rolebox info reviewer --check
+rolebox info reviewer --json --target pi
+rolebox doctor
+rolebox doctor --path ./rolebox/reviewer --json
+rolebox registry show example-registry
+rolebox registry refresh example-registry
+rolebox registry cache list
+rolebox mcp --harness antigravity
 ```
 
-Use only the sync target the user intends. Installation of a registry role stores
+Use only the sync target the user intends. `rolebox mcp` runs the stdio MCP
+server for `codex` (default) or `antigravity` (`--harness` or positional);
+unknown harnesses fail naming the supported list. Installation of a registry role stores
 it in the shared source; sync deploys the role to a harness. `config <role>` is an
 interactive model configuration command, not an arbitrary configuration setter.
 Use `rolebox <command> --help` for flags supported by the installed executable.
+
+`install` refuses to silently pick between sources: a bare role ID published by
+several sources fails with the candidate `source:role@version` specs. Select one
+explicitly with `source:role` or `--registry`/`--source`; `--no-cache` bypasses the
+cached registry manifest (`search`, `update` and `status --check-updates` also
+support `--no-cache`). `@version` is honored by `install`, `info` and `uninstall`
+for registry copies (narrowing to that installed copy and failing on mismatch) and
+rejected by `update`, which always updates to latest. A registered local role uses
+the `local:<role>` selector, has no version, and is reported by `info`/`status`/
+`list` JSON with `source: "local"` (and `managed`); unmanaged discovered copies use
+`managed: false`, `sourcePath` and `location`. `update` skips local entries with a
+clear non-failing report (JSON `status: "skipped"`, `reason: "local"`, optional
+top-level `skippedLocal`). `sync` treats a local source already equal to the target
+role path as an active no-op (`active` in human/JSON output) and links other local
+sources without copying; it refuses mixed-source role-ID conflicts across registry
+and local entries.
+
+`info` resolves the role through the runtime loader/resolvers and reports effective
+skills/functions/subagents/model, configured role fields and resolution issues;
+`--target` chooses the harness catalog (default `opencode`). `--check` exits `1`
+when integrity differs (registry roles), the role directory is missing, or
+effective resolution has errors (invalid YAML/schema, missing skills/functions/
+references/subagents, asset errors); local roles omit `integrityCheck`, and
+unresolved models are warnings because the runtime passes unknown models through.
+A bare role with no lock entry can resolve to a discovered unmanaged local copy
+in an active rolebox location for inspection without writing the lock. `doctor [role]`
+diagnoses all registered roles (registry and local, or one, including
+`local:<role>`, or `--path <role-dir>`) with the same rules plus permissions/tools
+schema and model resolution; it prints actionable human output or `--json` and
+exits non-zero on errors.
 
 `rolebox init` scaffolds role files from the packaged templates (the template
 definition is the only content source, and YAML is serialized safely):
@@ -263,6 +380,21 @@ rolebox init my-role -y
 rolebox init my-role -y -t subagents --subagents "Researcher,Reviewer"
 ```
 
+The interactive wizard prompts for the template and uses the selected template
+(`minimal`, `standard` or `subagents`, including the chosen subagent names) when
+scaffolding. Its default-model prompt lists the models discovered from the
+default (`opencode`) platform model catalog (global and project documents) and
+always offers `Custom...`; custom identifiers are validated with the same rules
+as `rolebox config` (non-empty, at most 500 characters, no control characters),
+rather than a hardcoded stale model list. Passing `--template`/`-t` skips that
+template prompt and uses the given template; `--subagents` pre-fills the
+wizard's subagent names. After scaffolding, `init` registers the authored
+directory as a local lock entry (`source: local`, absolute `sourcePath`). When
+that directory is already inside a runtime-active rolebox directory (a matching
+harness target's `rolebox/` or the workspace `rolebox/`), the role is active and
+`init` prints active guidance instead of the inactive `rolebox sync` hint; sync
+detects source path == target path as an active no-op. A local role created
+outside active trees gets the sync hint.
 `--subagents`/`--subagent` accepts comma-separated names; the flag may be repeated
 and every occurrence is collected in command-line order. It is required for
 `-t subagents` in `--yes` mode and is rejected with other templates in that mode. Names follow role-ID rules (lowercase, whitespace to
@@ -282,12 +414,41 @@ relative names keep their previous semantics (`./<name>` for init,
 `<sync-root>/<role>` for config). Traversal to scaffold outside the current
 directory is not supported; there is no `--dir` escape hatch in this version.
 
-`rolebox memory delete <id>` prompts for interactive confirmation through Node
-`node:readline/promises` on a TTY; non-TTY runs still require `--yes`. No
+Destructive commands share one confirmation contract: interactive mutations
+(`memory delete`, `bench baseline delete`, `bench runs clean`, `checkpoint
+clean`, `logs prune`, `uninstall`, `registry remove`, `registry cache clear`)
+prompt on a TTY unless `--yes` (`-y`) is passed, and a non-TTY mutation requires
+`--yes` or a preview mode. `memory clean` mutates only with `--yes`; without it
+(including on a TTY) it previews candidates without confirmation. Preview mode
+never mutates and needs no confirmation: `--dry-run` exists on `checkpoint clean`,
+`logs prune`, `registry cache clear`, `bench runs clean` and `memory clean`, and
+`memory clean` defaults to preview without `--yes`. `--json` is non-interactive:
+destructive commands supporting `--json` (`memory delete`, `bench baseline
+delete`, `bench runs clean`, `checkpoint clean`, `logs prune`, `uninstall`,
+`registry remove`, `registry cache clear`) require `--yes` unless a preview mode
+was requested; `uninstall --json` also requires an explicit role. Both
+expired-only and `--all` `checkpoint clean` paths use the same TTY guard.
+`memory delete` prompts through Node `node:readline/promises` on a TTY; no
 browser-global `prompt` is used.
 
-`rolebox config` writes only the top-level `model` scalar of each scanned
-`role.yaml` (root and file-based children). Simple block-style model lines are
+All CLI interactive selectors, wizards and confirmations share one TTY gate:
+on non-TTY stdin they fail before drawing prompt UI with one sanitized
+`Error: ...` line and exit status `1` (a missing `--yes`, `--model`, explicit
+role operand or `--dry-run` is named in the message where applicable). No
+interactive prompt output belongs in piped or CI stdin. A missing `memory
+delete`/`memory show`/`memory update` entry exits `1`; `memory import` exits `1`
+when any entry fails validation or conflicts with an existing ID.
+
+`rolebox config` resolves a synced target role through its link, a registered
+local role through its authored `sourcePath` when no target copy exists, a
+workspace-active unmanaged role from `<workspace>/rolebox/<role>`, and a
+target-located unmanaged role through its target path; the interactive picker
+includes target roles plus registered and workspace-local roles.
+`--model`/`-m` selects the non-interactive update path and `--primary-only`/`-p`
+limits that update to the top-level `role.yaml`. These edits
+rewrite only the selected `role.yaml` in place without registering, copying or
+moving the role directory. It writes only the top-level `model` scalar of each
+scanned `role.yaml` (root and file-based children). Simple block-style model lines are
 edited in place preserving the rest of the file and comments; unusual structures
 (flow mappings, quoted keys, multi-line/block scalars) fall back to a YAML dump,
 which may reorder or drop comments. Invalid YAML, non-mapping documents,
@@ -312,21 +473,122 @@ build metadata. `update` also removes the previous installed version directory
 after the new copy and lock entry are in place (the cleanup is best-effort and
 reports a path it could not remove).
 
-When one role ID is installed from several registry sources, `sync` fails before
-changing any target and lists the colliding `registry:role` specs to uninstall;
-one harness target can hold only one directory per role ID. `status` reports each
-lock entry separately with its source, sync state is attributed to the copy its
-link actually points at, `--check-updates` uses per-source latest versions, and
-`targets[].roles[]` includes `registry`/`version`. Interactive info/uninstall
-pickers return composite `registry:role` specs, so selecting one copy never falls
-back to an ambiguous bare role.
+When one role ID is installed from several sources (registry or local), `sync`
+fails before changing any target and lists the colliding `registry:role` /
+`local:role` specs to uninstall; one harness target can hold only one directory per
+role ID. `sync` also validates every lock entry's source and target path before it
+creates the target directory or syncs the built-in skill, so a damaged lock leaves
+no partial target changes. A local source already equal to the target role path is
+an active no-op (`active` is included in JSON only when non-empty). `sync` never
+auto-registers, overwrites or deletes unmanaged local directories in active
+rolebox trees. Dangling role symlinks in a target are cleaned only when their
+stored destination resolves inside rolebox's installed-role store; unrelated dangling
+symlinks and unmanaged local directories are left intact, and valid manual links
+are preserved. With `--relink`, the backup path is recorded before the original
+directory is removed and is reported in a warning and the error if replacing it
+with the symlink fails. `sync --json` prints `{ target, synced, skipped, cleaned,
+relinked, unlinked, placeholderModels, messages }` (plus `active` when local
+sources are already active in the target) and still exits `1` when roles were
+skipped. `status` reports each lock entry separately with its source (plus
+`sourcePath`/`location` for local entries and discovered unmanaged roles with
+`managed: false`), sync state is attributed to the copy its link actually points
+at (local source == target path counts as active/synced), `--check-updates` fetches
+each configured source once concurrently while keeping warning order deterministic
+(`--no-cache` bypasses cached manifests; local entries are not fetched), and
+`targets[].roles[]` includes `source`, `managed` and for registry entries
+`registry`/`version`. Interactive info/uninstall pickers return composite
+`registry:role` or `local:role` specs, so selecting one copy never falls back to an
+ambiguous bare role; `@version` selects an installed registry version and fails
+clearly on mismatch (local roles have no versions). `install` refuses to guess
+when a bare role is published by several sources and lists the candidate
+`source:role@version` specs (use a `source:role` spec or `--registry`/`--source`).
+`search` fetches all selected sources concurrently and prints results/warnings in
+deterministic source order; `search --json` includes each result's candidate
+`sources` and an `ambiguous` flag. `update` fetches each source's manifest once
+per run (including `--no-cache`) and reuses it for every role installed from that
+source; `update --json` reports per-role status and `update` rejects `@version`.
+Installed roles and local role directories can be checked with `rolebox doctor`
+and `rolebox info --check`.
+
+`rolebox uninstall` removes the installed role directory (registry roles only),
+lock entry, sync links across every target, and host-derived artifacts created
+during sync. For a local (`source: local`) role it removes the lock registration,
+deployed symlinks and host artifacts but never the authored source directory;
+unmanaged directories cannot be uninstalled and are never deleted. Per-role
+cleanup removes the managed Codex/Antigravity native agent and manifest entry
+(including workspace-scope agents for the current workspace and a local role's
+source `<workspace>/rolebox/<role>` workspace), role skill links pointing into the
+removed role directory, and (when no role remains) Pi `settings.json` extension
+registration; shared host integration — Codex plugin marketplace/`config.toml`
+block, Antigravity plugin bundle and Pi extension entry — is removed only once no
+installed roles remain. Agents generated in other workspaces are not discoverable
+by the CLI and remain until that workspace's runtime prunes them. Other roles'
+files/links, built-in `rolebox-config` skill links, Pi `packages` registrations,
+locally edited generated agent files (preserved with a warning; the Antigravity
+bundle stays in place) and unrelated user content are untouched. Cleanup is
+best-effort and idempotent; failures warn without aborting the uninstall. Local
+`uninstall --json` adds `source: "local"`, `sourcePath` and
+`sourcePreserved: true` (registry JSON is unchanged).
 
 CLI terminal output escapes control characters from manifests, lock entries,
-config values and errors (`\xNN`), and every URL display — human output, warnings,
-errors, progress lines and `--json` (`status` registries, `registry list`) —
-redacts URL userinfo to `***@`, including malformed/unparseable URL values and
-URL-shaped role specs in error messages. JSON otherwise keeps field values except
-that embedded URL userinfo is still redacted.
+config values, errors, memory entries, monitor task/agent/graph state, checkpoint
+tables, benchmark output and log views (`\xNN`), and every URL display — human output, warnings,
+errors, progress lines and JSON/NDJSON output (`status` registries,
+`registry list`, memory export/import and memory JSON, monitor JSON, bench JSON
+and logs JSON) — redacts URL userinfo to `***@`, including malformed/unparseable
+URL values and URL-shaped role specs in error messages. JSON uses the redacting serializer and otherwise
+keeps field values (embedded URL userinfo is still redacted), so output remains
+valid parseable JSON; pre-serialized JSON/NDJSON records such as logs queries or
+benchmark comparison output bypass the human control sanitizer so line-separator
+and C1 control characters stay valid JSON values. CLI readers parse `role.yaml`
+and config YAML through the safe parser, whose errors keep the reason and position
+but drop the offending source-line snippet. Expected command errors print one
+sanitized `Error: ...` line without stack frames or raw `[cause]` dumps;
+unknown-option and parse errors use the same clean presentation (parse errors also
+print usage to stderr). Numeric and enum flags (`monitor`, `logs`, `memory`
+`list`/`search`/`export`/`clean`/`add`/`update`, etc.) are validated and fail
+cleanly with status `1` instead of silently coercing invalid values.
+
+Human styling follows one shared color/TTY policy: ANSI SGR is emitted only when
+the relevant output stream is a TTY and `NO_COLOR`, `CI` and `TERM=dumb` are
+absent (any non-empty `NO_COLOR`, including `0`, disables styling). Only
+CLI-owned palette styling is emitted; data-derived control characters and SGR
+sequences are escaped (`\x1B...`) even on an eligible TTY. Piped, non-TTY,
+JSON/NDJSON, log JSON, `monitor --export summary` and Prometheus output never
+receive ANSI styling. `rolebox --help` uses the same policy and, together with
+`--version` and unknown-command diagnostics, reads static command metadata
+without loading unrelated command modules (command modules stay lazy and only the
+selected command is loaded). The update-check module and platform-independent
+selected commands (`list`, `logs --help`, `checkpoint --help`) do not load the
+platform adapter/runtime graph either.
+
+Exit codes: `info --check` (including `--json --check`) exits `1` when integrity
+differs, the installed directory is missing, or effective resolution fails;
+`doctor` exits `1` when errors are found (`--json` still prints the report);
+`search`, `update` and `sync` exit `1` on partial or total failures while still
+printing available results; `status --check-updates` prints its report/JSON and
+exits `1` when any update check fails; missing `memory show`/`update`/`delete`
+entries, `memory import` entry failures/conflicts and missing or conflicting
+`bench baseline` names exit `1`, and `bench runs clean` exits `1` when any
+removal fails; a non-interactive destructive mutation without `--yes` exits `1`
+with one sanitized `Error: ...` line unless the command is in a preview mode
+(`memory clean` without `--yes`, or `--dry-run` where available). The same TTY
+failure contract applies to interactive role selection and wizards (`install`,
+`uninstall`, `info`, `config`, `init`). `--json` is available on `list`, `status`,
+`info`, `doctor`, `search`, `install`, `uninstall`, `update`, `sync`,
+`checkpoint list|clean`, `logs` (query/follow NDJSON plus `files|prune` JSON
+documents), every `memory` subcommand,
+data-producing `bench` subcommands (`init`, `validate`, `doctor`, `test-graders`,
+`run`, `watch`, `report`, `compare`, `baseline`, `roles`, `runs`) and all
+registry commands; destructive `--json` runs require `--yes` unless previewing
+(and `uninstall --json` requires an explicit role).
+
+The CLI update notice is written only to stderr, only in an interactive terminal
+session (`CI` and `TERM=dumb` suppress it; `NO_COLOR` removes ANSI styling), and
+never blocks a command on the network: it uses the cached 24h result and schedules
+a detached best-effort refresh. Set `ROLEBOX_NO_UPDATE_CHECK` (any non-empty
+value) to disable it and remove `<rolebox-data-home>/cache/version-check.json`
+to clear the cache.
 
 Host connection adapters use `rolebox host <harness> <connection> <action>`.
 Use `rolebox host --help` to discover supported harnesses, then each group's
@@ -353,10 +615,16 @@ registries:
     default: true
 ```
 
-The built-in `oh-my-role` registry is available without listing it. Source kind
-is inferred from the URL: GitHub repository, GitLab project URL containing `/-/`,
-or HTTP `.yaml` manifest. Do not add the retired `kind` field. Prefer
-`rolebox registry --help` and the CLI to manipulate registry state.
+The built-in `oh-my-role` registry is available without listing it. Reading the
+configuration never creates `config.yaml`; registry add/update/ref/remove/default
+use a locked read-modify-write preserving unrelated top-level keys, and
+`registry add`/`update`/`ref` validate the manifest outside the lock. Source kind
+is inferred from the URL alone (no network probing): GitHub repository, a
+GitLab-like project host or `/-/` route, or an HTTP `.yaml`/`.yml` manifest. Do
+not add the retired `kind` field. Prefer `rolebox
+registry --help` and the CLI to manipulate registry state; use `registry show`,
+`registry refresh` and `registry cache list|clear` to inspect or refresh cached
+manifests instead of editing cache files by hand.
 
 The same global `config.yaml` holds the lowest-precedence `copilot.draft`
 fallback (role > project > global), read once at plugin boot:
@@ -1162,8 +1430,35 @@ the bundle, with no host restart needed for locale changes.
 
 ## Logs and diagnosis
 
-`rolebox logs` reads rolebox's structured logs; `rolebox monitor` opens the TUI.
-Useful startup variables:
+`rolebox logs` reads rolebox's structured logs; `rolebox monitor` renders
+persisted dispatch state with the CLI's text dashboard (boxed panes, not the
+OpenTUI sidebar; ANSI styling only when the shared color/TTY policy allows it).
+`--log-dir <path>` selects a directory and `--log-file <path>` selects one file
+plus its rotated copies for the query, `files` and `prune`; they are mutually
+exclusive (combining them is a usage error) and both override `ROLEBOX_LOG_FILE`.
+`logs prune --log-file` only considers that file's rotated siblings, never the
+named file. Options work before or after the `logs` subcommand (`logs files`,
+`logs prune`), and an option the selected command does not accept is rejected
+with its usage line instead of being ignored. `logs prune` prompts on a TTY and
+requires `--yes` (`-y`) on non-TTY stdin for a real deletion, failing with one
+sanitized `Error: ...` line and status `1` otherwise; `--dry-run` previews.
+`logs --json` writes pure NDJSON on stdout with notes on stderr;
+`logs files --json` and `logs prune --json` emit one JSON document (their
+`source` is `{ kind: "file", path }` when reading a single file).
+Monitor `--export json|prometheus|summary` is one-shot and honors `--output`;
+`--export summary` is ANSI-free plain text, `--task-id` honors `--json`,
+`--export json|summary` and `--output` (`--task-id --export prometheus` is
+rejected), and `--all`/`--agent`/`--status`/`--sort` apply consistently to human,
+JSON/NDJSON and JSON/summary exports (Prometheus is metric-only). `--watch` uses
+the alternate screen and clear redraws only on a TTY without `CI`/`TERM=dumb`;
+non-TTY/`CI`/`TERM=dumb` watch output emits no full-screen controls, `--watch
+--json` is pure NDJSON with no refresh/stop text on stdout, and
+SIGINT/SIGTERM/SIGHUP restore the terminal and remove listeners. Monitor human
+output escapes task/agent/graph/function/metric fields; monitor `--json` and
+`--export json` use the redacting JSON serializer while staying parseable, and
+`--export prometheus` escapes label values and sanitizes metric/label names into
+the exposition grammar, with deterministic unique suffixes when raw names
+collide. Useful startup variables:
 
 | Variable | Meaning |
 | --- | --- |
@@ -1174,10 +1469,12 @@ Useful startup variables:
 | `ROLEBOX_LOG_MAX_BYTES` | Rotation threshold; default 10485760 |
 | `ROLEBOX_LOG_RETAIN` | Rotated copies retained; default 3 |
 | `ROLEBOX_NO_WELCOME` | Suppress installation welcome output; skill synchronization still runs |
+| `ROLEBOX_NO_UPDATE_CHECK` | Disable the interactive update notice and detached cache refresh (any non-empty value) |
 
 Legacy `ROLEBOX_LOG_FILE` selects a single output file and takes precedence over
-directory selection on the writer. Explicit CLI read options can select another
-log source. The log directory is private (`0700`, files `0600`); a failing
+directory selection on the writer. Explicit CLI read options (`--log-dir` or
+`--log-file`, never both) select another log source and override the legacy
+variable. The log directory is private (`0700`, files `0600`); a failing
 channel disables only its own file. Read `rolebox logs --help` before choosing
 filters or pruning logs.
 

@@ -66,7 +66,7 @@ On DSH and Pi, roles can collaborate through [persistent peer teams](docs/team-w
 - **Browser** — a [24-tool `browse_*` family](docs/browser-use.md) for semantic web-page automation: `browse_status`, `browse_open`, `browse_snapshot`, `browse_read`, `browse_click`, `browse_drag`, `browse_type`, `browse_press`, `browse_select`, `browse_hover`, `browse_scroll`, `browse_wait`, `browse_eval`, `browse_screenshot`, `browse_record`, `browse_upload`, `browse_downloads`, `browse_dialog`, `browse_tabs`, `browse_history`, `browse_console`, `browse_network`, `browse_cookies`, `browse_close`. Gated by `browseUse`; actions need the optional Playwright peer (`npm install playwright`, then `npx playwright install chromium`).
 - **Harnesses** — one plugin for opencode, pi, dsh, Codex and Antigravity, with project or global roles, registry install/sync commands and model aliases.
 - **Evidence & control** — typed graph outcomes, bounded loops, independent verification, dispatch budgets, HITL approvals (`approve_task` / `reject_task`), durable checkpoints, channel-filtered logs and monitor views.
-- **Visibility** — the dsh Rolebox and Logs conversation views, the `rolebox monitor` TUI, and channel-filtered logs.
+- **Visibility** — the dsh Rolebox and Logs conversation views, the `rolebox monitor` terminal dashboard, and channel-filtered logs.
 - **Open source** — MIT licensed; roles, skills, references, functions and hooks are files you own and can version with your project.
 
 ---
@@ -180,9 +180,9 @@ The Logs view is a conversation view beside Chat, Trajectory and Rolebox, and it
 
 ## Install
 
-Rolebox's CLI and development tools require Node.js 26.4+ and npm. For a source checkout, run `npm ci`, `npm run build`, and module-scoped tests with `npm test -- tests/<module>/`. See [Node runtime and development](docs/node-runtime.md) and [Repository structure](docs/project-structure.md). The TUI additionally needs Node's `--experimental-ffi` flag; the test command supplies it.
+Rolebox's CLI and development tools require Node.js 26.4+ and npm. For a source checkout, run `npm ci`, `npm run build`, and module-scoped tests with `npm test -- tests/<module>/`. See [Node runtime and development](docs/node-runtime.md) and [Repository structure](docs/project-structure.md). The OpenTUI sidebar additionally needs Node's `--experimental-ffi` flag; the test command supplies it.
 
-rolebox runs on four harnesses. A `rolebox/` directory in the **current working directory** takes precedence over the global roles directory; registry roles install with `rolebox install <name>` and deploy with `rolebox sync <opencode|pi|dsh|codex>`. Each harness has a minimum version — [Harness versions](docs/compatibility.md#harness-versions) lists them and why.
+rolebox runs on five harnesses. A `rolebox/` directory in the **current working directory** takes precedence over the global roles directory; registry roles install with `rolebox install <name>` and deploy with `rolebox sync <opencode|pi|dsh|codex|antigravity>`. Roles you author with `rolebox init <name>` are registered as local lock entries pointing at the authored directory: they are visible to `list`/`status`/`info`/`config`/`sync`, sync links rather than copies them, and `uninstall` preserves the source directory. Plain directories already present in an active `rolebox/` tree without a lock entry are shown as unmanaged local roles (rolebox-generated `sync --relink` backup directories are excluded) but never auto-registered or deleted; explicit `rolebox config` may still edit the selected `role.yaml` in place without registering them. Each harness has a minimum version — [Harness versions](docs/compatibility.md#harness-versions) lists them and why.
 
 | Harness | Config directory | Roles directory | Global skills | Env override |
 |---|---|---|---|---|
@@ -190,6 +190,7 @@ rolebox runs on four harnesses. A `rolebox/` directory in the **current working 
 | [pi](https://pi.dev) | `~/.pi/agent` | `~/.pi/agent/rolebox` | `~/.pi/agent/skills` | `PI_CODING_AGENT_DIR` |
 | [dsh](https://www.npmjs.com/package/@deepseek-ai/dsh) | `~/.dsh` | `~/.dsh/rolebox` | `~/.dsh/skills` | `DSH_HOME` |
 | [Codex](docs/codex.md) | `~/.codex` | `~/.codex/rolebox` | `~/.codex/skills` | `CODEX_HOME` |
+| [Antigravity](docs/antigravity.md) | `~/.gemini/config` | `~/.gemini/config/rolebox` | `~/.gemini/config/skills` | `ANTIGRAVITY_CONFIG_DIR` |
 
 ### opencode
 
@@ -267,7 +268,7 @@ Details and supported boundaries: [docs/codex.md](docs/codex.md).
 
 ## Roles
 
-Eighteen roles are published on the [oh-my-role registry](https://github.com/EricMoin/oh-my-role). `rolebox install <name>` fetches one, `rolebox sync <harness>` deploys it, and `rolebox init` scaffolds your own.
+Eighteen roles are published on the [oh-my-role registry](https://github.com/EricMoin/oh-my-role). `rolebox install <name>` fetches one, `rolebox sync <harness>` deploys it, and `rolebox init` scaffolds and locally registers your own (the authored directory stays the source of truth).
 
 | Role | What it does |
 |---|---|
@@ -305,7 +306,7 @@ A role is a directory: `role.yaml` (name, model, mode, permissions, subagents, s
 | **Autonomy** | Free-form chat | Declared graphs with accepted outcomes and bounded repair loops |
 | **Code navigation** | Text search | 32 `lsp_*` tools — definition, references, rename, diagnostics, call hierarchy |
 | **Editing** | Line numbers that drift | `hashline_*` edits anchored to `LINE#HASH` content hashes |
-| **Observability** | Whatever the host logs | Rolebox and Logs conversation views, `rolebox monitor` TUI, channel-filtered logs |
+| **Observability** | Whatever the host logs | Rolebox and Logs conversation views, `rolebox monitor` terminal dashboard, channel-filtered logs |
 | **Desktop** | None | [14-tool computer-use family](docs/computer-use.md): screenshot, windows, displays, focus, click, move, scroll, drag, type, key, status, permissions, record, virtual displays |
 | **Iterating** | Restart to pick up changes | Edit YAML, hot-reload the asset |
 
@@ -327,34 +328,39 @@ Architecture and the full toolset: [graph-outcome-protocol.md](docs/graph-outcom
 
 | Command | Description |
 |---|---|
-| `rolebox init <name>` | Scaffold a new role directory |
-| `rolebox install [name]` | Install a role from a registry (picker when omitted) |
-| `rolebox uninstall [name]` | Remove an installed role |
-| `rolebox update [name]` | Update an installed role to the registry version |
-| `rolebox list` | Show installed roles |
-| `rolebox search <query>` | Search the configured registries |
-| `rolebox registry` | Configured role sources: `add`, `remove`, `list`, `default` |
-| `rolebox status` | Overall health and harness integration |
-| `rolebox info [name]` | Inspect one installed role in detail (picker when omitted) |
-| `rolebox sync <target>` | Deploy installed roles to `opencode` / `pi` / `dsh` / `codex` |
-| `rolebox config [name]` | Configure models for a role and its subagents (`--target` selects the harness) |
-| `rolebox bench <subcommand>` | Local dsh role benchmarks: `init`, `validate`, `doctor`, `test-graders`, `run`, `watch`, `report`, `baseline`, `compare` |
-| `rolebox monitor` | Runtime dashboard for a project's persisted dispatch state (TUI, `--json`, Prometheus export) |
-| `rolebox logs` | Query, follow and prune the rolebox log files (`logs files`, `logs prune`) |
-| `rolebox memory` | Manage the rolebox memory store (`list`, `show`, `search`, `delete`, `export`, `clean`, `stats`) |
+| `rolebox init <name>` | Scaffold a new role directory and register it as a local lock entry (already-active guidance inside a rolebox tree) |
+| `rolebox install [name]` | Install a role from a registry (picker when omitted); fails with candidates when several sources publish a bare role; `--registry`/`--source` selects one, `--no-cache` bypasses cached manifests |
+| `rolebox uninstall [name]` | Remove an installed registry or local role and its host-derived artifacts (`@version` is honored; local source directories are never deleted; `--json` requires `--yes`) |
+| `rolebox update [name]` | Update installed registry roles to their registry version (rejects `@version`; skips local roles with a report) |
+| `rolebox list` | Show registered roles plus unmanaged local roles discovered in active rolebox directories |
+| `rolebox search <query>` | Search the configured registries (`--json` includes candidate sources) |
+| `rolebox registry` | Configured role sources: `list`, `show`, `add`, `update`, `ref`, `refresh`, `remove`, `default`, `cache list|clear` |
+| `rolebox status` | Overall health and harness integration (`--check-updates`, `--no-cache`; reports source kind and active/unmanaged local roles) |
+| `rolebox info [name]` | Inspect a registered or unmanaged local role's effective configuration (resolved skills/functions/model) and sync status; `--target`, `--check` |
+| `rolebox doctor [role]` | Diagnose installed roles (including local registrations) or a local role directory (`--path`, `--target`, `--json`) |
+| `rolebox sync <target>` | Deploy installed registry/local roles to `opencode` / `pi` / `dsh` / `codex` / `antigravity` (`--json`; local source already at target is an active no-op) |
+| `rolebox config [name]` | Configure models for a role and its subagents (`--target` selects the harness; local roles resolve from their source) |
+| `rolebox bench <subcommand>` | Local dsh role benchmarks: `init`, `validate`, `doctor`, `test-graders`, `run`, `watch`, `report`, `compare`, `baseline` (`set`, `show`, `list`, `history`, `rename`, `delete`), `roles` (`lock`, `check`), `runs` (`list`, `clean`) |
+| `rolebox monitor` | Runtime dashboard for a project's persisted dispatch state (text dashboard with TTY-gated ANSI styling, `--json`, JSON/Prometheus/summary exports, live `--watch`) |
+| `rolebox logs` | Query, follow and prune the rolebox log files (`--log-dir`/`--log-file`, `logs files`, `logs prune`) |
+| `rolebox memory` | Manage the rolebox memory store (`list`, `show`, `search`, `add`, `update`, `import`, `delete`, `export`, `clean`, `stats`; every subcommand supports `--json`; `export` paginates with `--limit`/`--offset` or `--all` beyond the default 1000-entry cap, and `import` round-trips exported JSON with duplicate/conflict counts) |
 | `rolebox checkpoint` | Manage dispatch checkpoints (`list`, `clean`) |
-| `rolebox mcp` | Run the rolebox MCP server on stdio (Codex integration) |
+| `rolebox mcp` | Run the rolebox MCP server on stdio (`--harness codex` or `antigravity`, default `codex`) |
 | `rolebox host <harness> <connection> <action>` | Harness host connections and IPC adapters; currently `codex desktop` |
 | `rolebox host codex desktop probe --binding <file>` | Probe the original Codex desktop MCP through an explicit IPC binding (experimental, Unix) |
 | `rolebox host codex desktop prepare --config <file> --output <path>` | Prepare a desktop-owned shared Codex launcher (experimental, Unix) |
 
-Full flags and examples: [cli.md](docs/cli.md). Build a suite with [Benchmarks on dsh](docs/benchmarks.md): multi-role v2 suites, ordered turns, text/file/regex/schema/observed assertions, an LLM judge, trusted local command checks, offline grader self-tests, `code-fix` and `full-chain` templates, independent trials, feedback against a saved baseline after role edits, and offline JSON/HTML results with turns, observations and file-change evidence.
+Full flags and examples: [cli.md](docs/cli.md). Build a suite with [Benchmarks on dsh](docs/benchmarks.md): multi-role v2 suites, ordered turns, text/file/regex/schema/observed assertions, an LLM judge, trusted local command checks, offline grader self-tests, `code-fix` and `full-chain` templates, independent trials, feedback against a saved baseline after role edits, and offline JSON/HTML results with turns, observations and file-change evidence. Benchmark management also includes named baseline rename/delete, git role locking/verification (`bench roles lock|check`), and scoped `bench runs list|clean` (with `--dry-run`, `--yes` and `--json`) for saved run directories under an output root; the `baselines/` catalog and unrelated files are left untouched.
+
+CLI output is script-friendly and display-safe: JSON/NDJSON stdout stays pure and valid across `list`, `status`, `info`, `doctor`, `search`, `install`, `uninstall`, `update`, `sync`, `checkpoint`, `logs` (query/follow NDJSON plus `files|prune` documents), all `memory` subcommands (including `export`/`import`/`add`/`update`/`clean`/`delete`/`stats`), `bench` commands that print data to stdout (`validate`, `doctor`, `test-graders`, `run --json`, `watch --json`, `baseline`, `roles`, `runs`, `compare` without `--output`, `init --json`), and registry management commands (credential-shaped text redacted by the JSON serializer, with line-separator/C1 values preserved through the structured writer), human output escapes control characters including data-derived SGR sequences and redacts URL userinfo, and YAML is parsed without leaking source snippets in errors. Human ANSI styling is enabled only on a TTY when `NO_COLOR`, `CI` and `TERM=dumb` are absent, and only CLI-owned palette styling is rendered; non-TTY, JSON/NDJSON and plain exports contain no styling, and `--help`/`--version`/unknown-command output use static command metadata without loading unrelated command modules or the platform runtime graph. Command errors print one sanitized `Error: ...` line without stack or `[cause]` dumps and failures set a non-zero exit code (including partial `search`/`update`/`sync` failures, `doctor` errors, `info --check` integrity or resolution failures, `memory` not-found or import failures, `bench` missing/conflicting baselines, invalid option values, and `status --check-updates` check failures). Interactive selectors, wizards and confirmations require a TTY; non-TTY runs fail before drawing prompt UI with one sanitized `Error: ...` line and status `1`. Destructive commands (`memory delete`, `memory clean`, `bench baseline delete`, `bench runs clean`, `checkpoint clean`, `logs prune`, `uninstall`, `registry remove`, `registry cache clear`) prompt on a TTY before mutating unless `--yes` is given; non-interactive mutation requires `--yes` or a preview mode (`memory clean` without `--yes` previews without confirmation), `--json` destructive runs require `--yes` unless previewing, and `--dry-run` exists on `checkpoint clean`, `logs prune`, `registry cache clear`, `bench runs clean` and `memory clean`. The update notice writes only to stderr on interactive terminals, respects `NO_COLOR`/`CI`, never blocks on the network, and can be disabled with `ROLEBOX_NO_UPDATE_CHECK`.
+
+`rolebox uninstall` also removes host-derived artifacts created during sync: managed Codex/Antigravity native agents and manifest entries (including workspace-scope agents for the current workspace and a local role's source workspace), role skill links pointing into the removed role directory, and — once the last installed role is removed — the Codex plugin marketplace/`config.toml` registration, the Antigravity plugin bundle, and the Pi `settings.json` extension entry. Uninstalling a local role removes its lock entry, deployed symlinks and host artifacts but preserves the authored source directory and its subagents; unmanaged directories are never deleted. Other roles, built-in skill links, locally edited generated agent files (preserved with a warning), Pi package registrations and unrelated user content are left untouched; cleanup is idempotent and failures warn without aborting the uninstall. `rolebox monitor` renders the CLI's text dashboard (not the OpenTUI sidebar; ANSI styling only when the shared color/TTY policy allows it); `--export summary` is a plain-text export, `--watch --json` emits pure NDJSON, non-TTY/`CI`/`TERM=dumb` watch output avoids alternate-screen and clear-screen escapes, and SIGINT/SIGTERM/SIGHUP restore the terminal.
 
 ---
 
 ## Model aliases
 
-Registry roles ship placeholder model names, because a role should not be hard-coded to one provider. Map them once in `role_config.yaml` — `~/.config/opencode/role_config.yaml`, `~/.pi/agent/role_config.yaml`, `~/.dsh/role_config.yaml`, or `~/.codex/role_config.yaml` (the harness config directory):
+Registry roles ship placeholder model names, because a role should not be hard-coded to one provider. Map them once in `role_config.yaml` — `~/.config/opencode/role_config.yaml`, `~/.pi/agent/role_config.yaml`, `~/.dsh/role_config.yaml`, `~/.codex/role_config.yaml`, or `~/.gemini/config/role_config.yaml` (the harness config directory):
 
 ```yaml
 model_aliases:

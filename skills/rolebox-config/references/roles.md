@@ -119,7 +119,11 @@ inline, nested and file-based subagents; malformed values warn and are skipped
 
 Invalid skill names, malformed references and these invalid entries are warned
 about and ignored rather than used for lookup or sync; valid configurations
-produce no warnings. See [Assets](assets.md).
+produce no warnings. Validate a role directory or installed roles with
+`rolebox doctor --path <role-dir>` (or `rolebox doctor [role]`), which reports
+schema, permission/tool, reference, function/subagent and model-resolution
+findings, and inspect effective resolved configuration with `rolebox info <role>`.
+See [Assets](assets.md).
 
 `{env:VARIABLE_NAME}` is substituted in string values at load time, including
 prompt files. Missing variables stay as placeholders. Keep credentials in the
@@ -303,11 +307,15 @@ Child names are compared by that canonical slug: case and whitespace/hyphen
 variants share one identity. Later inline definitions replace earlier ones;
 inline definitions take precedence over directory definitions with the same ID.
 
-`rolebox init -t subagents` generates file-based children from
+`rolebox init -t subagents` registers the parent directory as a local lock entry
+(pointing at the authored source) and generates file-based children from
 `--subagents "Name,Other"`: each directory is the normalized role-ID slug
 (lowercase, whitespace to hyphen, ASCII letters/digits/hyphen/underscore; no
 `--`, path separators or control characters), while `role.yaml`'s `name` and the
-prompt title keep the display name. Duplicate names after normalization and
+prompt title keep the display name. In the interactive wizard, selecting the
+`subagents` template prompts for the child names and scaffolds that template;
+passing `--template subagents` skips the template prompt and uses the supplied
+template. Duplicate names after normalization and
 Windows-reserved path names are rejected before anything is written, as is a
 missing name list in `--yes` mode. The generated templates are the packaged
 single source of content: standard roles include the default functions
@@ -372,7 +380,11 @@ channel remains available; it does not grant graph control or recursive dispatch
 
 `rolebox sync antigravity` exports public top-level roles as native Antigravity custom agents
 at `<antigravity-config>/plugins/rolebox/agents/rolebox--<role-id>.md` (workspace `rolebox/`
-trees export to `<workspace>/.agents/agents/`). Each file carries YAML frontmatter with `name`,
+trees export to `<workspace>/.agents/agents/`). A workspace `rolebox/<role>` tree may hold a
+local role registered by `rolebox init` or an unmanaged local role discovered by the CLI;
+uninstalling a managed local role preserves the authored source directory and
+cleans its managed global/workspace native agent files for the current and source
+workspace. Each file carries YAML frontmatter with `name`,
 `description`, `subagent: true`, `mainAgent` (`false` only for `mode: subagent`), optional
 `model` tier (`inherit`, `flash_lite`, `flash`, `pro`; an `antigravity/` prefix is stripped),
 and an explicit `tools` list mapped to Antigravity's native tools (`read_file`, `edit_file`,
@@ -472,3 +484,27 @@ read-only error. Close, attach and query failures surface as structured memory
 store errors instead of being reported as not-found or empty results. Schema
 migration runs only when creating a database or encountering an older schema in
 a write transaction.
+
+The administrative CLI (`rolebox memory`) operates on the same store without a
+session role and supports `--json` on every subcommand. `memory add` creates an
+entry (default `workspace` scope with `role_id: "shared"`, `note`/`medium`;
+non-workspace scopes require `--role-id`; titles are non-empty and at most 200
+characters). `memory update` changes only supplied fields; scope and role are
+immutable, tags/session IDs can be cleared with empty values, and source sessions
+merge. `memory export` defaults to the current project's `workspace` and
+`workspace_role` entries in Markdown, capped at 1,000 most-recently-updated rows
+in one deterministic order (`updated_at` descending, then ID); `--limit`/`--offset`
+paginate that same ordering, `--all` removes the cap (mutually
+exclusive with limit/offset), and `--scope role`/`both`/`--json`/`--format json`
+select other scopes or JSON. JSON export (`--format json` or `--json`) always
+emits a JSON array even for an empty store; `--output <file>` writes the array
+(with `--json`, a `{ exported, output }` summary is printed instead of the human
+`Exported to ...` line). Unknown `--scope` values on `list`, `search` and
+`export` fail with exit status `1`. `memory import <file|->` round-trips
+exported JSON, validates entries including ISO-8601 timestamp strings with a
+timezone, preserves IDs/timestamps/access metadata/provenance (non-UTC offsets
+are normalized to canonical UTC), skips an
+existing ID with identical content (ignoring access metadata), reports same-ID
+different content as a failed conflict, and exits `1` when any entry fails.
+`memory clean` previews without `--yes` (or with `--dry-run`); `memory
+delete` requires interactive confirmation or `--yes` (including with `--json`).

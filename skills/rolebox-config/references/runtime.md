@@ -1172,14 +1172,43 @@ Dispatch checkpoints (`FileSystemCheckpointStore`,
 current dispatch lifecycle: `task_retry` does not inject a checkpoint resume
 context, and `rolebox checkpoint list|clean` plus monitor snapshots operate on
 checkpoint files written explicitly through the exported programmatic API (or
-externally seeded files). Dispatch error/timeout/completion cleanup still deletes
+externally seeded files). `checkpoint list --task <id>` (`-t`) filters to one
+task ID; `checkpoint clean --all` (`-a`) removes every `.json` checkpoint file. Dispatch error/timeout/completion cleanup still deletes
 or prunes a task's checkpoint files when they exist. Checkpoint saves serialize
 read-modify-write per checkpoint file across store instances and use a unique temp
 path plus rename-over. Reads validate each entry at runtime and drop invalid
 entries with a warning; a structurally corrupt JSON file is quarantined as
 `<taskId>.json.corrupt-<timestamp>` on save instead of being overwritten,
 a non-ENOENT read error during save propagates instead of resetting the file, and
-one failed file does not abort `cleanupExpired` for the rest. Periodic
+one failed file does not abort `cleanupExpired`/`cleanupCheckpoints` for the rest.
+`rolebox checkpoint clean` delegates listing, expiry evaluation, rewrites and
+deletion to `FileSystemCheckpointStore`; expiry uses the global 24-hour
+`DEFAULT_CHECKPOINT_TTL_MS` (per-entry `ttl_ms` is not consulted), and
+"Found"/"Removed" counts reflect the entries actually removed. `--dry-run`
+previews both expired and `--all` cleanup without changing checkpoint files.
+Both expired-only and `--all` cleanup prompt on a TTY and require `--yes`
+(`-y`) on non-interactive stdin; a non-TTY destructive run without `--yes`
+prints one sanitized `Error: ...` line and exits 1 unless it is in a preview
+mode (`--dry-run`; `memory clean` previews by default without `--yes`).
+`checkpoint list --json` returns `{ directoryExists, checkpoints }` with camelCase
+row fields (`taskId`, `checkpointId`, `phase`, `completed`, `remaining`,
+`createdAt`, `ttlMs`), and `checkpoint clean --json` returns mode/dryRun and the
+store's scan/removal counts; destructive `--json` runs require `--yes` unless
+`--dry-run` is given. `logs --json` writes one raw record per line (NDJSON) and
+keeps notes on stderr. `logs files --json` emits one document with source/files/
+counts/bytes (a missing or empty source still yields the document with empty
+counts, and the "no log directory/file/files" line and hint go to stderr), while
+`logs prune --json` emits source/dryRun/removed/freedBytes/kept/activeFiles and
+optional gates (requiring `--yes` unless `--dry-run`). `--log-dir <path>` and
+`--log-file <path>` choose an explicit directory or single file (and its rotated
+copies) for all three commands, override `ROLEBOX_LOG_FILE`, and cannot be
+combined (usage error); a single-file source reports `source.kind: "file"` and
+prune only considers that file's rotated siblings.
+Interactive mutations for `logs prune`, `memory delete`, `uninstall`,
+`registry remove` and `registry cache clear` follow the same prompt-unless-`--yes`
+rule and the same non-TTY failure presentation (`--json` invocations are
+non-interactive and need `--yes` unless previewing; `uninstall --json` also
+requires an explicit role); `memory clean` mutates only with `--yes`. Periodic
 checkpoint GC uses the 24-hour checkpoint TTL rather than the task-record TTL
 and follows workspace directory changes. Task state, metrics, progress and
 result-sidecar files use unique-temp atomic replacement with temporary cleanup

@@ -14,9 +14,11 @@ once in `role_config.yaml`.
 
 | Harness | Path |
 |---|---|
-| opencode | `~/.config/opencode/role_config.yaml` (same directory as `opencode.jsonc`) |
-| pi | `~/.pi/agent/role_config.yaml` |
+| opencode | `~/.config/opencode/role_config.yaml` (or `$XDG_CONFIG_HOME/opencode/role_config.yaml`; same directory as `opencode.jsonc`) |
+| pi | `~/.pi/agent/role_config.yaml` (`$PI_CODING_AGENT_DIR/role_config.yaml` when set) |
 | dsh | `~/.dsh/role_config.yaml` (`$DSH_HOME/role_config.yaml` when `DSH_HOME` is set) |
+| Codex | `~/.codex/role_config.yaml` (`$CODEX_HOME/role_config.yaml` when set) |
+| Antigravity | `~/.gemini/config/role_config.yaml` (`$ANTIGRAVITY_CONFIG_DIR/role_config.yaml` when set) |
 
 ```yaml
 model_aliases:

@@ -9,19 +9,91 @@
 - Recursive file-based subagent nesting is supported (max depth: 3). `--` is reserved as the parent/child separator.
 - `--` is reserved in role IDs (used as the parent/child separator)
 - **Multi-source role conflict:** one harness target can hold only one directory per
-  role ID. If the same role ID is installed from several registry sources, `sync`
-  refuses instead of guessing which copy to deploy; uninstall the unwanted
-  `registry:role` copy. There is no automatic default-source selection for sync.
+  role ID. If the same role ID is installed from several sources (registry or
+  local), `sync` refuses instead of guessing which copy to deploy; uninstall the
+  unwanted `registry:role` or `local:role` copy. There is no automatic
+  default-source selection for sync.
+- **Local and unmanaged role lifecycle:** `rolebox init` registers its authored
+  directory as a local lock entry and `sync` links that source (never copies or
+  moves it); local roles have no registry version or integrity digest, so `update`
+  skips them and `info --check` omits `integrityCheck`. Directories with a
+  `role.yaml` already present in a runtime-active rolebox location (a harness
+  target's `rolebox/` or the current workspace's `rolebox/`) but absent from the
+  lock are discovered read-only by `list`/`status`/`info` as unmanaged; discovery,
+  `init`, `sync` and `uninstall` never auto-register, move, overwrite or delete
+  them. Explicit `rolebox config` is the exception: it may rewrite only the
+  selected `role.yaml` in place, whether the unmanaged role is workspace-active
+  (edited from `<workspace>/rolebox/<role>`) or target-located (edited through its
+  target path), without registering, copying or moving anything. There is no CLI
+  command to register an existing directory after the fact, and `uninstall` never
+  deletes a local authored source directory (there is no source-deletion option).
+  Rolebox-generated `sync --relink` backups (`<role>.backup-<timestamp>`, with an
+  optional collision suffix `-<n>`) are excluded from unmanaged discovery; a
+  user-authored directory that happens to match that exact timestamp-shaped
+  backup name is also ignored, while other divergent directories are discovered.
+- **Local selector precedence:** `local:<role>` selects a registered local lock
+  entry first and falls back to a registry literally named `local` only when no
+  local registration of that role exists. When both copies are registered, a bare
+  `<role>` reports the ambiguity, but both entries use the `local:<role>` selector
+  spelling, so the registry copy cannot be singled out by that selector while the
+  local registration exists.
+- **Registry source-kind detection is heuristic:** the configured URL alone
+  classifies a source as GitHub (an exact `github.com/owner/repo` project),
+  GitLab-like (a `gitlab`-named host or a pasted `/-/` route) or a direct
+  `.yaml`/`.yml` manifest URL; nothing is probed over the network. A self-hosted
+  GitLab whose hostname does not look GitLab must use its `registry.yaml` URL or
+  a `/-/` route, and manifest-selected archives are restricted to the manifest's
+  own origin.
+- **Turn-recall query extraction is heuristic:** deterministic recall infers the
+  question from a labelled line, the final question paragraph of a long prompt or
+  the last question-bearing clause of a short prompt, tokenizes at most 24 terms
+  (Han bigrams prioritized) and renders at most three entries / 3,000 code points
+  from lexical FTS5 matches. The optional `auto` query scout runs only for roles
+  that can see at least 20 entries when deterministic search finds fewer than two
+  hits; it is fail-open and does not guarantee semantic recall. See
+  [memory.md](memory.md#turn-recall-dsh-and-pi) for the exact rules.
 - **CLI display safety:** terminal output escapes control characters from untrusted
   fields, and URL credentials are redacted in human and JSON output; the underlying
-  stored config/lock values are unchanged.
-- **CLI config/lock persistence boundaries:** `config.yaml`/`rolebox.lock` saves
-  use sibling temp + `fsync` + atomic rename, preserve existing mode, and retain
-  the previous document as `<file>.bak`; `loadLock` stays strict and does not
-  auto-fallback to `.bak`. `addToLock`/`removeFromLock` serialize their whole
-  read-modify-write across processes via an advisory `<file>.lock`, but callers
-  that separately load, modify and save are not transactionally merged across
-  processes.
+  stored config/lock values are unchanged. Human ANSI styling is limited to
+  interactive TTY sessions without `NO_COLOR`/`CI`/`TERM=dumb`; non-TTY, JSON/NDJSON
+  and plain exports contain no styling. Interactive prompts require a TTY and fail
+  with one sanitized `Error: ...` line and exit `1` on non-interactive stdin.
+- **CLI monitor is a text dashboard:** `rolebox monitor` renders persisted state
+  files with the built-in text renderer (boxed panes), not the interactive
+  Solid.js/OpenTUI sidebar; it has no keyboard focus or pointer navigation. Colors
+  follow the shared TTY/`NO_COLOR`/`CI`/`TERM=dumb` policy. On non-TTY, `CI` or
+  `TERM=dumb` streams watch mode never emits alternate-screen or clear-screen
+  escapes; `--watch --json` is pure NDJSON (no refresh/stop text on stdout).
+  `--export summary` is plain text, task filters apply to task lists (Prometheus
+  export is metric-only), and `--task-id --export prometheus` is rejected.
+- **Uninstall cleanup scope:** `rolebox uninstall` cleans host-derived artifacts
+  for the removed role (managed native agents/manifest entries, role skill links
+  pointing into the role directory) and removes shared host integration — the
+  Codex plugin bundle/`config.toml` registration, Antigravity plugin bundle and Pi
+  extension entry — only when no installed roles remain. For a local role the
+  authored source directory is preserved (only its lock entry, deployed links and
+  host artifacts are removed); unmanaged directories are never deleted.
+  Workspace-scope native agents (Antigravity `<workspace>/.agents/agents` and
+  Codex `<workspace>/.codex/agents`) are cleaned only for the current workspace and
+  the workspace containing a local source (`<workspace>/rolebox/<role>`); agents
+  generated in other workspaces remain until that workspace's runtime prunes them
+  or they are removed manually. A locally edited generated native-agent file is
+  preserved with a warning (which keeps the Antigravity bundle in place), Pi
+  `packages` registrations are user-managed and preserved, and cleanup failures
+  warn without aborting the uninstall. Generated plugin bundles/agents are
+  refreshed by the next `rolebox sync <target>`.
+- **CLI config/lock persistence boundaries:** reading config is side-effect free:
+  a missing `config.yaml` yields the default registries in memory and is not
+  created by read-only commands. `config.yaml`/`rolebox.lock` saves use sibling
+  temp + `fsync` + atomic rename, preserve existing mode, and retain the previous
+  document as `<file>.bak`; `loadLock` stays strict and does not auto-fallback to
+  `.bak`. `addToLock`/`removeFromLock` and `registry add`/`update`/`ref`/`remove`/`default`
+  serialize their whole read-modify-write across processes via an advisory
+  `<file>.lock`; manifest validation for `registry add`, `update` and `ref`
+  happens outside the lock so network I/O does not block other config writers,
+  and every locked mutation preserves unrelated top-level config keys. Direct
+  callers that separately load, modify and save a document are still not
+  transactionally merged across processes.
 - **Host hook boundaries:** Codex installs no rolebox host hook handlers, so
   `hooks.custom`, `hooks.builtin` and `hooks.recovery` declarations have no effect
   there. DSH runs `hooks.custom` for the acting role on `chat.message`,
