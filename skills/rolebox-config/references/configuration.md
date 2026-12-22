@@ -115,7 +115,7 @@ Pi also enforces these host-side limits:
   `tool_call`/`tool_result` hooks, permissions, nested-call semantics), so
   code presentation and broker calls require a Pi host exposing
   `ExtensionToolContext.executeTool` and `exposure`/`prepareLoadout` (verified
-  against Pi 1.9); older hosts report broker unavailability. A worker role
+  against Pi 1.9 through 1.11); older hosts report broker unavailability. A worker role
   with direct private subagents and `graph_declare` enabled receives downward
   delegation tools (`graph_declare`, `graph_wait`, `graph_status`,
   `graph_control`) through its spawned worker config and loopback channel; the
@@ -706,14 +706,19 @@ package object disables the rolebox extension and appending the extension entry
 enables it, `rolebox sync pi` appends the rolebox extension entry instead of
 treating it as registered.
 
-DSH graph and loop workers support the published `0.2.2-rc.5` host line and source
-hosts with flattened activation task options; the declared minimum remains
-`0.2.1-alpha.3`. No plugin option selects the activation layout. After updating a
-locally linked rolebox checkout, rebuild rolebox and restart DSH so the host loads the
-updated `dist/` entry. Graph recovery also supports both host catalog APIs
-(`listChildren` and `listDescendants`); it correlates only direct children of the
-declaring session. Missing or ambiguous catalog evidence keeps an execution
-unresolved rather than automatically launching another worker.
+DSH graph and loop workers support the published `0.3.0-rc.4` host line, the
+older `0.2.x` host line (including flattened activation task options), and source
+hosts; the declared minimum remains `0.2.1-alpha.3`. No plugin option selects the
+activation layout. On 0.3.x rolebox uses the native tool registry
+(`@deepseek-ai/dsh-tool-registry-native`, selected through `ctx.tools.setRoot`),
+`ctx.sessionData`-backed creation for the session tools, and the
+`session`/`session.id` prompt context; 0.2.x keeps the scoped executor fallback.
+After updating a locally linked rolebox checkout, rebuild rolebox and restart DSH
+so the host loads the updated `dist/` entry. Graph recovery also supports both
+host catalog APIs (`listChildren` and `listDescendants`); it correlates only
+direct children of the declaring session. Missing or ambiguous catalog evidence
+keeps an execution unresolved rather than automatically launching another
+worker.
 
 ### Antigravity plugin, hooks, and session execution
 
@@ -1202,14 +1207,17 @@ The main session starts with its role's `tool_preload` and `role_tools`. Use
 `role_tools` to list or search available tools. Describe one exact name (`name`)
 or a batch of exact names (`names`) to expose their native schemas on the next
 step; a batch returns all available schemas and lists any unavailable names.
-Calling an authorized but not-yet-disclosed tool directly in the main session
-automatically enables it for the next step and returns its schema without
-running the tool, so the model can retry on the next step without an extra
-`role_tools` round-trip. Use the discovery tool shown by
-the host if a profile already uses that name. Switching roles starts a fresh
-selection. A graph worker uses its own role's startup list and discovers tools
-with `graph_worker_tools`. Its catalog comes from the declaring session's full
-preset, even when the coordinator cannot use a tool itself.
+On hosts with the pre-0.3 scoped tool executor, calling an authorized but
+not-yet-disclosed tool directly in the main session automatically enables it
+for the next step and returns a disclosure notice without running the tool. On
+DSH 0.3.x the host captures the step's tool declarations first, so an
+undisclosed call is refused by the host step admission (`UNKNOWN_TOOL`) and
+never reaches rolebox; call `role_tools` (action `describe`) to expose the tool
+on the next step. Use the discovery tool shown by the host if a profile already
+uses that name. Switching roles starts a fresh selection. A graph worker uses its
+own role's startup list and discovers tools with `graph_worker_tools`. Its
+catalog comes from the declaring session's full preset, even when the
+coordinator cannot use a tool itself.
 Standard's native delegation tools, including `subagent` and `workflow`, can
 be discovered here when the role and profile permit them. Its built-in
 in-process spawn and fork children also start with discovery and the available
@@ -1217,13 +1225,15 @@ in-process spawn and fork children also start with discovery and the available
 See [Tool discovery in Standard and Workbench](roles.md#tool-discovery-in-standard-and-workbench).
 
 Main-session discovery needs a scoped DSH tool executor or registry. Current DSH
-removed the tools-service `mode` option, so the profile must mount a tool executor
-plugin such as `@deepseek-ai/dsh-tool-executor-native`; the shipped Standard profile
-includes it. Older hosts without either API keep their existing main-session tool
-list. A profile with a custom tool executor or registry, such as a PTC-only root,
-keeps its own main-session interface. Graph workers in both presets require the
-native backend to enforce the worker's permissions and expose its outcome tool.
-Start a new conversation after changing the profile to another backend.
+removed the tools-service `mode` option, so the profile must mount a native tool
+registry plugin such as `@deepseek-ai/dsh-tool-registry-native` (0.3.x); the
+older `@deepseek-ai/dsh-tool-executor-native` plugin is the 0.2.x equivalent.
+The shipped Standard profile includes the matching native plugin. Older hosts
+without either API keep their existing main-session tool list. A profile with a
+custom tool executor or registry, such as a PTC-only root, keeps its own
+main-session interface. Graph workers in both presets require the native
+backend to enforce the worker's permissions and expose its outcome tool. Start a
+new conversation after changing the profile to another backend.
 
 Browser and desktop tools each start with a short guide when available.
 Using a tool from one family expands that family's guide on the next model

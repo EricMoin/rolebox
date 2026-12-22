@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
-import SessionStore, { SessionId } from "@deepseek-ai/dsh-session";
+import { SessionId } from "@deepseek-ai/dsh-session";
+import { createDshSession, mountDshSessionHost } from "../../../../helpers/dsh-session-host.ts";
 import { MessageId } from "@deepseek-ai/dsh-llm";
 import { DshTeamSessionAdapter, type DshTeamAgent, type DshTeamAgentHandle, type DshTeamAgentOptions, type DshTeamAgents } from "../../../../../src/platform/adapters/dsh/session/team-session.ts";
 import type { DshSessionEventLike, DshSessionLike, DshSessionStoreLike } from "../../../../../src/platform/adapters/dsh/session/session.ts";
@@ -942,9 +943,11 @@ describe("DSH team execution sessions", () => {
   it("maps the installed DSH SessionStore's actual user, assistant and terminal envelopes", async () => {
     const f = fixture(); const adapter = f.makeAdapter();
     const ctx = new Context();
-    const fiber = await ctx.plugin(SessionStore as never, {} as never);
-    cleanups.push(() => fiber.dispose());
-    const session = ctx.sessions.create(SessionId("actual-session"), { meta: { cwd: f.directory } });
+    const host = await mountDshSessionHost(ctx);
+    cleanups.push(() => host.dispose());
+    const created = await createDshSession(ctx, SessionId("actual-session"), { cwd: f.directory });
+    cleanups.push(() => created.dispose());
+    const session = created.session;
     session.append("turn/start", { turn: 1 });
     session.append("user/message", { id: MessageId("actual-prompt"), role: "user", source: { kind: "user" },
       content: [{ type: "text", text: "[rolebox-team actual-delivery]" }] }, { surfaceOp: "append" });

@@ -35,6 +35,8 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Context, Service } from "@deepseek-ai/cordis";
+import PersistedSessionDataService from "@deepseek-ai/dsh-session-data-persisted";
+import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt, { renderPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -536,6 +538,8 @@ async function bootPromptFixture(config: Record<string, unknown> = {}) {
   // probeSystemPrompt finds it on the ctx. The `{}` config is validated
   // through the service's schemastery `Config` (~standard), every field
   // optional — defaults applied.
+  await ctx.plugin(PersistedSessionDataService as never, {} as never);
+  await ctx.plugin(SessionProjectionRegistry as never, {} as never);
   await ctx.plugin(SystemPrompt as never, {} as never);
   const systemPrompt = ctx.systemPrompt;
 
@@ -837,6 +841,8 @@ describe("real @deepseek-ai/dsh-system-prompt registry on the cordis boot", () =
     // double-register exercise against the real (duplicate-throwing) service.
     const ctx = new Context();
     const subagents = new FakeSubagentsService(ctx);
+    await ctx.plugin(PersistedSessionDataService as never, {} as never);
+    await ctx.plugin(SessionProjectionRegistry as never, {} as never);
     await ctx.plugin(SystemPrompt as never, {} as never);
     const systemPrompt = ctx.systemPrompt;
 

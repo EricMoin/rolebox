@@ -794,8 +794,25 @@ export async function apply(
   // late-mounted `ctx.agents` service works without re-applying the plugin.
   const promptInjector = buildAgentPromptInjector(() => probeAgentRegistry(ctx));
   const graphNotifyWired = probeAgentRegistry(ctx) !== undefined;
+  const sessionDataProbe = (() => {
+    try {
+      return ctx.get("sessionData") as unknown as { create?: unknown } | undefined;
+    } catch {
+      return undefined;
+    }
+  })();
   const sessionAdapter = new DshSessionAdapter(ctx.sessions, {
     ...(promptInjector ? { promptInjector } : {}),
+    ...(sessionDataProbe && typeof sessionDataProbe.create === "function"
+      ? { sessionData: sessionDataProbe as never }
+      : {}),
+    onSessionDisposed: listener => {
+      const dispose = ctx.on("session/disposed", (...args: unknown[]) => {
+        const session = args[0] as { id?: unknown } | undefined;
+        if (typeof session?.id === "string") listener(session.id);
+      });
+      return () => { dispose?.(); };
+    },
   });
   // Optional host attachment seam (`ctx.attachments` / `ctx.get('attachments')`)
   // — probed structurally, exactly like ctx.agents / ctx.sandbox, and handed to

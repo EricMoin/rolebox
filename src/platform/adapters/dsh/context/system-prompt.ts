@@ -36,6 +36,8 @@ import { promptSessionId } from "./prompt-context-helpers.ts";
 export type DshSystemPromptContext = {
   /** The model-facing agent the prompt is being composed for. */
   agent?: { id?: string } | null;
+  /** The host Session supplied by the 0.3 assembly context (`session.id` is the session id). */
+  session?: { id?: string } | null;
   /** Session id, dsh spelling. */
   sessionID?: string;
   /** Session id, rolebox spelling. */

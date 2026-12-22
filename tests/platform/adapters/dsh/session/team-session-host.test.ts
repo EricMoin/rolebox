@@ -6,11 +6,13 @@ import { Context, Service } from "@deepseek-ai/cordis";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
 import AgentLoop from "@deepseek-ai/dsh-agent-loop";
 import LlmRuntime, { LlmAdapter, type StreamChunk } from "@deepseek-ai/dsh-llm";
-import SessionStore, { type SessionEvent, type SessionHeader } from "@deepseek-ai/dsh-session";
+import type { SessionEvent, SessionHeader } from "@deepseek-ai/dsh-session";
+import PersistedSessionDataService from "@deepseek-ai/dsh-session-data-persisted";
+import SessionStore from "@deepseek-ai/dsh-session-store";
 import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
-import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
+import { NativeToolRegistry } from "@deepseek-ai/dsh-tool-registry-native";
 import { DshTeamSessionAdapter, type DshTeamAgentOptions, type DshTeamAgents } from "../../../../../src/platform/adapters/dsh/session/team-session.ts";
 import type { DshSessionStoreLike } from "../../../../../src/platform/adapters/dsh/session/session.ts";
 
@@ -80,11 +82,11 @@ async function fixture() {
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const ctx = new Context();
   const persistence = new MemoryPersistence(ctx);
-  for (const plugin of [SessionStore, SessionProjectionRegistry, AgentRegistry, LlmRuntime, SystemPrompt, ToolRuntime, AgentLoop]) {
+  for (const plugin of [SessionStore, PersistedSessionDataService, SessionProjectionRegistry, AgentRegistry, LlmRuntime, SystemPrompt, ToolRuntime, AgentLoop]) {
     const fiber = await ctx.plugin(plugin as never, {} as never);
     cleanups.push(() => fiber.dispose());
   }
-  cleanups.push(ctx.tools.setExecutor(new NativeToolExecutor(ctx)));
+  cleanups.push(ctx.tools.setRoot(new NativeToolRegistry()));
   const bound = new Map<string, string>();
   const published: string[] = [];
   let agentOptions: DshTeamAgentOptions = { provider: "example-provider", model: "example-model" };

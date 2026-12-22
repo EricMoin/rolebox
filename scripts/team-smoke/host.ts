@@ -17,12 +17,12 @@ const adapterPackages = new Set([
 ]);
 const defaultModelPackage = "@deepseek-ai/dsh-agent-default-model";
 const corePackages = [
-  "cordis", "dsh-session-persistence-jsonl", "dsh-session", "dsh-session-projection",
+  "cordis", "dsh-session-persistence-jsonl", "dsh-session-store", "dsh-session-data-persisted", "dsh-session-projection",
   "dsh-session-query-sqlite", "dsh-agent", "dsh-agent-default-model", "dsh-llm", "dsh-system-prompt",
   "dsh-subagent", "dsh-skill", "dsh-fs-sandbox", "dsh-working-directory",
   "dsh-sandbox-local", "dsh-sandbox-policy", "dsh-subprocess-local",
   "dsh-bash-sandbox", "dsh-shell-env", "dsh-tool-bash",
-  "dsh-tools", "dsh-tool-executor-native", "dsh-agent-loop", "dsh-subagent-spawn-in-process", "dsh-tool-skill",
+  "dsh-tools", "dsh-tool-registry-native", "dsh-agent-loop", "dsh-subagent-spawn-in-process", "dsh-tool-skill",
   "dsh-fs-observation-policy", "dsh-tool-fs", "dsh-credentials-local", "dsh-launch-environment",
 ] as const;
 
@@ -213,7 +213,7 @@ export async function createSmokeHost(options: SmokeHostOptions): Promise<SmokeH
     }
     ctx.provide(environment.DSH_LAUNCH_ENVIRONMENT_KEY, environment.createLaunchEnvironmentSnapshot(layers));
     mount("dsh-session-persistence-jsonl", { root: join(root, "sessions"), compression: "none" });
-    for (const name of ["dsh-session", "dsh-session-projection", "dsh-agent", "dsh-llm", "dsh-system-prompt", "dsh-subagent", "dsh-skill"]) mount(name);
+    for (const name of ["dsh-session-store", "dsh-session-data-persisted", "dsh-session-projection", "dsh-agent", "dsh-llm", "dsh-system-prompt", "dsh-subagent", "dsh-skill"]) mount(name);
     mount("dsh-agent-default-model", config.agentOptions);
     mount("dsh-session-query-sqlite", { path: join(root, "session-query.sqlite"), openAt: "never" });
     mount("dsh-credentials-local", { dshHome, watch: false });
@@ -226,7 +226,7 @@ export async function createSmokeHost(options: SmokeHostOptions): Promise<SmokeH
     mount("dsh-shell-env", { dshHome });
     mount("dsh-tool-bash", { enableRunInBackground: false, promoteOnTimeout: false });
     mount("dsh-tools");
-    mount("dsh-tool-executor-native");
+    mount("dsh-tool-registry-native");
     mount("dsh-fs-observation-policy");
     mount("dsh-tool-fs");
     mount("dsh-agent-loop", { agents: [], maxParallelToolCalls: 1 });

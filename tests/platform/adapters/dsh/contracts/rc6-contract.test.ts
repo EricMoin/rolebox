@@ -88,17 +88,19 @@
  */
 
 import { describe, it, expect, afterEach } from "vitest";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
-import SessionStore, {
+import {
   KNOWN_SESSION_EVENT_TYPES,
   SESSION_FORMAT_VERSION,
   SessionForkError,
   SessionId,
   SessionSeq,
 } from "@deepseek-ai/dsh-session";
+import { createDshSession, forkDshSession, mountDshSessionHost } from "../../../../helpers/dsh-session-host.ts";
 import type { SessionHeader } from "@deepseek-ai/dsh-session";
 import {
   SessionFormatUnsupportedError,
@@ -117,24 +119,33 @@ import type {
 } from "../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import type { AgentDefinition } from "../../../../../src/platform/types.ts";
 
-/** Fibers created by `mountStore()`, disposed after each test. */
-let fibers: Array<{ dispose(): void }> = [];
+/** Disposers created by `mountStore()` and live sessions, run after each test. */
+let disposers: Array<() => void | Promise<void>> = [];
 
-afterEach(() => {
-  for (const fiber of fibers) fiber.dispose();
-  fibers = [];
+afterEach(async () => {
+  for (const dispose of disposers.splice(0).reverse()) await dispose();
 });
 
 /**
- * Mount the real `SessionStore` service on a fresh cordis Context. Mirrors the
- * async mount in `tests/integration/dsh/cordis-e2e.test.ts` (a `Service` subclass loaded
- * through `ctx.plugin`), and returns the store reachable as `ctx.sessions`.
+ * Mount the real dsh 0.3 session host (`SessionStore` + `PersistedSessionDataService`)
+ * on a fresh cordis Context.
  */
 async function mountStore() {
   const ctx = new Context();
-  const fiber = await ctx.plugin(SessionStore as never, {} as never);
-  fibers.push(fiber as unknown as { dispose(): void });
+  disposers.push(() => ctx.fiber.dispose());
+  const host = await mountDshSessionHost(ctx);
+  disposers.push(() => host.dispose());
   return { ctx, sessions: ctx.sessions };
+}
+
+async function liveSession(
+  ctx: Context,
+  id: string = randomUUID(),
+  meta?: Record<string, unknown>,
+) {
+  const created = await createDshSession(ctx, SessionId(id), meta);
+  disposers.push(() => created.dispose());
+  return created.session;
 }
 
 /** A minimal valid `user/message` payload (the data IS the `UserMessage`). */
@@ -241,7 +252,7 @@ describe("rc.6 contract: real @deepseek-ai/dsh-session dist", () => {
       captured = args;
     });
 
-    const session = sessions.create();
+    const session = await liveSession(ctx);
     session.append("request/context", requestContext());
 
     expect(captured).toBeDefined();
@@ -270,7 +281,7 @@ describe("rc.6 contract: real @deepseek-ai/dsh-session dist", () => {
       flushArgs = args;
     });
 
-    const session = sessions.create();
+    const session = await liveSession(ctx);
     expect(createdArgs).toBeDefined();
     expect(createdArgs!.length).toBe(1);
     expect(createdArgs![0]).toBe(session);
@@ -282,14 +293,15 @@ describe("rc.6 contract: real @deepseek-ai/dsh-session dist", () => {
     expect(flushArgs![0]).toBe(session);
   });
 
-  it("(c) fork boundary is a seq: {messageID} throws INVALID_BOUNDARY, 0 succeeds", async () => {
-    const { sessions } = await mountStore();
-    const session = sessions.create();
+  it("(c) fork boundary is an event seq: an out-of-range seq throws INVALID_BOUNDARY, 0 succeeds", async () => {
+    const { ctx } = await mountStore();
+    const session = await liveSession(ctx);
     session.append("request/context", requestContext());
+    const view = (session as unknown as { readonlyView(): { fork(id: unknown, options: { at: number }): Promise<unknown> } }).readonlyView();
 
     let thrown: unknown;
     try {
-      sessions.fork(session, { messageID: "m1" } as never);
+      await view.fork(SessionId("bad-child"), { at: SessionSeq(99) as unknown as number });
     } catch (error) {
       thrown = error;
     }
@@ -302,36 +314,29 @@ describe("rc.6 contract: real @deepseek-ai/dsh-session dist", () => {
     // this test's name stays literal instead of assumed.
     const boundary = SessionSeq(0);
     expect(boundary === 0).toBe(true);
-    const child = sessions.fork(session, boundary);
-    expect(child).toBeDefined();
-    expect(child.id).not.toBe(session.id);
+    const child = await forkDshSession(ctx, session, boundary);
+    disposers.push(() => child.dispose());
+    expect(child.session).toBeDefined();
+    expect(child.session.id).not.toBe(session.id);
   });
 
-  it("(d) create reads meta.cwd, not a top-level directory", async () => {
-    const { sessions } = await mountStore();
-
-    const withDirectory = sessions.create(undefined, {
-      directory: "/tmp/rolebox-rc6-ignored",
-    } as never);
-    expect(withDirectory.header.cwd).toBeUndefined();
-
-    const withMeta = sessions.create(undefined, {
-      meta: { cwd: "/tmp/rolebox-rc6" },
-    });
-    expect(withMeta.header.cwd).toBe("/tmp/rolebox-rc6");
+  it("(d) create meta.cwd reaches the session header", async () => {
+    const { ctx } = await mountStore();
+    const session = await liveSession(ctx, "with-cwd", { cwd: "/tmp/rolebox-rc6" });
+    expect(session.header.cwd).toBe("/tmp/rolebox-rc6");
   });
 
   it("(e) session.header exposes version:number, not formatVersion", async () => {
-    const { sessions } = await mountStore();
-    const session = sessions.create();
+    const { ctx } = await mountStore();
+    const session = await liveSession(ctx);
     const header = session.header as unknown as Record<string, unknown>;
     expect(typeof header.version).toBe("number");
     expect("formatVersion" in header).toBe(false);
   });
 
   it("(f) an appended event envelope is {type,seq,time:number,data}", async () => {
-    const { sessions } = await mountStore();
-    const session = sessions.create();
+    const { ctx } = await mountStore();
+    const session = await liveSession(ctx);
     const event = session.append("request/context", requestContext());
     expect(Object.keys(event).sort()).toEqual(["data", "seq", "time", "type"]);
     expect(event.type).toBe("request/context");
@@ -341,8 +346,8 @@ describe("rc.6 contract: real @deepseek-ai/dsh-session dist", () => {
   });
 
   it("(g) a log-only payload is stored verbatim; user/message data IS the UserMessage", async () => {
-    const { sessions } = await mountStore();
-    const session = sessions.create();
+    const { ctx } = await mountStore();
+    const session = await liveSession(ctx);
 
     // `todo/write` is still a real harness session-event sub-type, but the
     // installed map does not declare it (see the vocabulary note), so
@@ -372,8 +377,8 @@ describe("rc.6 contract: real @deepseek-ai/dsh-session dist", () => {
     expect(KNOWN_SESSION_EVENT_TYPES.has("rolebox/active-role")).toBe(false);
     expect(KNOWN_SESSION_EVENT_TYPES.has("user/message")).toBe(true);
 
-    const { sessions } = await mountStore();
-    const session = sessions.create();
+    const { ctx } = await mountStore();
+    const session = await liveSession(ctx);
     // `rolebox/active-role` is outside the rc.6 `SessionEventMap`, so the
     // append surface is invoked through a structural cast (rolebox does the
     // same via its duck-typed store).
@@ -415,7 +420,7 @@ describe("rc.6 contract: real @deepseek-ai/dsh-session dist", () => {
     // so the real persistence vocabulary gate can reload the session, and the
     // selection round-trips through the sidecar alone.
     const { ctx, sessions } = await mountStore();
-    const session = sessions.create("s1" as never);
+    const session = await liveSession(ctx, "s1");
     session.append("request/context", requestContext());
 
     const tempDir = mkdtempSync(join(tmpdir(), "rc6-active-role-"));

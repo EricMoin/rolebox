@@ -1,11 +1,37 @@
 # dsh (DeepSeek Harness) Plugin Contract
 
-## Current 0.2.x compatibility
+## Current 0.3.x compatibility
 
-The runtime is verified against the installed `0.2.2-rc.5` packages (Cordis
-`4.1.0`) and a built source checkout. Source hosts have changed several
-extension points, so the adapter supports both APIs:
+The runtime is verified against the installed `0.3.0-rc.4` packages (Cordis
+`4.2.1`) and a built source checkout. The 0.2.x adapter branches are retained
+for older hosts; the same extension points changed across lines, so the adapter
+supports both APIs:
 
+- DSH 0.3.x mounts the native tool registry with
+  `@deepseek-ai/dsh-tool-registry-native` and selects it through
+  `ctx.tools.setRoot`; the old scoped executor (`ctx.tools.setExecutor`,
+  `@deepseek-ai/dsh-tool-executor-native`) is the 0.2.x branch. The registry
+  path exposes the declaring agent's `getAll(parent)` catalog, filters the
+  model's tool list before DSH captures the step, and enforces the compiled
+  node role's task-tool grant at execution. `tools.execute` takes a captured
+  `toolStep` (0.2.x used `toolSet`).
+- DSH 0.3.x moves the session service to `@deepseek-ai/dsh-session-store` and
+  creates/forks sessions through `ctx.sessionData`
+  (`@deepseek-ai/dsh-session-data-persisted`) with
+  `ctx.sessions.prepare(data, { mode: "create" })`, `data.flush()`,
+  `ctx.sessions.enter(session)` and `ctx.sessions.announce(session)`. The
+  SessionStore no longer exposes `create`/`fork`; rolebox uses the
+  `sessionData` path when present and falls back to the 0.2.x `create`/`fork`
+  methods otherwise. A created Session data handle closes when the host emits
+  `session/disposed`.
+- DSH 0.3.x `system-prompt/assemble` carries `{ session, scope, signal }` (and
+  the agent loop still passes `agent`/`session` through `assembleContextFor`).
+  Rolebox resolves the session from explicit `sessionID`/`sessionId`, then
+  `session.id`, then `agent.id`.
+- On DSH 0.3.x an undisclosed main-session tool call is refused by host step
+  admission (`UNKNOWN_TOOL`) before `tools/pre-execute`; the model exposes a
+  tool with `role_tools` (action `describe`) for the next step. The pre-0.3
+  scoped-executor path keeps the automatic-disclosure notice.
 - Published rc3 reads activation task options from `spec.request`; current
   source hosts read `spec.parent`, `spec.prompt` and the other task options
   directly. Graph and loop dispatch send the same composed task in both
@@ -15,25 +41,11 @@ extension points, so the adapter supports both APIs:
   `listDescendants`, accepting only direct-child rows owned by the declaring
   parent. Nested descendants and diagnostic rows cannot establish an execution
   binding; missing, ambiguous or unreadable matches remain `unknown`.
-- Published rc3 exposes `ctx.tools.presentAs("native")` and includes `tools`
-  in the `system-prompt/assemble` waterfall. `0.2.2-rc.5` removes that
-  presentation call, rejects the old tools-service `mode` option and takes
+- Published rc3 exposes `ctx.tools.presentAs("native")`; `0.2.2-rc.5` removes
+  that presentation call, rejects the old tools-service `mode` option and takes
   complete tool batches through an executor plugin. Rolebox treats
   `presentAs` as optional, mounts no host executor itself, and invokes tools
   through the host's pipeline.
-- Hosts with `ctx.tools.setExecutor` use a scoped executor. Their assembly waterfall
-  carries text presentation only; provider-owned tool schemas are assembled
-  separately. Each graph worker selects the host's native executor and filters
-  its `describe` input by the resolved node role's task-tool grant. The
-  execution guard remains active.
-- DSH `0.2.3-alpha.3` selects a tool registry with `ctx.tools.setRoot`.
-  Rolebox reads the declaring agent's scoped `getAll(parent)` catalog and
-  applies the `tools` map of the role bound to the compiled graph node.
-  The declaring role's execution guard governs its own calls even when a
-  denied tool still appears in its host schema. The worker's root filters the model's
-  tool list before DSH captures the step. The guard checks the live grant
-  again when a tool runs. Earlier hosts supply the parent catalog through
-  `schemas(parent)`.
 - Worker discovery and code subcalls use the host invocation pipeline, keeping
   the original agent, parent token, cancellation and step tool admission.
   Executor modules resolve through the host plugin loader.
@@ -105,9 +117,8 @@ for changes to the model-facing tools and guidance.
 
 The source check in §9 covers the registry, Loader and Cordis service-read hook.
 It passed on DSH `0.2.1-alpha.3`, `0.2.1-rc.3` and `0.2.3-alpha.2`.
-The SDK graph smoke runs against the installed `0.2.2-rc.5` packages;
-the runtime contract and Web picker were also exercised on DSH Desktop
-`0.2.2-rc.5`.
+The SDK graph smoke runs against the installed `0.3.0-rc.4` packages; earlier
+releases were exercised on the `0.2.2-rc.5` line.
 The runtime contract test uses the actual Web registry, native
 preset declaration and Cordis Loader from a built public
 [DeepSeek Harness checkout](https://github.com/deepseek-ai/deepseek-harness).
@@ -601,23 +612,31 @@ view of the tool.
 
 ## 4. Sessions, agents, and subagents — public APIs needed by the adapters
 
-### 4.1 `ctx.sessions` — session lifecycle (`@deepseek-ai/dsh-session`, source)
+### 4.1 `ctx.sessions` — session lifecycle (`@deepseek-ai/dsh-session-store`, source)
 
-Mounted by `await ctx.plugin(dshSession)` → `ctx.sessions` is a `SessionStore`
-(`source:packages/core/session/src/index.ts`):
+On DSH 0.3.x the store plugin is `@deepseek-ai/dsh-session-store`; mounting it
+provides `ctx.sessions` as a `SessionStore`. Session creation and forking moved
+to the SessionData service (`ctx.sessionData`, provided by
+`@deepseek-ai/dsh-session-data-persisted`): `create(id, meta)` /
+`create(header)` returns writable Session data, `data.fork(childId, { at, meta })`
+returns a child's data, and a caller publishes a Session with `prepare`,
+`flush`, `enter` and `announce`.
 
 ```ts
 class SessionStore extends Service {
-  create(id?: SessionId, options?: CreateSessionOptions): Session;          // :930
-  prepare(id?: SessionId, options?: PrepareSessionOptions): Session;        // :962
-  enter(session): () => void;                                               // :1028
-  announce(session): void;                                                  // :1083
-  flush(session): Promise<boolean>;                                         // :1137
-  get(id): Session | undefined;                                             // :1170
-  list(): Session[];                                                        // :1178
-  fork(source, boundary?, childSessionId?): Session;                        // :1196
+  prepare(data, { mode: "create" | "restore" }): Session;
+  enter(session): () => void;
+  announce(session): void;
+  flush(session): Promise<boolean>;
+  get(id): Session | undefined;
+  list(): Session[];
 }
 ```
+
+Older 0.2.x hosts (mounted from `@deepseek-ai/dsh-session` itself) also expose
+`create(id?, options?)` and `fork(source, boundary?, childSessionId?)`; rolebox
+keeps that branch when those methods exist. The structural contract consumed by
+rolebox is in `src/platform/adapters/dsh/session/session-types.ts`.
 
 `Session` class (`source:packages/core/session/src/index.ts`):
 
@@ -629,9 +648,9 @@ class Session {
   get seq(): SessionLogOffset;                     // :662 — next seq == log length
   get surface(): SessionSurface;                   // :452
   readonly header: SessionHeader;                  // :464 — format version, cwd, lineage, seed boundary
-  snapshotEvents(fromSeq?, toSeqExclusive?): readonly SessionEvent[]; // pinned 0.2.2-rc.5
-  eventAt(seq): SessionEvent | undefined;          // pinned 0.2.2-rc.5
-  ownEvents(): readonly SessionEvent[];            // pinned 0.2.2-rc.5
+  snapshotEvents(fromSeq?, toSeqExclusive?): readonly SessionEvent[]; // present in 0.3.0-rc.4 (deprecated)
+  eventAt(seq): SessionEvent | undefined;          // present in 0.3.0-rc.4 (deprecated)
+  ownEvents(): readonly SessionEvent[];            // present in 0.3.0-rc.4 (deprecated)
   append<T>(type, data, ...opts): SessionEvent<T>; // :703 — message append
   deriveMessages(): Message[];                     // :825 — LLM history from surface
   requestHeader(): EpochHeader | undefined;        // :769
@@ -639,7 +658,7 @@ class Session {
 }
 ```
 
-The pinned `@deepseek-ai/dsh-session@0.2.2-rc.5` `Session` exposes **no public
+The pinned `@deepseek-ai/dsh-session@0.3.0-rc.4` `Session` exposes **no public
 `events` property**; read the log through `snapshotEvents()` / `eventAt()` /
 `ownEvents()`. Event envelopes carry `{ type, seq, time: number, data }`, and
 `SessionStore.list()` returns sessions in creation order (oldest first).
@@ -668,7 +687,7 @@ The pinned `@deepseek-ai/dsh-session@0.2.2-rc.5` `Session` exposes **no public
 Live round-trip:
 
 ```
-live: ctx.sessions.create() → session-1 (auto id), seq 0
+live: const data = await ctx.sessionData.create(SessionId("s-1")); const s = ctx.sessions.prepare(data, {mode:'create'}); await data.flush(); const detach = ctx.sessions.enter(s); ctx.sessions.announce(s) → seq 0
 live: s.append('user/message', {content:[{type:'text',text:'hello'}], source:{kind:'user'}}, {surfaceOp:'append'})
 live: s.append('assistant/message', {turn, step, message:{role:'assistant', content, source:{kind:'model',provider,model}}, stream:[]}, {surfaceOp:'append'})
 live: s.append('tool/result', {turn, step, message:{role:'user', content:[{type:'tool-result',...}], source:{kind:'tool',callId}}, isError:false}, {surfaceOp:'append'})
@@ -688,7 +707,7 @@ but must not extend the harness's event vocabulary. The boundary is:
 
 - **MAY read harness logs.** Reading the session log through
   `session.snapshotEvents()` (or `eventAt()` / `ownEvents()`; the pinned
-  `@deepseek-ai/dsh-session@0.2.2-rc.5` `Session` has no public `events`
+  `@deepseek-ai/dsh-session@0.3.0-rc.4` `Session` has no public `events`
   property) / subscribing to `session/event` is permitted and is how rolebox
   derives session status, todos, and diffs (`session.ts`, via the shared
   `sessionEvents()` helper which prefers `snapshotEvents()` and keeps a legacy

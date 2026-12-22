@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import type { ToolCallId } from "@deepseek-ai/dsh-llm";
+import PersistedSessionDataService from "@deepseek-ai/dsh-session-data-persisted";
+import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime, { type ToolDefinition } from "@deepseek-ai/dsh-tools";
-import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
+import { NativeToolRegistry } from "@deepseek-ai/dsh-tool-registry-native";
 import { DshToolFactory } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 import { defineTool } from "../../../../../src/platform/ports/tool-factory.ts";
 import { createInteractiveTerminalTool } from "../../../../../src/terminal/interactive-terminal-tool.ts";
@@ -15,11 +17,11 @@ describe("DSH presentation metadata with the installed tool runtime", () => {
 
   beforeEach(async () => {
     ctx = new Context();
-    for (const plugin of [SystemPrompt, ToolRuntime]) {
+    for (const plugin of [PersistedSessionDataService, SessionProjectionRegistry, SystemPrompt, ToolRuntime]) {
       const fiber = await ctx.plugin(plugin, {});
       cleanups.push(() => fiber.dispose());
     }
-    cleanups.push(ctx.tools.setExecutor(new NativeToolExecutor(ctx)));
+    cleanups.push(ctx.tools.setRoot(new NativeToolRegistry()));
   });
 
   afterEach(async () => {

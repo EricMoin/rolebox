@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Context, Service } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import type { ToolCallId } from "@deepseek-ai/dsh-llm";
+import PersistedSessionDataService from "@deepseek-ai/dsh-session-data-persisted";
+import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
-import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
+import { NativeToolRegistry } from "@deepseek-ai/dsh-tool-registry-native";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -90,11 +92,11 @@ function alive(pid: number) {
 
 async function fixture(takenHover = false) {
   const ctx = new Context();
-  for (const plugin of [SystemPrompt, ToolRuntime]) {
+  for (const plugin of [PersistedSessionDataService, SessionProjectionRegistry, SystemPrompt, ToolRuntime]) {
     const fiber = await ctx.plugin(plugin, {});
     cleanups.push(() => fiber.dispose());
   }
-  cleanups.push(ctx.tools.setExecutor(new NativeToolExecutor(ctx)));
+  cleanups.push(ctx.tools.setRoot(new NativeToolRegistry()));
   ctx.provide("loader", { import: (name: string) => import(name) });
   const sessions = new Sessions(ctx);
   const workingDirectory = new WorkingDirectory(ctx);
@@ -121,7 +123,21 @@ async function fixture(takenHover = false) {
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, "index.ts"), 'export const answer: number = "bad";\n');
     writeFileSync(join(root, "package.json"), "{}\n");
-    const value = { id, header: { cwd: root }, events: [] as { type: string; data?: unknown }[] };
+    const value = {
+      id,
+      header: { cwd: root },
+      events: [] as { type: string; data?: unknown }[],
+      seq: 0,
+      readonlyView() {
+        return {
+          header: { cwd: root },
+          inheritedEventCount: 0,
+          seq: 0,
+          snapshotEvents: () => [],
+          getState: () => undefined,
+        };
+      },
+    };
     sessions.entries.set(id, value);
     return { id, session: value } as unknown as Agent;
   }
@@ -146,7 +162,7 @@ async function fixture(takenHover = false) {
   }
   function changeWorkspace(agent: Agent, root: string) {
     const value = sessions.get(String(agent.id))!;
-    const event = { type: "working-directory/change", data: { cwd: root } };
+    const event = { type: "working-directory/change", data: { cwd: root }, seq: 0, time: Date.now() };
     value.events.push(event);
     ctx.emit("session/event", value as never, event as never);
   }
@@ -484,7 +500,7 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     const f = await fixture();
     const root = join(directory, "project & + $ , ; = @");
     const agent = f.session("main", root);
-    const names = f.ctx.tools.schemas().map(tool => tool.name);
+    const names = f.ctx.tools.getAll(agent).map(tool => tool.name);
     expect(names).toHaveLength(32);
     expect([...LSP_TOOL_CASES.map(([name]) => name), "lsp_servers", "lsp_hover", "lsp_restart_server"].sort()).toEqual([...names].sort());
     const detected = await f.call("lsp_servers", {}, agent);

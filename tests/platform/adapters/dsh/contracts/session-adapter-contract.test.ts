@@ -13,22 +13,27 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
-import SessionStore, { SessionId } from "@deepseek-ai/dsh-session";
+import { SessionId } from "@deepseek-ai/dsh-session";
 import { DshSessionAdapter } from "../../../../../src/platform/adapters/dsh/session/session.ts";
-import type { DshSessionStoreLike } from "../../../../../src/platform/adapters/dsh/session/session.ts";
+import type { DshSessionDataLike, DshSessionStoreLike } from "../../../../../src/platform/adapters/dsh/session/session.ts";
+import { createDshSession, mountDshSessionHost } from "../../../../helpers/dsh-session-host.ts";
 
-let fibers: Array<{ dispose(): void }> = [];
+let disposers: Array<() => void | Promise<void>> = [];
 
-afterEach(() => {
-  for (const fiber of fibers) fiber.dispose();
-  fibers = [];
+afterEach(async () => {
+  for (const dispose of disposers.splice(0).reverse()) await dispose();
 });
 
 async function mountStore() {
   const ctx = new Context();
-  const fiber = await ctx.plugin(SessionStore as never, {} as never);
-  fibers.push(fiber as unknown as { dispose(): void });
-  return ctx.sessions;
+  disposers.push(() => ctx.fiber.dispose());
+  const host = await mountDshSessionHost(ctx);
+  disposers.push(() => host.dispose());
+  return ctx;
+}
+
+function sessionDataOf(ctx: Context): DshSessionDataLike {
+  return (ctx as unknown as { get(name: string): unknown }).get("sessionData") as DshSessionDataLike;
 }
 
 function appendTodo(session: { append(type: never, data: never): unknown }, todos: unknown[]): void {
@@ -37,10 +42,10 @@ function appendTodo(session: { append(type: never, data: never): unknown }, todo
 
 /** Mount the real SessionStore and seed one complete turn with tool activity. */
 async function seedRealSession() {
-  const sessions = await mountStore();
-  const session = sessions.create(SessionId("real-session"), {
-    meta: { cwd: "/repo/real" },
-  });
+  const ctx = await mountStore();
+  const created = await createDshSession(ctx, SessionId("real-session"), { cwd: "/repo/real" });
+  disposers.push(() => created.dispose());
+  const { session } = created;
 
   session.append("turn/start", { turn: 1 });
   appendTodo(session, [
@@ -106,8 +111,8 @@ async function seedRealSession() {
   );
   session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
 
-  const adapter = new DshSessionAdapter(sessions as unknown as DshSessionStoreLike);
-  return { sessions, session, adapter, userEvent };
+  const adapter = new DshSessionAdapter(ctx.sessions as unknown as DshSessionStoreLike, { sessionData: sessionDataOf(ctx) });
+  return { ctx, sessions: ctx.sessions, session, adapter, userEvent };
 }
 
 describe("DshSessionAdapter against the real installed Session", () => {
@@ -179,15 +184,14 @@ describe("DshSessionAdapter against the real installed Session", () => {
   });
 
   it("derives busy status from a real Session with an open turn", async () => {
-    const sessions = await mountStore();
-    const busy = sessions.create(SessionId("busy-session"), {
-      meta: { cwd: "/repo/real" },
-    });
+    const ctx = await mountStore();
+    const busyCreated = await createDshSession(ctx, SessionId("busy-session"), { cwd: "/repo/real" });
+    disposers.push(() => busyCreated.dispose());
+    const busy = busyCreated.session;
     busy.append("turn/start", { turn: 1 });
-    const idle = sessions.create(SessionId("idle-session"), {
-      meta: { cwd: "/repo/real" },
-    });
-    const adapter = new DshSessionAdapter(sessions as unknown as DshSessionStoreLike);
+    const idleCreated = await createDshSession(ctx, SessionId("idle-session"), { cwd: "/repo/real" });
+    disposers.push(() => idleCreated.dispose());
+    const adapter = new DshSessionAdapter(ctx.sessions as unknown as DshSessionStoreLike, { sessionData: sessionDataOf(ctx) });
     expect(await adapter.status("busy-session")).toEqual({ type: "busy" });
     expect(await adapter.status("idle-session")).toEqual({ type: "idle" });
   });

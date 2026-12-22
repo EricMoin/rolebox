@@ -16,8 +16,8 @@ import { pathToFileURL } from "node:url";
 import type { BenchmarkHostPlugin } from "../types.ts";
 
 export const corePackages = [
-  "cordis", "dsh-session", "dsh-agent", "dsh-llm", "dsh-system-prompt",
-  "dsh-tools", "dsh-tool-executor-native", "dsh-subagent", "dsh-agent-loop", "dsh-skill", "dsh-tool-skill", "dsh-subagent-spawn",
+  "cordis", "dsh-session-store", "dsh-session-data-persisted", "dsh-agent", "dsh-llm", "dsh-system-prompt",
+  "dsh-tools", "dsh-tool-registry-native", "dsh-subagent", "dsh-agent-loop", "dsh-skill", "dsh-tool-skill", "dsh-subagent-spawn",
   "dsh-fs-local", "dsh-working-directory", "dsh-session-projection", "dsh-session-persistence-jsonl",
 ] as const;
 
@@ -479,13 +479,13 @@ export async function bootstrapDshHost(options: DshHostBootstrapOptions): Promis
     root: options.sessionRoot ?? join(options.workspace, ".rolebox", "sessions"),
     compression: "none",
   });
-  for (const name of ["dsh-session", "dsh-agent", "dsh-llm", "dsh-system-prompt", "dsh-subagent", "dsh-skill", "dsh-session-projection"]) {
+  for (const name of ["dsh-session-store", "dsh-session-data-persisted", "dsh-session-projection", "dsh-agent", "dsh-llm", "dsh-system-prompt", "dsh-subagent", "dsh-skill"]) {
     mount(modules[name]!.default);
   }
   mount(modules["dsh-fs-local"]!.default, { cwd: options.workspace });
   mount(modules["dsh-working-directory"]!.default, { defaultDirectory: options.workspace });
   mount(modules["dsh-tools"]!.default);
-  mount(modules["dsh-tool-executor-native"]!.default ?? modules["dsh-tool-executor-native"]);
+  mount(modules["dsh-tool-registry-native"]!.default ?? modules["dsh-tool-registry-native"]);
   if (runtime.workspaceModules) {
     const policy = await import(pathToFileURL(runtime.workspaceModules.policy).href);
     const tools = await import(pathToFileURL(runtime.workspaceModules.tools).href);

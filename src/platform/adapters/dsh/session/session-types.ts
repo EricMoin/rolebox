@@ -69,23 +69,48 @@ export interface DshSessionLike {
     opts?: Record<string, unknown>,
   ): DshSessionEventLike;
   deriveMessages(): DshMessageLike[];
+  readonlyView?(): DshSessionDataViewLike;
   readonly [key: string]: unknown;
 }
 
 /** Structural `SessionStore` from `@deepseek-ai/dsh-session` (§4.1). */
 export interface DshSessionStoreLike {
-  create(
+  create?(
     id?: string,
     options?: Record<string, unknown>,
   ): DshSessionLike;
   get(id: string): DshSessionLike | undefined;
   list(): DshSessionLike[];
-  fork(
+  fork?(
     source: DshSessionLike,
     boundary?: number,
     childSessionId?: string,
   ): DshSessionLike;
+  prepare?(data: unknown, options: { mode: "create" | "restore" }): DshSessionLike;
+  enter?(session: DshSessionLike): () => void;
+  announce?(session: DshSessionLike): void;
   flush?(session: DshSessionLike): Promise<boolean>;
+}
+
+/** Writable Session data handle created by the dsh 0.3 `ctx.sessionData` service. */
+export interface DshSessionDataHandleLike {
+  flush?(): Promise<void>;
+  close?(): Promise<void>;
+}
+
+export interface DshSessionDataViewLike {
+  fork(
+    childId: string,
+    options: { at: number; meta?: Record<string, unknown> },
+  ): Promise<DshSessionDataHandleLike>;
+}
+
+/** Structural `SessionDataService` (`ctx.sessionData`) from dsh 0.3. */
+export interface DshSessionDataLike {
+  create(
+    id: string,
+    meta?: Record<string, unknown>,
+  ): Promise<DshSessionDataHandleLike>;
 }
 
 /**
@@ -156,4 +181,8 @@ export interface DshSessionAdapterOptions {
    * live agent; absent, `prompt()` keeps its documented no-op.
    */
   promptInjector?: DshPromptInjector;
+  /** dsh 0.3 `ctx.sessionData` service used when the Store no longer creates or forks sessions itself. */
+  sessionData?: DshSessionDataLike;
+  /** Subscribe to host session disposal so created Session data handles can close. */
+  onSessionDisposed?: (listener: (sessionId: string) => void) => () => void;
 }

@@ -278,15 +278,19 @@ describe("DSH primary role discovery", () => {
   async function mountExecutorPipeline() {
     const { Context } = await import("@deepseek-ai/cordis");
     const { default: dshSystemPrompt } = await import("@deepseek-ai/dsh-system-prompt");
+    const { default: dshSessionData } = await import("@deepseek-ai/dsh-session-data-persisted");
+    const { default: dshProjection } = await import("@deepseek-ai/dsh-session-projection");
     const { default: dshTools, defineTool } = await import("@deepseek-ai/dsh-tools");
-    const { NativeToolExecutor } = await import("@deepseek-ai/dsh-tool-executor-native");
+    const { ToolStep } = await import("@deepseek-ai/dsh-tools/pipeline");
+    const { NativeToolRegistry } = await import("@deepseek-ai/dsh-tool-registry-native");
     const { createScope } = await import("@deepseek-ai/dsh-scope");
     const ctx = new Context();
     try {
+      await ctx.plugin(dshSessionData);
+      await ctx.plugin(dshProjection);
       await ctx.plugin(dshSystemPrompt);
       await ctx.plugin(dshTools);
-      const nativeExecutor = new NativeToolExecutor(ctx);
-      ctx.tools.setExecutor(nativeExecutor);
+      ctx.tools.setRoot(new NativeToolRegistry());
       ctx.provide("agentPresets", { composedPreset: () => "rolebox-workbench" } as never);
 
       const approvalSpy = vi.fn(() => ({ kind: "ask" as const, reason: "confirm bash" }));
@@ -313,7 +317,7 @@ describe("DSH primary role discovery", () => {
         inject: ["tools", "agentPresets"],
         apply(owner: InstanceType<typeof Context>) { agent.ctx = createScope(owner, agent).ctx as unknown as DshWorkerAgent["ctx"]; },
       });
-      const createExecutor = Object.assign(() => ({ executor: new NativeToolExecutor(ctx) as unknown as DshWorkerToolExecutor, invoke: async () => ({}) }), {
+      const createExecutor = Object.assign(() => ({ registry: new NativeToolRegistry() as never, invoke: async () => ({}), captureStep() {} }), {
         parentScopeOf: () => undefined,
       });
       const discovery = installDshRoleToolDiscovery({
@@ -333,6 +337,7 @@ describe("DSH primary role discovery", () => {
         agent,
         runtimeAgent: agent as never,
         signal: new AbortController().signal,
+        ToolStep,
         approvalSpy,
         bashRun,
         async dispose() {
@@ -346,20 +351,18 @@ describe("DSH primary role discovery", () => {
     }
   }
 
-  it("intercepts undisclosed calls before earlier approval hooks on the real DSH executor pipeline", async () => {
+  it("refuses undisclosed calls at host step admission before earlier approval hooks", async () => {
     const p = await mountExecutorPipeline();
     try {
-      const step1 = await p.ctx.tools.resolve({ agent: p.runtimeAgent, signal: p.signal, modelSelection: { provider: "p", model: "m" } });
+      const step1 = p.ToolStep.capture(p.ctx.tools, p.runtimeAgent);
       const firstBatch = await p.ctx.tools.execute({
         agent: p.runtimeAgent,
         calls: [{ type: "tool-call", id: "c1" as never, name: "bash", arguments: "{}" }],
         signal: p.signal,
-        toolSet: step1,
+        toolStep: step1,
       });
-      step1.dispose();
       expect(firstBatch.results[0].result.isError).toBe(true);
-      expect(firstBatch.results[0].result.error?.info?.code).toBe("TOOL_DISCLOSED");
-      expect(firstBatch.results[0].result.error?.message).toContain("Run shell commands");
+      expect(firstBatch.results[0].result.error?.info?.code).toBe("UNKNOWN_TOOL");
       expect(p.approvalSpy).not.toHaveBeenCalled();
       expect(p.bashRun).not.toHaveBeenCalled();
     } finally {
@@ -367,30 +370,28 @@ describe("DSH primary role discovery", () => {
     }
   });
 
-  it("exposes the disclosed tool on the next real registry step and reaches normal approval policy", async () => {
+  it("exposes a described tool on the next real registry step and reaches normal approval policy", async () => {
     const p = await mountExecutorPipeline();
     try {
-      const step1 = await p.ctx.tools.resolve({ agent: p.runtimeAgent, signal: p.signal, modelSelection: { provider: "p", model: "m" } });
-      const firstBatch = await p.ctx.tools.execute({
+      const step1 = p.ToolStep.capture(p.ctx.tools, p.runtimeAgent);
+      const described = await p.ctx.tools.execute({
         agent: p.runtimeAgent,
-        calls: [{ type: "tool-call", id: "c1" as never, name: "bash", arguments: "{}" }],
+        calls: [{ type: "tool-call", id: "c1" as never, name: "role_tools", arguments: JSON.stringify({ action: "describe", name: "bash" }) }],
         signal: p.signal,
-        toolSet: step1,
+        toolStep: step1,
       });
-      step1.dispose();
-      expect(firstBatch.results[0].result.isError).toBe(true);
+      expect(described.results[0].result.isError).toBe(false);
 
       // Next step now exposes bash and reaches normal approval / execution policy.
-      const step2 = await p.ctx.tools.resolve({ agent: p.runtimeAgent, signal: p.signal, modelSelection: { provider: "p", model: "m" } });
-      const assembled = await p.ctx.systemPrompt.assemble({ scope: p.agent, toolSet: step2 });
+      const step2 = p.ToolStep.capture(p.ctx.tools, p.runtimeAgent);
+      const assembled = await p.ctx.systemPrompt.assemble({ scope: p.agent, toolStep: step2 });
       expect(assembled.tools.map(s => s.name)).toContain("bash");
       const secondBatch = await p.ctx.tools.execute({
         agent: p.runtimeAgent,
         calls: [{ type: "tool-call", id: "c2" as never, name: "bash", arguments: "{}" }],
         signal: p.signal,
-        toolSet: step2,
+        toolStep: step2,
       });
-      step2.dispose();
       expect(p.approvalSpy).toHaveBeenCalledTimes(1);
       expect(secondBatch.results[0].result.isError).toBe(true);
       expect(secondBatch.results[0].result.error?.info?.code).toBe("APPROVAL_UNAVAILABLE");

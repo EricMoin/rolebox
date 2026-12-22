@@ -84,6 +84,7 @@ export default async function (pi) {
     settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }), tools: ["graph_declare", "graph_status", "graph_audit", "graph_control"] });
   session = created.session;
   assert.equal(created.extensionsResult.errors.length, 0, JSON.stringify(created.extensionsResult.errors));
+  await session.bindExtensions({ mode: "print" });
   if (restoreRoot) {
     faux.setResponses([fauxAssistantMessage(fauxToolCall("graph_status", { scope: "all", format: "json" }), { stopReason: "toolUse" }), fauxAssistantMessage("restored")]);
     await session.prompt("Read the restored graphs through the registered tool.");
@@ -175,6 +176,7 @@ export default async function (pi) {
   await restoredLoader.reload();
   session = (await createAgentSession({ cwd: root, agentDir, modelRuntime: runtime, model, resourceLoader: restoredLoader, sessionManager: manager,
     settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }), tools: ["graph_status"] })).session;
+  await session.bindExtensions({ mode: "print" });
   for (const name of ["pi.restart", "pi.restart-natural"]) {
     writeFileSync(join(root, name + ".release"), "ready");
     // Under loaded CI runners the remount plus restored-session resume can exceed 30s even

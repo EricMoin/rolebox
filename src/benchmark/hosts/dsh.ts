@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { createLogger } from "../../log/index.ts";
 import { join } from "node:path";
 import type { DshPluginContext, DshPluginDisposer } from "../../entries/dsh.ts";
 import { getDataDir } from "../../cli/paths.ts";
@@ -64,6 +65,7 @@ import {
 
 export { doctorDshRuntime, resolveDshRuntime, type DshRuntime } from "./dsh-runtime.ts";
 
+const log = createLogger("benchmark:dsh");
 const MAX_TURN_OUTPUT = 1_048_576;
 const MAX_TOTAL_TURNS = 7 * 1_048_576;
 const SETTLEMENT_POLL_MS = 200;
@@ -287,7 +289,7 @@ function handleSessionEvent(
       run.drivenTurns.add(turn);
       if (!run.fallbackLogged) {
         run.fallbackLogged = true;
-        console.warn("[benchmark] agent/inbox/claimed is unavailable; falling back to turn/start attribution for the driven episode.");
+        log.warn("[benchmark] agent/inbox/claimed is unavailable; falling back to turn/start attribution for the driven episode.");
       }
     }
   }

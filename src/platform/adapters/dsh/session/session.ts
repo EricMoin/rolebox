@@ -59,6 +59,7 @@
  * @module
  */
 
+import { randomUUID } from "node:crypto";
 import type { Logger } from "../../../../logger.ts";
 import type { ILogObj } from "../../../../logger.ts";
 import { createSubLogger } from "../../../../logger.ts";
@@ -69,6 +70,8 @@ export type {
   DshMessageLike,
   DshPromptInjector,
   DshSessionAdapterOptions,
+  DshSessionDataHandleLike,
+  DshSessionDataLike,
   DshSessionEventLike,
   DshSessionLike,
   DshSessionStoreLike,
@@ -76,6 +79,8 @@ export type {
 import type {
   DshSessionAdapterOptions,
   DshPromptInjector,
+  DshSessionDataHandleLike,
+  DshSessionDataLike,
   DshSessionLike,
   DshSessionStoreLike,
   DshMessageLike,
@@ -107,6 +112,9 @@ import type {
 export class DshSessionAdapter implements ISessionClient {
   private readonly _log: Logger<ILogObj>;
   private readonly _promptInjector?: DshPromptInjector;
+  private readonly _sessionData?: DshSessionDataLike;
+  private readonly _dataHandles = new Map<string, { data: DshSessionDataHandleLike; detach: () => void }>();
+  private readonly _unsubscribeDisposed?: () => void;
 
   /**
    * @param store   - The dsh `SessionStore` service (`ctx.sessions`).
@@ -118,6 +126,92 @@ export class DshSessionAdapter implements ISessionClient {
   ) {
     this._log = createSubLogger(options?.loggerName ?? "dsh-session");
     this._promptInjector = options?.promptInjector;
+    this._sessionData = options?.sessionData;
+    this._unsubscribeDisposed = options?.onSessionDisposed?.((sessionId) => this.releaseSessionData(sessionId));
+  }
+
+  private releaseSessionData(sessionId: string): void {
+    const entry = this._dataHandles.get(sessionId);
+    if (!entry) return;
+    this._dataHandles.delete(sessionId);
+    try { entry.detach(); } catch { /* store already detached */ }
+    void Promise.resolve(entry.data.close?.()).catch((error: unknown) => {
+      this._log.debug("session data close failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
+    });
+  }
+
+  private publishSessionData(
+    data: DshSessionDataHandleLike,
+    directory: string | undefined,
+    parentID?: string,
+  ): SessionInfo | null {
+    const prepare = this.store.prepare;
+    const enter = this.store.enter;
+    const announce = this.store.announce;
+    if (!prepare || !enter || !announce) return null;
+    let session: DshSessionLike;
+    try {
+      session = prepare.call(this.store, data, { mode: "create" });
+    } catch (error) {
+      void Promise.resolve(data.close?.()).catch(() => {});
+      throw error;
+    }
+    return this._finishPublish(session, data, directory, parentID);
+  }
+
+  private _finishPublish(
+    session: DshSessionLike,
+    data: DshSessionDataHandleLike,
+    directory: string | undefined,
+    parentID?: string,
+  ): SessionInfo {
+    const enter = this.store.enter!;
+    const announce = this.store.announce!;
+    const detach = enter.call(this.store, session);
+    try {
+      announce.call(this.store, session);
+    } catch (error) {
+      detach();
+      void Promise.resolve(data.close?.()).catch(() => {});
+      throw error;
+    }
+    this._dataHandles.set(session.id, { data, detach });
+    const info = mapDshSessionInfo(session, directory);
+    if (parentID) info.parentID = parentID;
+    return info;
+  }
+
+  private async createWithSessionData(options: {
+    directory: string;
+    parentID?: string;
+  }): Promise<SessionInfo | null> {
+    if (!this._sessionData) return null;
+    const id = randomUUID();
+    const meta: Record<string, unknown> = {};
+    if (options.directory) meta.cwd = options.directory;
+    if (options.parentID) meta.parentSession = options.parentID;
+    const data = await this._sessionData.create(id, meta);
+    return this.publishSessionData(data, options.directory, options.parentID);
+  }
+
+  private async forkWithSessionData(
+    source: DshSessionLike,
+    id: string,
+    options?: { directory?: string; messageID?: string },
+  ): Promise<SessionInfo | null> {
+    const view = source.readonlyView?.();
+    if (!view) return null;
+    let boundary: number | undefined;
+    if (options?.messageID !== undefined) {
+      boundary = this.resolveBoundarySeq(source, options.messageID);
+    } else if (typeof source.seq === "number" && source.seq > 0) {
+      boundary = source.seq - 1;
+    }
+    if (boundary === undefined) return null;
+    const childId = randomUUID();
+    const meta = options?.directory ? { cwd: options.directory } : undefined;
+    const data = await view.fork(childId, { at: boundary, ...(meta ? { meta } : {}) });
+    return this.publishSessionData(data, options?.directory, id);
   }
 
   // ── Read methods ─────────────────────────────────────────────────────────
@@ -349,6 +443,18 @@ export class DshSessionAdapter implements ISessionClient {
       return null;
     }
 
+    if (typeof this.store.fork !== "function") {
+      try {
+        return await this.forkWithSessionData(source, id, options);
+      } catch (err) {
+        this._log.warn("fork() failed", {
+          id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    }
+
     let boundary: number | undefined;
     if (options?.messageID !== undefined) {
       boundary = this.resolveBoundarySeq(source, options.messageID);
@@ -393,6 +499,9 @@ export class DshSessionAdapter implements ISessionClient {
   }): Promise<SessionInfo | null> {
     this._log.debug("create() creating session", { options });
     try {
+      if (typeof this.store.create !== "function") {
+        return await this.createWithSessionData(options);
+      }
       const meta: { cwd?: string; parentSession?: string } = {};
       if (options.directory) meta.cwd = options.directory;
       if (options.parentID) meta.parentSession = options.parentID;

@@ -24,7 +24,9 @@ const hostModulePath = (specifier: string) => {
 const hostImport = (specifier: string) => import(hostModulePath(specifier));
 const hostModule = (name: string) => hostImport("@deepseek-ai/" + name);
 const { Context } = await hostModule("cordis");
-const { default: SessionStore, SessionId } = await hostModule("dsh-session");
+const { SessionId } = await hostModule("dsh-session");
+const { default: SessionStore } = await hostModule("dsh-session-store");
+const { default: SessionDataService } = await hostModule("dsh-session-data-persisted");
 const { default: SessionProjections } = await hostModule("dsh-session-projection");
 const SessionPersistence = await hostModule("dsh-session-persistence-jsonl");
 const { default: SessionQuery } = await hostModule("dsh-session-query-sqlite");
@@ -266,7 +268,7 @@ subagents:
   writeFileSync(join(root, "rolebox", "smoke", "functions", "worker-check.md"),
     `---\nname: worker-check\ndescription: Verify fixture evidence\n---\n${workerFunctionText}\n`);
   fibers.push(ctx.plugin(SessionPersistence, { root: join(root, "sessions"), compression: "none" }));
-  for (const plugin of [SessionStore, SessionProjections, FileSystem, AgentRegistry, LlmService, SystemPrompt, SubagentService]) fibers.push(ctx.plugin(plugin));
+  for (const plugin of [SessionDataService, SessionStore, SessionProjections, FileSystem, AgentRegistry, LlmService, SystemPrompt, SubagentService]) fibers.push(ctx.plugin(plugin));
   fibers.push(ctx.plugin(SessionQuery, { path: join(root, "session-query.sqlite"), openAt: "never" }));
   fibers.push(ctx.plugin(WorkingDirectory, { defaultDirectory: root }));
   fibers.push(ctx.plugin(Sandbox));

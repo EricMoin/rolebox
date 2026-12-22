@@ -3,11 +3,13 @@ import { Context } from "@deepseek-ai/cordis";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
 import AgentLoop from "@deepseek-ai/dsh-agent-loop";
 import LlmRuntime, { LlmAdapter, ToolCallId, type StreamChunk } from "@deepseek-ai/dsh-llm";
-import SessionStore, { SessionId } from "@deepseek-ai/dsh-session";
+import { SessionId } from "@deepseek-ai/dsh-session";
+import PersistedSessionDataService from "@deepseek-ai/dsh-session-data-persisted";
+import SessionStore from "@deepseek-ai/dsh-session-store";
 import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
-import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
+import { NativeToolRegistry } from "@deepseek-ai/dsh-tool-registry-native";
 import { installDshGraphWorkerBoundary, type DshGraphWorkerRegistry } from "../../../../../src/platform/adapters/dsh/execution/graph-worker.ts";
 import { loadDshWorkerExecutorFactory } from "../../../../../src/platform/adapters/dsh/execution/worker-executor.ts";
 
@@ -36,12 +38,12 @@ function malformed(name: string, argumentsText: string): StreamChunk {
 async function fixture(script: (request: Request, index: number) => readonly StreamChunk[], worker = true) {
   const ctx = new Context();
   cleanups.push(() => ctx.fiber.dispose());
-  for (const plugin of [SessionStore, SessionProjectionRegistry, AgentRegistry, LlmRuntime, SystemPrompt, ToolRuntime, AgentLoop]) {
+  for (const plugin of [SessionStore, PersistedSessionDataService, SessionProjectionRegistry, AgentRegistry, LlmRuntime, SystemPrompt, ToolRuntime, AgentLoop]) {
     await ctx.plugin(plugin as never, {} as never);
   }
-  cleanups.push(ctx.tools.setExecutor(new NativeToolExecutor(ctx)));
+  cleanups.push(ctx.tools.setRoot(new NativeToolRegistry()));
   ctx.provide("loader", { import: (name: string) => import(name) });
-  const executorFactory = await loadDshWorkerExecutorFactory(ctx);
+  const executorFactory = await loadDshWorkerExecutorFactory(ctx, "registry");
   const requests: Request[] = [];
   class ScriptedAdapter extends LlmAdapter {
     async *stream(request: Request): AsyncIterable<StreamChunk> {

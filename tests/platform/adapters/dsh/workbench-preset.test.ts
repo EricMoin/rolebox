@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { createScope } from "@deepseek-ai/dsh-scope";
+import PersistedSessionDataService from "@deepseek-ai/dsh-session-data-persisted";
+import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt, { renderPrompt } from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
-import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
+import { NativeToolRegistry } from "@deepseek-ai/dsh-tool-registry-native";
 import * as nativeFiles from "@deepseek-ai/dsh-tool-fs";
 import { buildWorkbenchPreset, workbenchPresetPlugin } from "../../../../src/platform/adapters/dsh/workbench-preset.ts";
 
@@ -94,9 +96,11 @@ describe("dsh Workbench preset", () => {
   it("replaces the installed DSH file guidance only when the Workbench persona supplies the alternative", async () => {
     const ctx = new Context();
     try {
+      await ctx.plugin(PersistedSessionDataService);
+      await ctx.plugin(SessionProjectionRegistry);
       await ctx.plugin(SystemPrompt);
       await ctx.plugin(ToolRuntime);
-      ctx.tools.setExecutor(new NativeToolExecutor(ctx));
+      ctx.tools.setRoot(new NativeToolRegistry());
       ctx.provide("fs", {} as never);
       ctx.provide("workingDirectory", {} as never);
       await ctx.plugin(nativeFiles);

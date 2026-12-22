@@ -21,6 +21,7 @@ import type { DshSystemPromptContext } from "./system-prompt.ts";
 export function promptSessionId(ctx: DshSystemPromptContext): string | undefined {
   if (typeof ctx.sessionID === "string" && ctx.sessionID) return ctx.sessionID;
   if (typeof ctx.sessionId === "string" && ctx.sessionId) return ctx.sessionId;
+  if (typeof ctx.session?.id === "string" && ctx.session.id) return ctx.session.id;
   if (typeof ctx.agent?.id === "string" && ctx.agent.id) return ctx.agent.id;
   return undefined;
 }

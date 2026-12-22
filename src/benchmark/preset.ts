@@ -63,7 +63,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /** The Loader YAML dialect used by dsh declaration files. */
 export interface PresetLoaderDialect {
-  readonly entryListSchema: unknown;
+  parse(source: string): unknown;
   applyEntryPatches(
     data: unknown[],
     patches: unknown[] | undefined,
@@ -98,12 +98,27 @@ export function loadPresetDialect(moduleRoot?: string): Promise<PresetLoaderDial
     } catch {
       fail("Agent preset declarations require the installed dsh loader packages; run `bench doctor` or configure host.moduleRoot.");
     }
-    if (!isPlainObject(imported.entryListSchema) || typeof imported.applyEntryPatches !== "function") {
+    const applyPatches = imported.applyEntryPatches;
+    const parseEntryYaml = imported.parseEntryYaml;
+    const entryListSchema = imported.entryListSchema;
+    if (typeof applyPatches !== "function" || (typeof parseEntryYaml !== "function" && !isPlainObject(entryListSchema))) {
       fail("The installed dsh loader packages do not expose the agent preset declaration dialect; run `bench doctor` or configure host.moduleRoot.");
     }
+    const parse = typeof parseEntryYaml === "function"
+      ? (source: string): unknown => (parseEntryYaml as (text: string) => unknown)(source)
+      : (source: string): unknown => loadYaml(source, { schema: entryListSchema as never });
     return {
-      entryListSchema: imported.entryListSchema,
-      applyEntryPatches: imported.applyEntryPatches as PresetLoaderDialect["applyEntryPatches"],
+      parse,
+      applyEntryPatches(data, patches, warn) {
+        const applied = (applyPatches as (
+          entries: unknown[],
+          overlays: unknown[] | undefined,
+          onWarn: (format: string, ...args: unknown[]) => void,
+        ) => unknown)(data, patches, warn);
+        if (isPlainObject(applied) && Array.isArray(applied.data)) return applied.data;
+        if (Array.isArray(applied)) return applied;
+        throw new Error("unexpected applyEntryPatches result");
+      },
     };
   })();
   dialects.set(key, pending);
@@ -113,7 +128,7 @@ export function loadPresetDialect(moduleRoot?: string): Promise<PresetLoaderDial
 function parseDeclaration(source: string, dialect: PresetLoaderDialect, label: string): unknown[] {
   let parsed: unknown;
   try {
-    parsed = loadYaml(source, { schema: dialect.entryListSchema as never });
+    parsed = dialect.parse(source);
   } catch {
     fail(`${label} is not a valid dsh loader declaration file`);
   }
