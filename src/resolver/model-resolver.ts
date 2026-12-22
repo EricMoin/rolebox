@@ -143,6 +143,50 @@ export function initModelResolver(configDir?: string, platformId?: string): void
   initialized = true;
 }
 
+/** How a model string resolved against the current catalog and aliases. */
+export type ModelResolutionStatus =
+  | "empty"
+  | "known"
+  | "alias"
+  | "unresolved"
+  | "uninitialized";
+
+/** Structured result of resolving one model string (no log side effects). */
+export interface ModelResolutionDetail {
+  readonly input: string;
+  readonly resolved: string;
+  readonly status: ModelResolutionStatus;
+  /** For `alias`: whether the alias target itself is in the known model catalog. */
+  readonly aliasTargetKnown?: boolean;
+}
+
+/**
+ * Explain how one model string resolves without logging. Callers such as the
+ * diagnostics command use this to report unresolved models while `resolveModel`
+ * keeps its existing advisory logging.
+ */
+export function resolveModelDetail(model: string): ModelResolutionDetail {
+  if (!model || model.trim().length === 0) {
+    return { input: model, resolved: model, status: "empty" };
+  }
+  if (!initialized) {
+    return { input: model, resolved: model, status: "uninitialized" };
+  }
+  if (knownModelIds.has(model)) {
+    return { input: model, resolved: model, status: "known" };
+  }
+  const aliased = modelAliases.get(model);
+  if (aliased !== undefined) {
+    return {
+      input: model,
+      resolved: aliased,
+      status: "alias",
+      aliasTargetKnown: knownModelIds.has(aliased),
+    };
+  }
+  return { input: model, resolved: model, status: "unresolved" };
+}
+
 /**
  * Resolve a model string through the fallback chain:
  *
@@ -162,13 +206,15 @@ export function initModelResolver(configDir?: string, platformId?: string): void
  *          no resolution was possible.
  */
 export function resolveModel(model: string): string {
+  const detail = resolveModelDetail(model);
+
   // Guard: empty or whitespace-only → passthrough
-  if (!model || model.trim().length === 0) {
+  if (detail.status === "empty") {
     return model;
   }
 
   // Guard: not initialized → warn once per generation + passthrough
-  if (!initialized) {
+  if (detail.status === "uninitialized") {
     if (!uninitializedWarned) {
       uninitializedWarned = true;
       log.warn(
@@ -179,15 +225,9 @@ export function resolveModel(model: string): string {
     return model;
   }
 
-  // Priority 1: known model (already canonical) → passthrough
-  if (knownModelIds.has(model)) {
-    return model;
-  }
-
-  // Priority 2: alias mapping → single-hop resolution
-  const aliased = modelAliases.get(model);
-  if (aliased !== undefined) {
-    return aliased;
+  // Priority 1/2: known model passthrough or single-hop alias resolution
+  if (detail.status === "known" || detail.status === "alias") {
+    return detail.resolved;
   }
 
   // Priority 3: unrecognized → info once per model per generation + passthrough

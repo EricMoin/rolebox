@@ -9,6 +9,7 @@
 import { createSubLogger } from "../logger.ts";
 import type { Logger } from "../logger.ts";
 import type { ILogObj } from "../logger.ts";
+import { recordRoleDiagnostic } from "../role-diagnostics.ts";
 
 const ENV_VAR_PATTERN = /(?<!\{env:)\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
@@ -30,7 +31,10 @@ export function resolveEnvVars(value: string): string {
   return value.replace(ENV_VAR_PATTERN, (match, varName: string) => {
     const envValue = process.env[varName];
     if (envValue === undefined) {
-      log.info(`Environment variable "${varName}" is not set; keeping placeholder "${match}". Set it with: export ${varName}=value`);
+      const message = `Environment variable "${varName}" is not set; keeping placeholder "${match}". Set it with: export ${varName}=value`;
+      if (!recordRoleDiagnostic({ severity: "warning", code: "env-missing", message })) {
+        log.info(message);
+      }
       return match;
     }
     return envValue;

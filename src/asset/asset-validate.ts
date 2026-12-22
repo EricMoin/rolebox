@@ -286,7 +286,31 @@ function checkSubagentTransitions(
   }
 }
 
-// ── Public factory ───────────────────────────────────────────────────────────
+// ── Public validation API ───────────────────────────────────────────────────
+
+/**
+ * Validate resolved roles with the same rules the asset validation tool uses.
+ *
+ * Returns structured issues so CLI diagnostics can reuse the checks without
+ * parsing the tool's markdown rendering.
+ */
+export async function validateResolvedAssets(
+  resolvedRoles: ResolvedRole[],
+  options: { roleFilter?: string; knownConditions?: Set<string> } = {},
+): Promise<ValidationIssue[]> {
+  const knownFunctionNames = new Set(collectAllFunctions(resolvedRoles).keys());
+  const issues: ValidationIssue[] = [];
+  issues.push(...checkMissingDependencies(resolvedRoles, knownFunctionNames, options.roleFilter));
+  issues.push(...(await checkBrokenReferences(resolvedRoles, options.roleFilter)));
+  issues.push(
+    ...checkTransitionConditions(
+      resolvedRoles,
+      options.knownConditions ?? KNOWN_CONDITIONS,
+      options.roleFilter,
+    ),
+  );
+  return issues;
+}
 
 export function createAssetValidateTool(resolvedRoles: ResolvedRole[]) {
 
@@ -300,16 +324,11 @@ export function createAssetValidateTool(resolvedRoles: ResolvedRole[]) {
     },
     async execute(input, context) {
       const visibleRoles = visibleRolesForAgent(resolvedRoles, context?.agent);
-      const knownFunctionNames = new Set(collectAllFunctions(visibleRoles).keys());
       if (resolvedRoles.length === 0) {
         return "No roles loaded. Cannot validate assets.";
       }
 
-      const issues: ValidationIssue[] = [];
-      issues.push(...checkMissingDependencies(visibleRoles, knownFunctionNames, input.role_id));
-      issues.push(...(await checkBrokenReferences(visibleRoles, input.role_id)));
-      issues.push(...checkTransitionConditions(visibleRoles, KNOWN_CONDITIONS, input.role_id));
-
+      const issues = await validateResolvedAssets(visibleRoles, { roleFilter: input.role_id });
       return renderIssues(issues, input.role_id);
     },
   });

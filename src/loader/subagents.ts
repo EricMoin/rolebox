@@ -10,7 +10,8 @@
 import { readFile } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import fglob from "fast-glob";
-import yaml from "js-yaml";
+import { parseYamlSafe } from "../utils/yaml.ts";
+import { recordRoleDiagnostic } from "../role-diagnostics.ts";
 import { resolveEnvVars } from "../resolver/env-resolver.ts";
 import { resolveModel } from "../resolver/model-resolver.ts";
 import { subagentIdSlug } from "../utils/subagent-id.ts";
@@ -39,6 +40,25 @@ import {
 
 let log: Logger<ILogObj> = createSubLogger("role-loader");
 
+/** Record a diagnostic and emit the legacy logger line only when uncaptured. */
+function reportIssue(
+  severity: "error" | "warning",
+  code: string,
+  message: string,
+  level: "info" | "warn" = "warn",
+  details?: Record<string, unknown>,
+): void {
+  if (recordRoleDiagnostic({ severity, code, message })) return;
+  if (level === "info") {
+    if (details === undefined) log.info(message);
+    else log.info(message, details);
+  } else if (details === undefined) {
+    log.warn(message);
+  } else {
+    log.warn(message, details);
+  }
+}
+
 /** @internal Test seam — swap the module-level logger for a mock. */
 export function setSubagentLogger(mockLogger: Logger<ILogObj>): void {
   log = mockLogger;
@@ -62,10 +82,13 @@ async function resolveSubagentEntry(
 ): Promise<string | null> {
   if (!isValidAgentName(entry.name)) {
     if (typeof entry.name !== "string" || entry.name.trim() === "") {
-      log.info(`Skipping ${context}: missing or invalid "name"`);
+      reportIssue("error", "schema", `Skipping ${context}: missing or invalid "name"`, "info");
     } else {
-      log.info(
+      reportIssue(
+        "error",
+        "schema",
         `Skipping ${context} "${entry.name}": name must be a safe single path segment without "--"`,
+        "info",
       );
     }
     return null;
@@ -74,7 +97,11 @@ async function resolveSubagentEntry(
   try {
     parseMemoryConfig(entry.memory);
   } catch (error) {
-    log.warn(`Skipping ${context} "${entry.name}": ${error instanceof Error ? error.message : String(error)}`);
+    reportIssue(
+      "error",
+      "schema",
+      `Skipping ${context} "${entry.name}": ${error instanceof Error ? error.message : String(error)}`,
+    );
     return null;
   }
 
@@ -86,8 +113,11 @@ async function resolveSubagentEntry(
     try {
       promptFilePath = resolvePromptFilePath(contextDir, entry.prompt_file);
     } catch (err) {
-      log.info(
+      reportIssue(
+        "error",
+        "prompt",
         `Skipping ${context} "${entry.name}": prompt_file "${entry.prompt_file}" must stay within the declaring directory`,
+        "info",
         formatError(err),
       );
       return null;
@@ -96,8 +126,11 @@ async function resolveSubagentEntry(
       const content = await readFile(promptFilePath, "utf-8");
       return resolveEnvVars(content);
     } catch {
-      log.info(
+      reportIssue(
+        "error",
+        "prompt",
         `Skipping ${context} "${entry.name}": prompt_file "${entry.prompt_file}" not found`,
+        "info",
       );
       return null;
     }
@@ -110,8 +143,11 @@ async function resolveSubagentEntry(
     return resolveEnvVars(entry.prompt);
   }
 
-  log.info(
+  reportIssue(
+    "error",
+    "prompt",
     `Skipping ${context} "${entry.name}": must provide "prompt" or "prompt_file"`,
+    "info",
   );
   return null;
 }
@@ -123,8 +159,7 @@ function buildSubAgentFields(
   resolvedPrompt: string,
 ): Omit<SubAgentConfig, "subagents"> {
   const warn: FieldWarn = (message, details) => {
-    if (details === undefined) log.warn(message);
-    else log.warn(message, details);
+    reportIssue("error", "schema", message, "warn", details);
   };
   const memory = parseMemoryConfig(entry.memory);
   const name = entry.name as string;
@@ -187,7 +222,9 @@ async function parseNestedSubagents(
 ): Promise<SubAgentConfig[]> {
   if (!Array.isArray(rawArray)) return [];
   if (depth > MAX_SUBAGENT_DEPTH) {
-    log.warn(
+    reportIssue(
+      "error",
+      "schema",
       `Skipping nested subagents beyond max depth ${MAX_SUBAGENT_DEPTH}`,
     );
     return [];
@@ -210,7 +247,9 @@ async function parseNestedSubagents(
     };
 
     if (entry.subagents !== undefined && !Array.isArray(entry.subagents)) {
-      log.warn(
+      reportIssue(
+        "error",
+        "schema",
         `Ignoring nested "subagents" from subagent "${entry.name}": must be an array`,
       );
     }
@@ -248,7 +287,7 @@ export async function parseInlineSubagents(
 ): Promise<SubAgentConfig[]> {
   if (rawSubagents === undefined) return [];
   if (!Array.isArray(rawSubagents)) {
-    log.warn(`Role "${roleId}": "subagents" must be an array — field ignored`);
+    reportIssue("error", "schema", `Role "${roleId}": "subagents" must be an array — field ignored`);
     return [];
   }
 
@@ -271,7 +310,9 @@ export async function parseInlineSubagents(
     };
 
     if (entry.subagents !== undefined && !Array.isArray(entry.subagents)) {
-      log.warn(
+      reportIssue(
+        "error",
+        "schema",
         `Ignoring nested "subagents" from subagent "${entry.name}" in "${roleId}": must be an array`,
       );
     }
@@ -288,8 +329,11 @@ export async function parseInlineSubagents(
 
     const identity = subagentIdSlug(subagent.name);
     if (seenSubagentNames.has(identity)) {
-      log.info(
+      reportIssue(
+        "warning",
+        "subagent-duplicate",
         `Duplicate subagent name "${subagent.name}" in "${roleId}": later definition wins`,
+        "info",
       );
       validSubagents = validSubagents.filter((s) => subagentIdSlug(s.name) !== identity);
     }
@@ -318,11 +362,13 @@ export async function discoverFileBasedSubagents(
       deep: 2,
     });
   } catch (err) {
-    log.warn("File-based subagent discovery scan failed", {
-      roleId,
-      roleDir,
-      error: formatError(err).message,
-    });
+    reportIssue(
+      "error",
+      "subagent-scan",
+      `File-based subagent discovery scan failed for role "${roleId}" in ${roleDir}: ${formatError(err).message}`,
+      "warn",
+      { roleId, roleDir, error: formatError(err).message },
+    );
     return [];
   }
 
@@ -331,7 +377,9 @@ export async function discoverFileBasedSubagents(
   for (const yamlPath of matches) {
     const childId = basename(dirname(yamlPath));
     if (!isRealPathContained(roleDir, yamlPath)) {
-      log.warn(
+      reportIssue(
+        "error",
+        "subagent-path",
         `Skipping file-based subagent "${childId}" in "${roleId}": role.yaml resolves outside the role directory`,
       );
       continue;
@@ -340,18 +388,25 @@ export async function discoverFileBasedSubagents(
     let raw: unknown;
     try {
       const content = await readFile(yamlPath, "utf-8");
-      raw = yaml.load(content);
+      raw = parseYamlSafe(content);
     } catch (err) {
-      log.info(
-        `Skipping file-based subagent "${childId}" in "${roleId}": invalid YAML`,
-        formatError(err),
+      const formatted = formatError(err);
+      reportIssue(
+        "error",
+        "yaml",
+        `Skipping file-based subagent "${childId}" in "${roleId}": invalid YAML: ${formatted.message}`,
+        "info",
+        formatted,
       );
       continue;
     }
 
     if (!isPlainRecord(raw)) {
-      log.info(
+      reportIssue(
+        "error",
+        "schema",
         `Skipping file-based subagent "${childId}" in "${roleId}": YAML does not contain an object`,
+        "info",
       );
       continue;
     }
@@ -371,7 +426,9 @@ export async function discoverFileBasedSubagents(
     };
 
     if (entry.subagents !== undefined && !Array.isArray(entry.subagents)) {
-      log.warn(
+      reportIssue(
+        "error",
+        "schema",
         `Ignoring nested "subagents" from file-based subagent "${entry.name}" in "${roleId}": must be an array`,
       );
     }
@@ -398,8 +455,11 @@ export async function discoverFileBasedSubagents(
       for (const sa of fileBasedNested) {
         const slug = subagentIdSlug(sa.name);
         if (nestedMap.has(slug)) {
-          log.info(
+          reportIssue(
+            "warning",
+            "subagent-duplicate",
             `Ignoring duplicate file-based nested subagent "${sa.name}" in "${roleId}"`,
+            "info",
           );
         }
         nestedMap.set(slug, sa);
@@ -408,8 +468,11 @@ export async function discoverFileBasedSubagents(
         for (const sa of subagent.subagents) {
           const slug = subagentIdSlug(sa.name);
           if (nestedMap.has(slug)) {
-            log.info(
+            reportIssue(
+              "warning",
+              "subagent-shadowed",
               `Inline nested subagent "${sa.name}" in "${roleId}" shadows a file-based definition with the same ID`,
+              "info",
             );
           }
           nestedMap.set(slug, sa);

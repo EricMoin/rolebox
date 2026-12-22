@@ -263,6 +263,106 @@ export function resolvePublicAgents(
     .map((entry) => ({ id: entry.roleId, name: entry.name, description: entry.description }));
 }
 
+interface BuiltRoleBundle {
+  role: ResolvedRole;
+  functions: ResolvedFunction[];
+  localFunctions: Map<string, ResolvedFunction[]>;
+}
+
+async function buildRoleBase(
+  roleId: string,
+  roleDir: string,
+  config: RoleConfig,
+  ctx: ResolveContext,
+): Promise<BuiltRoleBundle> {
+  const localSkills = config.skills ?? [];
+  const globalSkills = config.opencode_skills ?? [];
+  const allSkillNames = [...localSkills, ...globalSkills];
+
+  const functionNames = [...new Set([...DEFAULT_FUNCTIONS, ...(config.functions ?? [])])];
+  const enabledFunctions = functionNames.filter(
+    (fn) => !(config.disable_functions ?? []).includes(fn),
+  );
+
+  const globalFunctionsDir = globalFunctionsPath(ctx.configDir);
+
+  const bundle = await resolveAgentBundle({
+    skillNames: allSkillNames,
+    roleDir,
+    globalSkillsDir: ctx.globalSkillsDir,
+    enabledFunctionNames: enabledFunctions,
+    globalFunctionsDir,
+    builtinDir: ctx.builtinDir,
+    referenceConfig: config.references,
+  });
+  const { skills, functions, roleReferences, references: allReferences } = bundle;
+
+  // Child functions stay in a role-local map until the whole role
+  // (including its prompt) resolves successfully, so a failed role cannot
+  // leak partial entries into the shared roleFunctionsMap.
+  const localFunctions = new Map<string, ResolvedFunction[]>();
+  const resolvedSubagents = config.subagents?.length
+    ? await resolveSubagents(
+        roleId,
+        config.subagents,
+        0,
+        roleId,
+        roleDir,
+        roleDir,
+        ctx,
+        roleReferences,
+        config,
+        localFunctions,
+        [config],
+      )
+    : [];
+
+  return {
+    role: {
+      id: roleId,
+      directory: roleDir,
+      config,
+      prompt: config.prompt,
+      skills,
+      functions,
+      references: allReferences,
+      subagents: resolvedSubagents,
+      ...(config.dispatch ? { dispatchConfig: config.dispatch as ResolvedRole["dispatchConfig"] } : {}),
+      ...(Array.isArray(config.auto_activate)
+        ? { auto_activate: config.auto_activate }
+        : {}),
+      ...(typeof config.locked === "boolean"
+        ? { locked: config.locked }
+        : {}),
+    },
+    functions,
+    localFunctions,
+  };
+}
+
+/**
+ * Resolve one role at an explicit directory (used by CLI diagnostics where an
+ * installed role lives under `roles/<registry>/<role>@<version>` rather than
+ * under a harness rolebox directory).
+ */
+export async function resolveRoleDirectory(
+  roleId: string,
+  roleDir: string,
+  config: RoleConfig,
+  ctx: ResolveContext,
+): Promise<ResolvedRole> {
+  if (!isValidRoleId(roleId)) {
+    throw new Error(`Invalid role ID "${roleId}"`);
+  }
+  const bundle = await buildRoleBase(roleId, roleDir, config, ctx);
+  bundle.role.prompt = buildPrimaryRolePrompt(bundle.role, { publicAgents: [] });
+  for (const [id, functions] of bundle.localFunctions) {
+    ctx.roleFunctionsMap.set(id, functions);
+  }
+  ctx.roleFunctionsMap.set(bundle.role.id, bundle.functions);
+  return bundle.role;
+}
+
 export async function resolveAllRoles(
   roles: Map<string, RoleConfig>,
   ctx: ResolveContext,
@@ -284,70 +384,8 @@ export async function resolveAllRoles(
       // source created by `rolebox sync`; roleId is already validated as a
       // single safe component, and per-directory bounds guard nested files.
       const roleDir = path.join(ctx.roleboxDir, roleId);
-
-      const localSkills = config.skills ?? [];
-      const globalSkills = config.opencode_skills ?? [];
-      const allSkillNames = [...localSkills, ...globalSkills];
-
-      const functionNames = [...new Set([...DEFAULT_FUNCTIONS, ...(config.functions ?? [])])];
-      const enabledFunctions = functionNames.filter(
-        (fn) => !(config.disable_functions ?? []).includes(fn),
-      );
-
-      const globalFunctionsDir = globalFunctionsPath(ctx.configDir);
-
-      const bundle = await resolveAgentBundle({
-        skillNames: allSkillNames,
-        roleDir,
-        globalSkillsDir: ctx.globalSkillsDir,
-        enabledFunctionNames: enabledFunctions,
-        globalFunctionsDir,
-        builtinDir: ctx.builtinDir,
-        referenceConfig: config.references,
-      });
-      const { skills, functions, roleReferences, references: allReferences } = bundle;
-
-      // Child functions stay in a role-local map until the whole role
-      // (including its prompt) resolves successfully, so a failed role cannot
-      // leak partial entries into the shared roleFunctionsMap.
-      const localFunctions = new Map<string, ResolvedFunction[]>();
-      const resolvedSubagents = config.subagents?.length
-        ? await resolveSubagents(
-            roleId,
-            config.subagents,
-            0,
-            roleId,
-            roleDir,
-            roleDir,
-            ctx,
-            roleReferences,
-            config,
-            localFunctions,
-            [config],
-          )
-        : [];
-
-      pending.push({
-        role: {
-          id: roleId,
-          directory: roleDir,
-          config,
-          prompt: config.prompt,
-          skills,
-          functions,
-          references: allReferences,
-          subagents: resolvedSubagents,
-          ...(config.dispatch ? { dispatchConfig: config.dispatch as ResolvedRole["dispatchConfig"] } : {}),
-          ...(Array.isArray(config.auto_activate)
-            ? { auto_activate: config.auto_activate }
-            : {}),
-          ...(typeof config.locked === "boolean"
-            ? { locked: config.locked }
-            : {}),
-        },
-        functions,
-        localFunctions,
-      });
+      const bundle = await buildRoleBase(roleId, roleDir, config, ctx);
+      pending.push(bundle);
     } catch (err) {
       log.error("Failed to process role, skipping", { roleId, error: formatError(err) });
     }

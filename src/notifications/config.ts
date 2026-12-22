@@ -1,6 +1,7 @@
 
 import { createSubLogger } from "../logger.ts";
 import { resolveEnvVarsDeep } from "../resolver/env-resolver.ts";
+import { recordRoleDiagnostic } from "../role-diagnostics.ts";
 import type { Logger } from "../logger.ts";
 import type { ILogObj } from "../logger.ts";
 import {
@@ -32,6 +33,11 @@ import {
   parseEventConfigs,
 } from "./config-parsers.ts";
 const log: Logger<ILogObj> = createSubLogger("notification-config");
+
+function warnConfig(message: string): void {
+  if (recordRoleDiagnostic({ severity: "error", code: "schema", message })) return;
+  log.warn(message);
+}
 
 // ── Defaults ────────────────────────────────────────────────────────
 
@@ -87,7 +93,7 @@ export const DEFAULT_NOTIFICATION_CONFIG: Readonly<NotificationConfig> = Object.
  */
 export function parseNotificationConfig(raw: unknown): NotificationConfig {
   if (!isObject(raw)) {
-    log.warn("Notification config is not an object; using defaults");
+    warnConfig("Notification config is not an object; using defaults");
     return { ...DEFAULT_NOTIFICATION_CONFIG, channels: [], questionToolNames: [...DEFAULT_QUESTION_TOOL_NAMES] };
   }
 
@@ -109,31 +115,31 @@ export function parseNotificationConfig(raw: unknown): NotificationConfig {
   if (enabled !== undefined) {
     result.enabled = enabled;
   } else if (raw.enabled !== undefined) {
-    log.warn(`Invalid "enabled" value; expected boolean, got ${typeof raw.enabled}`);
+    warnConfig(`Invalid "enabled" value; expected boolean, got ${typeof raw.enabled}`);
   }
 
   const mainSessionOnly = asBoolean(raw.mainSessionOnly);
   if (mainSessionOnly !== undefined) {
     result.mainSessionOnly = mainSessionOnly;
   } else if (raw.mainSessionOnly !== undefined) {
-    log.warn(`Invalid "mainSessionOnly" value; expected boolean, got ${typeof raw.mainSessionOnly}`);
+    warnConfig(`Invalid "mainSessionOnly" value; expected boolean, got ${typeof raw.mainSessionOnly}`);
   }
 
   const idleDelayMs = asNumber(raw.idleDelayMs);
   if (idleDelayMs !== undefined) {
     result.idleDelayMs = idleDelayMs;
   } else if (raw.idleDelayMs !== undefined) {
-    log.warn(`Invalid "idleDelayMs" value; expected number, got ${typeof raw.idleDelayMs}`);
+    warnConfig(`Invalid "idleDelayMs" value; expected number, got ${typeof raw.idleDelayMs}`);
   }
 
   if (Array.isArray(raw.questionToolNames)) {
     if (raw.questionToolNames.every((item: unknown) => typeof item === "string")) {
       result.questionToolNames = [...raw.questionToolNames];
     } else {
-      log.warn('"questionToolNames" must be an array of strings; using defaults');
+      warnConfig('"questionToolNames" must be an array of strings; using defaults');
     }
   } else if (raw.questionToolNames !== undefined) {
-    log.warn(`Invalid "questionToolNames" value; expected array, got ${typeof raw.questionToolNames}`);
+    warnConfig(`Invalid "questionToolNames" value; expected array, got ${typeof raw.questionToolNames}`);
   }
 
   if (Array.isArray(raw.channels)) {
@@ -143,12 +149,12 @@ export function parseNotificationConfig(raw: unknown): NotificationConfig {
       if (ch !== null) {
         parsed.push(ch);
       } else {
-        log.warn(`Skipping invalid channel entry at index ${i}`);
+        warnConfig(`Skipping invalid channel entry at index ${i}`);
       }
     }
     result.channels = parsed;
   } else if (raw.channels !== undefined) {
-    log.warn(`Invalid "channels" value; expected array, got ${typeof raw.channels}`);
+    warnConfig(`Invalid "channels" value; expected array, got ${typeof raw.channels}`);
   }
   const events = parseEventConfigs(raw.events, Object.values(NOTIFICATION_EVENT_TYPES) as string[]);
   // Seed default per-event configs (e.g. approval_pending title template) so an
@@ -158,20 +164,20 @@ export function parseNotificationConfig(raw: unknown): NotificationConfig {
   if (Object.keys(mergedEvents).length > 0) {
     result.events = mergedEvents as NotificationConfig["events"];
   } else if (raw.events !== undefined) {
-    log.warn(`Invalid "events" value; expected object, got ${typeof raw.events}`);
+    warnConfig(`Invalid "events" value; expected object, got ${typeof raw.events}`);
   }
   if (isObject(raw.quietHours)) {
     const qh = parseQuietHours(raw.quietHours);
     if (qh) result.quietHours = qh;
   } else if (raw.quietHours !== undefined) {
-    log.warn(`Invalid "quietHours" value; expected object, got ${typeof raw.quietHours}`);
+    warnConfig(`Invalid "quietHours" value; expected object, got ${typeof raw.quietHours}`);
   }
 
   if (isObject(raw.throttle)) {
     const th = parseThrottle(raw.throttle);
     if (th) result.throttle = th;
   } else if (raw.throttle !== undefined) {
-    log.warn(`Invalid "throttle" value; expected object, got ${typeof raw.throttle}`);
+    warnConfig(`Invalid "throttle" value; expected object, got ${typeof raw.throttle}`);
   }
 
   return result;

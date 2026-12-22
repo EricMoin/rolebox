@@ -8,8 +8,27 @@ import type { FunctionCall } from "./parser.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import { readTextFile, fileExists } from "../utils/fs.ts";
 import { isValidFunctionName } from "./names.ts";
+import { recordRoleDiagnostic } from "../role-diagnostics.ts";
 
 const log = createSubLogger("function-resolver");
+
+function reportFunctionIssue(
+  level: "info" | "warn",
+  code: string,
+  message: string,
+  diagnosticMessage: string,
+  details?: Record<string, unknown>,
+): void {
+  if (recordRoleDiagnostic({ severity: "error", code, message: diagnosticMessage })) return;
+  if (level === "warn") {
+    if (details === undefined) log.warn(message);
+    else log.warn(message, details);
+  } else if (details === undefined) {
+    log.info(message);
+  } else {
+    log.info(message, details);
+  }
+}
 
 /** True when an existing candidate file's real path stays inside its root. */
 async function isContainedExistingFile(rootDir: string, filePath: string): Promise<boolean> {
@@ -50,7 +69,8 @@ export async function resolveFunctions(
 
   for (const name of names) {
     if (!isValidFunctionName(name)) {
-      log.warn(`Skipping invalid function name "${String(name)}"`);
+      const message = `Skipping invalid function name "${String(name)}"`;
+      reportFunctionIssue("warn", "function-invalid", message, message);
       continue;
     }
     const roleFunctionsDir = join(roleDir, "functions");
@@ -74,9 +94,13 @@ export async function resolveFunctions(
       }
       if (!(await isContainedExistingFile(candidates[i].root, candidates[i].path))) {
         skippedExistingCandidates++;
-        log.warn(`Skipping function "${name}": file resolves outside its function directory`, {
-          file: candidates[i].path,
-        });
+        reportFunctionIssue(
+          "warn",
+          "function-path",
+          `Skipping function "${name}": file resolves outside its function directory`,
+          `Skipping function "${name}": ${candidates[i].path} resolves outside its function directory`,
+          { file: candidates[i].path },
+        );
         continue;
       }
 
@@ -85,28 +109,38 @@ export async function resolveFunctions(
         content = await readTextFile(candidates[i].path);
       } catch (err) {
         skippedExistingCandidates++;
-        log.warn(`Skipping function "${name}": failed to read candidate file`, {
-          file: candidates[i].path,
-          error: formatError(err).message,
-        });
+        reportFunctionIssue(
+          "warn",
+          "function-invalid",
+          `Skipping function "${name}": failed to read candidate file`,
+          `Skipping function "${name}": failed to read ${candidates[i].path}: ${formatError(err).message}`,
+          { file: candidates[i].path, error: formatError(err).message },
+        );
         continue;
       }
 
       const { metadata, body, error: frontmatterError } = parseFrontmatter(content);
       if (frontmatterError !== undefined) {
         skippedExistingCandidates++;
-        log.warn(`Skipping function "${name}": invalid frontmatter`, {
-          file: candidates[i].path,
-          error: frontmatterError,
-        });
+        reportFunctionIssue(
+          "warn",
+          "function-frontmatter",
+          `Skipping function "${name}": invalid frontmatter`,
+          `Skipping function "${name}" (${candidates[i].path}): invalid frontmatter: ${frontmatterError}`,
+          { file: candidates[i].path, error: frontmatterError },
+        );
         continue;
       }
 
       if (body.trim() === "") {
         skippedExistingCandidates++;
-        log.warn(`Skipping function "${name}": candidate body is empty`, {
-          file: candidates[i].path,
-        });
+        reportFunctionIssue(
+          "warn",
+          "function-empty",
+          `Skipping function "${name}": candidate body is empty`,
+          `Skipping function "${name}" (${candidates[i].path}): candidate body is empty`,
+          { file: candidates[i].path },
+        );
         continue;
       }
 
@@ -115,10 +149,14 @@ export async function resolveFunctions(
         m = validateFunctionMetadata(metadata);
       } catch (err) {
         skippedExistingCandidates++;
-        log.warn(`Skipping function "${name}": invalid frontmatter`, {
-          file: candidates[i].path,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        const reason = err instanceof Error ? err.message : String(err);
+        reportFunctionIssue(
+          "warn",
+          "function-frontmatter",
+          `Skipping function "${name}": invalid frontmatter`,
+          `Skipping function "${name}" (${candidates[i].path}): invalid frontmatter: ${reason}`,
+          { file: candidates[i].path, error: reason },
+        );
         continue;
       }
       resolved.push({
@@ -155,14 +193,13 @@ export async function resolveFunctions(
         `  2. ${functionPath(globalFunctionsDir, name)}\n` +
         `  3. ${functionPath(builtinDir, name)}`;
       if (skippedExistingCandidates > 0) {
-        log.info(
-          `Function "${name}" was found but every matching definition was skipped (${skippedExistingCandidates} invalid candidate(s)). ${searched}`,
-        );
+        const message = `Function "${name}" was found but every matching definition was skipped (${skippedExistingCandidates} invalid candidate(s)). ${searched}`;
+        reportFunctionIssue("info", "function-not-found", message, message);
       } else {
-        log.info(
+        const message =
           `Function "${name}" not found. ${searched}\n` +
-            `Create the file at any of these locations to enable this function.`,
-        );
+          `Create the file at any of these locations to enable this function.`;
+        reportFunctionIssue("info", "function-not-found", message, message);
       }
     }
   }

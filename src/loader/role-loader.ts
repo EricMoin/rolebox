@@ -9,11 +9,13 @@
  * graceful skip-on-error, and empty-directory / nonexistent-directory cases.
  */
 
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import fglob from "fast-glob";
-import yaml from "js-yaml";
 import { resolveEnvVarsDeep, resolveEnvVars } from "../resolver/env-resolver.ts";
+import { parseYamlSafe } from "../utils/yaml.ts";
+import { recordRoleDiagnostic } from "../role-diagnostics.ts";
 import { resolveModel } from "../resolver/model-resolver.ts";
 import { subagentIdSlug } from "../utils/subagent-id.ts";
 import type { RoleConfig, SubAgentConfig, DispatchRoleConfig, GraphRoleConfig, MemoryConfig } from "../types.ts";
@@ -48,6 +50,28 @@ import {
 
 let log: Logger<ILogObj> = createSubLogger("role-loader");
 
+/** Record a diagnostic and emit the legacy logger line only when uncaptured. */
+function reportIssue(
+  severity: "error" | "warning",
+  code: string,
+  message: string,
+  level: "info" | "warn" | "error" = "warn",
+  details?: Record<string, unknown>,
+): void {
+  if (recordRoleDiagnostic({ severity, code, message })) return;
+  if (level === "info") {
+    if (details === undefined) log.info(message);
+    else log.info(message, details);
+  } else if (level === "error") {
+    if (details === undefined) log.error(message);
+    else log.error(message, details);
+  } else if (details === undefined) {
+    log.warn(message);
+  } else {
+    log.warn(message, details);
+  }
+}
+
 /** @internal Test seam — swap the module-level logger for a mock. */
 export function __setLoggerForTest(mockLogger: Logger<ILogObj>): void {
   log = mockLogger;
@@ -59,6 +83,42 @@ export function validateRoleId(id: string): boolean {
 }
 
 // ── Public API ─────────────────────────────────────────────────────────
+
+/**
+ * Load one role from an explicit role directory (e.g. an installed role under
+ * `roles/<registry>/<role>@<version>`). Uses the same parsing and validation
+ * as directory discovery; failures are recorded as role diagnostics and return
+ * `null` instead of being skipped silently.
+ */
+export async function loadRoleAtDirectory(
+  roleDir: string,
+  roleId: string,
+): Promise<RoleConfig | null> {
+  if (!validateRoleId(roleId)) {
+    const message = `Invalid role ID "${roleId}": role ID must be a single safe directory name and must not contain "--"`;
+    reportIssue("error", "invalid-role-id", message, "info");
+    return null;
+  }
+  const yamlPath = join(roleDir, ROLE_YAML);
+  if (!existsSync(yamlPath)) {
+    const message = `Role "${roleId}": ${ROLE_YAML} not found at ${yamlPath}`;
+    reportIssue("error", "role-yaml-missing", message, "info");
+    return null;
+  }
+  if (!isRealPathContained(roleDir, yamlPath)) {
+    const message = `Skipping "${roleId}": ${ROLE_YAML} resolves outside the role directory`;
+    reportIssue("error", "role-yaml-outside", message);
+    return null;
+  }
+  try {
+    return await loadOneRole(yamlPath, roleId);
+  } catch (err) {
+    const formatted = formatError(err);
+    const message = `Skipping "${roleId}": unexpected error during load`;
+    reportIssue("error", "role-load-failed", `${message}: ${formatted.message}`, "error", formatted);
+    return null;
+  }
+}
 
 export async function discoverRoles(
   roleboxDir: string,
@@ -240,7 +300,7 @@ function parseDispatchConfig(
 ): DispatchRoleConfig | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!isPlainRecord(raw)) {
-    log.warn(`Skipping "${roleId}" dispatch: must be an object — field ignored`);
+    reportIssue("error", "schema", `Skipping "${roleId}" dispatch: must be an object — field ignored`);
     return undefined;
   }
   const original = isPlainRecord(rawOriginal) ? rawOriginal : undefined;
@@ -263,7 +323,9 @@ function parseDispatchConfig(
 
     const num = parseDispatchPositiveNumber(val, original?.[key]);
     if (num === undefined) {
-      log.warn(
+      reportIssue(
+        "error",
+        "schema",
         `Skipping "${roleId}" dispatch.${key}: ${formatFieldValue(val)} — must be a finite positive number`,
       );
       continue;
@@ -300,28 +362,34 @@ function parseGraphConfig(
 ): GraphRoleConfig | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!isPlainRecord(raw)) {
-    log.warn(`Role "${roleId}" declares "graph:" with a non-object value — key ignored`);
+    reportIssue("error", "schema", `Role "${roleId}" declares "graph:" with a non-object value — key ignored`);
     return undefined;
   }
 
   const orchestration = raw.orchestration;
   if (typeof orchestration !== "string" || orchestration.trim() === "") {
-    log.warn(
-      `Role "${roleId}" declares "graph:" without a valid orchestration selector — key ignored`
+    reportIssue(
+      "error",
+      "schema",
+      `Role "${roleId}" declares "graph:" without a valid orchestration selector — key ignored`,
     );
     return undefined;
   }
 
   const engine = orchestration.trim();
   if (!isKnownOrchestration(engine)) {
-    log.warn(
-      `Role "${roleId}" declares unknown graph.orchestration "${engine}" — key ignored`
+    reportIssue(
+      "error",
+      "schema",
+      `Role "${roleId}" declares unknown graph.orchestration "${engine}" — key ignored`,
     );
     return undefined;
   }
 
-  log.warn(
-    `Role "${roleId}" declares "graph.orchestration: ${engine}" — key recognized but not yet wired into graph resolution (no runtime effect)`
+  reportIssue(
+    "warning",
+    "graph-legacy",
+    `Role "${roleId}" declares "graph.orchestration: ${engine}" — key recognized but not yet wired into graph resolution (no runtime effect)`,
   );
   return { orchestration: engine };
 }
@@ -338,12 +406,12 @@ function parseGraphConfig(
 function parseNotificationsConfig(raw: unknown, roleId: string): NotificationConfig | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!isPlainRecord(raw)) {
-    log.warn(`Role "${roleId}": "notifications" must be an object — field ignored`);
+    reportIssue("error", "schema", `Role "${roleId}": "notifications" must be an object — field ignored`);
     return undefined;
   }
   const config = parseNotificationConfig(raw);
   for (const warning of validateNotificationConfig(config)) {
-    log.warn(`Role "${roleId}" notifications: ${warning}`);
+    reportIssue("error", "schema", `Role "${roleId}" notifications: ${warning}`);
   }
   return config;
 }
@@ -368,18 +436,18 @@ const EXTENSION_SCOPES = [
 function parseExtensionsConfig(raw: unknown, roleId: string): ExtensionConfig | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!isPlainRecord(raw)) {
-    log.warn(`Role "${roleId}": "extensions" must be an object of scope lists — field ignored`);
+    reportIssue("error", "schema", `Role "${roleId}": "extensions" must be an object of scope lists — field ignored`);
     return undefined;
   }
 
   const result: Record<string, unknown[]> = {};
   for (const [scope, entriesRaw] of Object.entries(raw)) {
     if (!(EXTENSION_SCOPES as readonly string[]).includes(scope)) {
-      log.warn(`Role "${roleId}": ignoring unknown extensions scope "${scope}"`);
+      reportIssue("error", "schema", `Role "${roleId}": ignoring unknown extensions scope "${scope}"`);
       continue;
     }
     if (!Array.isArray(entriesRaw)) {
-      log.warn(`Role "${roleId}": extensions.${scope} must be an array — scope ignored`);
+      reportIssue("error", "schema", `Role "${roleId}": extensions.${scope} must be an array — scope ignored`);
       continue;
     }
 
@@ -389,27 +457,27 @@ function parseExtensionsConfig(raw: unknown, roleId: string): ExtensionConfig | 
       const entry = entriesRaw[index];
       const label = `extensions.${scope}[${index}]`;
       if (!isPlainRecord(entry)) {
-        log.warn(`Role "${roleId}": ${label} must be an object — entry ignored`);
+        reportIssue("error", "schema", `Role "${roleId}": ${label} must be an object — entry ignored`);
         continue;
       }
       const idValue = entry[idField];
       if (typeof idValue !== "string" || idValue.trim() === "") {
-        log.warn(`Role "${roleId}": ${label}.${idField} must be a non-empty string — entry ignored`);
+        reportIssue("error", "schema", `Role "${roleId}": ${label}.${idField} must be a non-empty string — entry ignored`);
         continue;
       }
       if (typeof entry.module !== "string" || entry.module.trim() === "") {
-        log.warn(`Role "${roleId}": ${label}.module must be a non-empty string — entry ignored`);
+        reportIssue("error", "schema", `Role "${roleId}": ${label}.module must be a non-empty string — entry ignored`);
         continue;
       }
 
       const clean: Record<string, unknown> = { [idField]: idValue, module: entry.module };
       if (entry.description !== undefined) {
         if (typeof entry.description === "string") clean.description = entry.description;
-        else log.warn(`Role "${roleId}": ${label}.description must be a string — field ignored`);
+        else reportIssue("error", "schema", `Role "${roleId}": ${label}.description must be a string — field ignored`);
       }
       if (scope === "recovery_patterns") {
         if (typeof entry.category !== "string" || entry.category.trim() === "") {
-          log.warn(`Role "${roleId}": ${label}.category must be a non-empty string — entry ignored`);
+          reportIssue("error", "schema", `Role "${roleId}": ${label}.category must be a non-empty string — entry ignored`);
           continue;
         }
         clean.category = entry.category;
@@ -421,7 +489,7 @@ function parseExtensionsConfig(raw: unknown, roleId: string): ExtensionConfig | 
         ) {
           clean.categories = [...entry.categories];
         } else {
-          log.warn(`Role "${roleId}": ${label}.categories must be an array of strings — field ignored`);
+          reportIssue("error", "schema", `Role "${roleId}": ${label}.categories must be an array of strings — field ignored`);
         }
       }
       valid.push(clean);
@@ -441,29 +509,35 @@ async function parseAndValidateYaml(
   roleId: string,
 ): Promise<Record<string, unknown> | null> {
   let raw: unknown;
+  let content: string;
   try {
-    const content = await readFile(yamlPath, "utf-8");
-    raw = yaml.load(content);
+    content = await readFile(yamlPath, "utf-8");
   } catch (err) {
-    log.info(
-      `Skipping "${roleId}": invalid YAML`,
-      formatError(err),
-    );
+    const formatted = formatError(err);
+    reportIssue("error", "yaml", `Skipping "${roleId}": could not read role.yaml: ${formatted.message}`, "info");
+    return null;
+  }
+  try {
+    raw = parseYamlSafe(content);
+  } catch (err) {
+    const formatted = formatError(err);
+    reportIssue("error", "yaml", `Skipping "${roleId}": invalid YAML: ${formatted.message}`, "info", formatted);
     return null;
   }
 
   if (!isPlainRecord(raw)) {
-    log.info(
-      `Skipping "${roleId}": YAML does not contain an object`,
-    );
+    reportIssue("error", "schema", `Skipping "${roleId}": YAML does not contain an object`, "info");
     return null;
   }
 
   const obj = raw;
 
   if (!obj.name || typeof obj.name !== "string" || obj.name.trim() === "") {
-    log.info(
+    reportIssue(
+      "error",
+      "schema",
       `Skipping "${roleId}": missing or invalid "name" field. Add a "name:" field to ${yamlPath}`,
+      "info",
     );
     return null;
   }
@@ -481,8 +555,11 @@ async function resolveRolePrompt(
     try {
       promptFilePath = resolvePromptFilePath(dirname(yamlPath), obj.prompt_file);
     } catch (err) {
-      log.info(
+      reportIssue(
+        "error",
+        "prompt",
         `Skipping "${roleId}": prompt_file "${obj.prompt_file}" must stay within the role directory`,
+        "info",
         formatError(err),
       );
       return null;
@@ -491,8 +568,11 @@ async function resolveRolePrompt(
       const content = await readFile(promptFilePath, "utf-8");
       return resolveEnvVars(content);
     } catch {
-      log.info(
+      reportIssue(
+        "error",
+        "prompt",
         `Skipping "${roleId}": prompt_file "${obj.prompt_file}" not found`,
+        "info",
       );
       return null;
     }
@@ -502,8 +582,11 @@ async function resolveRolePrompt(
     return resolveEnvVars(obj.prompt);
   }
 
-  log.info(
+  reportIssue(
+    "error",
+    "prompt",
     `Skipping "${roleId}": must provide "prompt" or "prompt_file". Add either "prompt:" or "prompt_file:" to ${yamlPath}`,
+    "info",
   );
   return null;
 }
@@ -518,11 +601,42 @@ function buildRoleConfig(
   roleDir: string,
 ): RoleConfig {
   const warn: FieldWarn = (message, details) => {
-    if (details === undefined) log.warn(message);
-    else log.warn(message, details);
+    reportIssue("error", "schema", message, "warn", details);
   };
   const context = `Role "${roleId}"`;
   const name = resolved.name as string;
+  if (resolved.model !== undefined && typeof resolved.model !== "string") {
+    reportIssue("error", "schema", `${context}: "model" must be a string — field ignored`, "warn");
+  }
+  if (
+    resolved.mode !== undefined &&
+    !(typeof resolved.mode === "string" && ROLE_MODE_VALUES.includes(resolved.mode as RoleMode))
+  ) {
+    reportIssue(
+      "error",
+      "schema",
+      `${context}: "mode" must be one of ${ROLE_MODE_VALUES.join(", ")} — field ignored`,
+      "warn",
+    );
+  }
+  if (resolved.color !== undefined && typeof resolved.color !== "string") {
+    reportIssue("error", "schema", `${context}: "color" must be a string — field ignored`, "warn");
+  }
+  if (resolved.variant !== undefined && typeof resolved.variant !== "string") {
+    reportIssue("error", "schema", `${context}: "variant" must be a string — field ignored`, "warn");
+  }
+  if (resolved.version !== undefined && typeof resolved.version !== "string") {
+    reportIssue("error", "schema", `${context}: "version" must be a string — field ignored`, "warn");
+  }
+  if (typeof resolved.prompt === "string" && resolved.prompt.trim() !== "" &&
+      typeof resolved.prompt_file === "string" && resolved.prompt_file.trim() !== "") {
+    reportIssue(
+      "warning",
+      "prompt-ambiguous",
+      `${context}: both "prompt" and "prompt_file" are set; prompt_file takes precedence`,
+      "info",
+    );
+  }
   const skills = parseSkillNameField(resolved.skills, context, "skills", warn);
   const opencodeSkills = parseSkillNameField(resolved.opencode_skills, context, "opencode_skills", warn);
   const tools = parseToolsField(resolved.tools, context, warn);
@@ -617,9 +731,13 @@ async function loadOneRole(
   try {
     resolved = resolveEnvVarsDeep(obj) as Record<string, unknown>;
   } catch (err) {
-    log.warn(
-      `Skipping "${roleId}": invalid configuration structure`,
-      formatError(err),
+    const formatted = formatError(err);
+    reportIssue(
+      "error",
+      "schema",
+      `Skipping "${roleId}": invalid configuration structure: ${formatted.message}`,
+      "warn",
+      formatted,
     );
     return null;
   }
@@ -628,7 +746,8 @@ async function loadOneRole(
   try {
     memoryConfig = parseMemoryConfig(resolved.memory);
   } catch (error) {
-    log.warn(`Skipping "${roleId}": ${error instanceof Error ? error.message : String(error)}`);
+    const reason = error instanceof Error ? error.message : String(error);
+    reportIssue("error", "schema", `Skipping "${roleId}": ${reason}`);
     return null;
   }
 
@@ -652,8 +771,11 @@ async function loadOneRole(
   for (const sa of fileBasedSubagents) {
     const slug = subagentIdSlug(sa.name);
     if (mergedMap.has(slug)) {
-      log.info(
+      reportIssue(
+        "warning",
+        "subagent-shadowed",
         `Ignoring file-based subagent "${sa.name}" in "${roleId}": shadowed by a definition with the same ID`,
+        "info",
       );
       continue;
     }

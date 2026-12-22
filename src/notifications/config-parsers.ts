@@ -7,6 +7,7 @@
 import { createSubLogger } from "../logger.ts";
 import type { Logger } from "../logger.ts";
 import type { ILogObj } from "../logger.ts";
+import { recordRoleDiagnostic } from "../role-diagnostics.ts";
 import {
   DEFAULT_NOTIFICATION_THROTTLE_WINDOW_MS,
   DEFAULT_NOTIFICATION_MAX_PER_WINDOW,
@@ -23,6 +24,11 @@ import type {
 } from "./types.ts";
 
 const log: Logger<ILogObj> = createSubLogger("notification-config-parsers");
+
+function warnConfig(message: string): void {
+  if (recordRoleDiagnostic({ severity: "error", code: "schema", message })) return;
+  log.warn(message);
+}
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
@@ -166,7 +172,7 @@ export function parseChannelConfig(raw: unknown): NotificationChannelConfig | nu
       };
 
     default:
-      log.warn(`Unknown notification channel kind "${String(kind)}"; skipping channel entry`);
+      warnConfig(`Unknown notification channel kind "${String(kind)}"; skipping channel entry`);
       return null;
   }
 }
@@ -222,7 +228,7 @@ export function parseEventConfigs(
   const parsedEvents: Record<string, NotificationEventConfig> = {};
   for (const [key, val] of Object.entries(raw)) {
     if (!validEventTypes.includes(key)) {
-      log.warn(`Skipping unknown notification event type "${key}"`);
+      warnConfig(`Skipping unknown notification event type "${key}"`);
       continue;
     }
     const eventType = key as NotificationEventType;

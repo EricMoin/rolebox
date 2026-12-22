@@ -8,8 +8,27 @@ import { readTextFile, fileExists } from "../utils/fs.ts";
 import { toPosixPath } from "../utils/paths.ts";
 import { resolveWithinRoot } from "../utils/workspace-path.ts";
 import { parseFrontmatter } from "./frontmatter.ts";
+import { recordRoleDiagnostic } from "../role-diagnostics.ts";
 
 const log = createSubLogger("reference-resolver");
+
+function reportReferenceIssue(
+  level: "info" | "warn",
+  code: string,
+  message: string,
+  diagnosticMessage: string,
+  details?: Record<string, unknown>,
+): void {
+  if (recordRoleDiagnostic({ severity: "error", code, message: diagnosticMessage })) return;
+  if (level === "warn") {
+    if (details === undefined) log.warn(message);
+    else log.warn(message, details);
+  } else if (details === undefined) {
+    log.info(message);
+  } else {
+    log.info(message, details);
+  }
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -113,7 +132,13 @@ export async function discoverReferences(
   const resolved = (await Promise.all(
     matches.map(async (filePath) => {
       if ((await containedRealPath(baseDir, filePath)) === null) {
-        log.warn("Skipping reference outside the declaring directory", { path: filePath });
+        reportReferenceIssue(
+          "warn",
+          "reference-path",
+          "Skipping reference outside the declaring directory",
+          `Skipping reference outside the declaring directory: ${filePath}`,
+          { path: filePath },
+        );
         return null;
       }
       const relativePath = toPosixPath(relative(baseDir, filePath));
@@ -147,7 +172,12 @@ export async function resolveExplicitReferences(
 ): Promise<ResolvedReference[]> {
   const resolved: ResolvedReference[] = [];
   if (!isPlainRecord(declarations)) {
-    log.warn("Skipping malformed references declaration: expected a mapping");
+    reportReferenceIssue(
+      "warn",
+      "reference-invalid",
+      "Skipping malformed references declaration: expected a mapping",
+      "Skipping malformed references declaration: expected a mapping",
+    );
     return resolved;
   }
 
@@ -161,7 +191,12 @@ export async function resolveExplicitReferences(
       entry.path.trim() === "" ||
       (entry.description !== undefined && typeof entry.description !== "string")
     ) {
-      log.warn(`Skipping reference "${key}": invalid declaration`);
+      reportReferenceIssue(
+        "warn",
+        "reference-invalid",
+        `Skipping reference "${key}": invalid declaration`,
+        `Skipping reference "${key}": invalid declaration (expected a path string or { path, description })`,
+      );
       continue;
     }
 
@@ -169,16 +204,24 @@ export async function resolveExplicitReferences(
     try {
       filePath = resolveWithinRoot(baseDir, entry.path);
     } catch (err) {
-      log.warn(`Skipping reference "${key}": path escapes the declaring directory`, {
-        path: entry.path,
-        error: formatError(err),
-      });
+      reportReferenceIssue(
+        "warn",
+        "reference-path",
+        `Skipping reference "${key}": path escapes the declaring directory`,
+        `Skipping reference "${key}": path "${entry.path}" escapes the declaring directory`,
+        { path: entry.path, error: formatError(err) },
+      );
       continue;
     }
 
     try {
       if (!(await fileExists(filePath))) {
-        log.info(`Skipping reference "${key}": file not found at "${entry.path}"`);
+        reportReferenceIssue(
+          "info",
+          "reference-missing",
+          `Skipping reference "${key}": file not found at "${entry.path}"`,
+          `Reference "${key}": file not found at "${entry.path}" (resolved to ${filePath})`,
+        );
         continue;
       }
     } catch (err) {
@@ -186,9 +229,13 @@ export async function resolveExplicitReferences(
       continue;
     }
     if ((await containedRealPath(baseDir, filePath)) === null) {
-      log.warn(`Skipping reference "${key}": path escapes the declaring directory through a symlink`, {
-        path: entry.path,
-      });
+      reportReferenceIssue(
+        "warn",
+        "reference-path",
+        `Skipping reference "${key}": path escapes the declaring directory through a symlink`,
+        `Skipping reference "${key}": path "${entry.path}" escapes the declaring directory through a symlink`,
+        { path: entry.path },
+      );
       continue;
     }
 
@@ -234,7 +281,12 @@ export async function resolveAllReferences(
     return discovered;
   }
   if (!isPlainRecord(explicitDeclarations)) {
-    log.warn("Skipping malformed references declaration: expected a mapping");
+    reportReferenceIssue(
+      "warn",
+      "reference-invalid",
+      "Skipping malformed references declaration: expected a mapping",
+      "Skipping malformed references declaration: expected a mapping",
+    );
     return discovered;
   }
   if (Object.keys(explicitDeclarations).length === 0) {

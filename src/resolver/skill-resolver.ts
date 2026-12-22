@@ -10,8 +10,27 @@ import { parseFrontmatter, validateSkillMetadata } from "./frontmatter.ts";
 import { isValidSkillName } from "../utils/skill-name.ts";
 import { readTextFile, fileExists } from "../utils/fs.ts";
 import { isManagedBuiltinSkillFile } from "../sync/builtin-skills.ts";
+import { recordRoleDiagnostic } from "../role-diagnostics.ts";
 
 const log = createSubLogger("skill-resolver");
+
+function reportSkillIssue(
+  level: "info" | "warn",
+  code: string,
+  message: string,
+  diagnosticMessage: string,
+  details?: Record<string, unknown>,
+): void {
+  if (recordRoleDiagnostic({ severity: "error", code, message: diagnosticMessage })) return;
+  if (level === "warn") {
+    if (details === undefined) log.warn(message);
+    else log.warn(message, details);
+  } else if (details === undefined) {
+    log.info(message);
+  } else {
+    log.info(message, details);
+  }
+}
 
 interface Candidate {
   scope: ResolvedSkill["scope"];
@@ -79,7 +98,13 @@ export async function resolveSkills(
   for (const name of skillNames) {
     if (seenNames.has(name)) continue;
     if (!isValidSkillName(name)) {
-      log.warn("Skipping invalid skill name", { name });
+      reportSkillIssue(
+        "warn",
+        "skill-invalid",
+        "Skipping invalid skill name",
+        `Skipping invalid skill name "${String(name)}"`,
+        { name },
+      );
       continue;
     }
     seenNames.add(name);
@@ -102,7 +127,13 @@ export async function resolveSkills(
   try {
     matchedPaths = await fg(allPatterns, { onlyFiles: true });
   } catch (err) {
-    log.warn("Skill discovery failed", { error: formatError(err) });
+    reportSkillIssue(
+      "warn",
+      "skill-discovery-failed",
+      "Skill discovery failed",
+      `Skill discovery failed: ${formatError(err).message}`,
+      { error: formatError(err) },
+    );
     return [];
   }
   const matchSet = new Set(matchedPaths);
@@ -151,7 +182,13 @@ export async function resolveSkills(
         && scope === SkillScope.Global
         && (await isManagedBuiltinSkillFile(name, globalSkillsDir, filePath));
       if (!contained && !managedBuiltin) {
-        log.warn("Skipping skill file that resolves outside its skills directory", { name, filePath });
+        reportSkillIssue(
+          "warn",
+          "skill-path",
+          "Skipping skill file that resolves outside its skills directory",
+          `Skipping skill "${name}": file resolves outside its skills directory (${filePath})`,
+          { name, filePath },
+        );
         return null;
       }
       let content: string;
@@ -164,22 +201,27 @@ export async function resolveSkills(
       }
       const { metadata, error: frontmatterError } = parseFrontmatter(content);
       if (frontmatterError !== undefined) {
-        log.warn("Skipping skill with invalid frontmatter", {
-          name,
-          filePath,
-          error: frontmatterError,
-        });
+        reportSkillIssue(
+          "warn",
+          "skill-frontmatter",
+          "Skipping skill with invalid frontmatter",
+          `Skipping skill "${name}" (${filePath}): invalid frontmatter: ${frontmatterError}`,
+          { name, filePath, error: frontmatterError },
+        );
         return null;
       }
       let validMetadata: SkillMetadata;
       try {
         validMetadata = validateSkillMetadata(metadata);
       } catch (err) {
-        log.warn("Skipping skill with invalid frontmatter", {
-          name,
-          filePath,
-          error: formatError(err),
-        });
+        const formatted = formatError(err);
+        reportSkillIssue(
+          "warn",
+          "skill-frontmatter",
+          "Skipping skill with invalid frontmatter",
+          `Skipping skill "${name}" (${filePath}): invalid frontmatter: ${formatted.message}`,
+          { name, filePath, error: formatted },
+        );
         return null;
       }
       const description = validMetadata.description ?? "";
@@ -199,7 +241,13 @@ export async function resolveSkills(
     const task = candidateTasks.find(t => t.name === name);
     if (task) {
       const candidatePaths = task.candidates.map(c => c.pattern);
-      log.info(`Skill "${name}" not found. Searched:`, { candidates: candidatePaths });
+      reportSkillIssue(
+        "info",
+        "skill-not-found",
+        `Skill "${name}" not found. Searched:`,
+        `Skill "${name}" not found. Searched: ${candidatePaths.join(", ")}`,
+        { candidates: candidatePaths },
+      );
     }
   }
   return resolved;
