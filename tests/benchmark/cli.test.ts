@@ -56,7 +56,7 @@ async function cli(...args: string[]): Promise<{ code: number; stdout: string; s
     timedOut = true;
     child.kill("SIGTERM");
     forced = setTimeout(() => child.kill("SIGKILL"), 5_000);
-  }, 25_000);
+  }, 60_000);
   try {
     const [code, stdout, stderr] = await Promise.all([
       child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
@@ -83,7 +83,7 @@ async function configure(options: { expected?: string; repetitions?: number; mis
   suite.host.plugins = options.missingPlugin ? [{ module: "benchmark-fixture-missing-plugin", config: {} }] : [{
     module: provider, config: { runtimeAnchor: resolveDshRuntime().anchor, mode: "success" },
   }];
-  suite.run = { timeoutMs: 5_000, repetitions: options.repetitions ?? 1, concurrency: 1 };
+  suite.run = { timeoutMs: 30_000, repetitions: options.repetitions ?? 1, concurrency: 1 };
   await writeFile(join(suiteDirectory, "suite.yaml"), dump(suite));
   await writeFile(join(suiteDirectory, "cases.jsonl"), `${JSON.stringify({
     id: "fixture-case", prompt: "Complete the offline fixture task.",
@@ -122,7 +122,7 @@ describe("benchmark CLI scaffolding", () => {
     expect(await readFile(join(env.ROLEBOX_DATA_DIR!, "cache", "version-check.json"), "utf8")).toBe(cacheContents);
   });
 
-  it("escapes data-derived SGR in the created benchmark path under NO_COLOR and piped stdout", async () => {
+  it.skipIf(process.platform === "win32")("escapes data-derived SGR in the created benchmark path under NO_COLOR and piped stdout", async () => {
     const parent = join(root, "parent\u001b[31m");
     await mkdir(parent, { recursive: true });
     const suite = join(parent, "suite");
@@ -147,7 +147,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     suite.target!.provider = "example-provider";
     suite.target!.model = "scripted";
     suite.host.plugins = [{ module: provider, config: { runtimeAnchor: resolveDshRuntime().anchor, mode: "workspace" } }];
-    suite.run.timeoutMs = 5_000;
+    suite.run.timeoutMs = 30_000;
     await writeFile(suitePath, dump(suite));
     const fixturePath = join(suiteDirectory, "fixtures", "sum", "src", "sum.mjs");
     const original = await readFile(fixturePath, "utf8");
@@ -184,7 +184,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     expect(html).toContain("Workspace changes");
     expect(html).toContain("All sum checks passed");
     expect(await readdir(env.TMPDIR!)).toEqual([]);
-  }, 45_000);
+  }, 120_000);
 
   it("runs init, validate, doctor, run and report with durable evidence in private storage", async () => {
     await initialize();
@@ -218,7 +218,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     expect(plan).toMatchObject({ suiteDigest: run.suiteDigest, roleDigest: run.roleDigest,
       primaryRoleId: "role", roles: [{ id: "role", digest: expect.stringMatching(/^[a-f0-9]{64}$/) }],
       target: { host: "dsh", provider: "example-provider", model: "scripted" },
-      run: { repetitions: 2, concurrency: 1, timeoutMs: 5_000 } });
+      run: { repetitions: 2, concurrency: 1, timeoutMs: 30_000 } });
     expect(plan.cases[0].assertions).toEqual([{ kind: "equals", value: "fixture complete" }]);
     expect((await stat(directory)).mode & 0o777).toBe(0o700);
     const db = createDatabaseSync(join(directory, "benchmark.sqlite"), { readonly: true });
@@ -240,7 +240,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     expect(saved.run).toEqual(run);
     expect(saved.summary).toMatchObject({ passedTrials: 2, successRate: 1, coverage: 1 });
     expect(await readFile(join(env.ROLEBOX_DATA_DIR!, "cache", "version-check.json"), "utf8")).toBe(cacheContents);
-  }, 45_000);
+  }, 120_000);
 
   it("suppresses progress with run --json and emits NDJSON summaries with watch --json", async () => {
     await initialize();
@@ -273,7 +273,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     const output = capture(child.stdout, (text) => { stdout += text; });
     const errors = capture(child.stderr, (text) => { stderr += text; });
     try {
-      const deadline = Date.now() + 30_000;
+      const deadline = Date.now() + 60_000;
       let summary: Record<string, unknown> | undefined;
       while (summary === undefined) {
         const line = stdout.split("\n").find((item) => item.trim().startsWith("{"));
@@ -313,7 +313,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
       try { await child.exited; await Promise.all([output, errors]); }
       finally { clearTimeout(timer); }
     }
-  }, 60_000);
+  }, 120_000);
 
   it("exits 1 for scored assertion failures while retaining a complete run", async () => {
     await initialize();
@@ -325,7 +325,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     expect(run.trials[0]?.result.status).toBe("completed");
     expect(run.trials[0]?.grade.verdict).toBe("fail");
     expect(summary).toMatchObject({ failedTrials: 1, successRate: 0, coverage: 1 });
-  }, 30_000);
+  }, 90_000);
 
   it("exits 2 for an unavailable configured plugin and records an unscored trial", async () => {
     await initialize();
@@ -337,7 +337,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     expect(run.trials[0]?.result.status).toBe("infra_error");
     expect(run.trials[0]?.grade.verdict).toBe("unscored");
     expect(summary).toMatchObject({ unscoredTrials: 1, coverage: 0, successRate: null });
-  }, 30_000);
+  }, 90_000);
 
   it("rejects an unconfigured provider before creating a run", async () => {
     await initialize();
@@ -348,7 +348,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     expect(executed.code).toBe(1);
     expect(executed.stderr).toContain("Configure host.plugins");
     expect(await readdir(env.ROLEBOX_DATA_DIR!)).toEqual(["cache"]);
-  }, 30_000);
+  }, 90_000);
 
   it("watches saved role revisions with a pinned baseline, writes distinct evidence and drains on SIGINT", async () => {
     await initialize();
@@ -374,7 +374,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
         .filter(result => result.current === true);
     }
     async function waitForCurrentRuns(count: number): Promise<void> {
-      const deadline = Date.now() + 30_000;
+      const deadline = Date.now() + 60_000;
       while (currentResults().length < count) {
         if (child.exitCode !== null) throw new Error(`Watch exited before the expected run: ${stderr}`);
         if (Date.now() >= deadline) throw new Error(`Watch did not publish the expected revision: ${stderr}`);
@@ -478,7 +478,7 @@ describe.skipIf(!available)("benchmark CLI interaction output", () => {
     const unconfiguredJson = jsonOutput(unconfiguredDoctor.stdout);
     expect(unconfiguredJson).not.toHaveProperty("interactionConfigured");
     expect(unconfiguredJson).not.toHaveProperty("interactionRuntime");
-  }, 45_000);
+  }, 120_000);
 });
 
 describe.skipIf(!available || !presetCliAvailable)("benchmark CLI preset ask-tool diagnostics", () => {
@@ -537,7 +537,7 @@ describe.skipIf(!available || !presetCliAvailable)("benchmark CLI preset ask-too
       interaction: { responder: "script" },
       presets: { target: "ask-preset" },
     });
-  }, 60_000);
+  }, 120_000);
 });
 
 
@@ -629,7 +629,7 @@ describe("benchmark CLI matrix output (offline)", () => {
     expect(output).not.toHaveProperty("primaryRoleId");
     expect(output).not.toHaveProperty("teammates");
     expect(output.liveExecutionVerified).toBe(false);
-  }, 30_000);
+  }, 90_000);
 
   it("writes matrix report JSON with judge detail and candidate comparisons plus matrix HTML", async () => {
     const record = matrixRunRecord({

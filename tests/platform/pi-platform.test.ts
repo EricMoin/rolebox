@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { piPlatformPaths } from "../../src/platform/paths.ts";
 import { PLATFORM_REGISTRY, getPlatformDescriptor } from "../../src/platform/registry.ts";
+import { shortenPath } from "../../src/cli/format.ts";
 
 const PACKAGE_ROOT = resolve(import.meta.dirname, "../..");
 const ENTRY_PATH = join(PACKAGE_ROOT, "dist", "entries", "pi.js");
@@ -68,7 +69,7 @@ describe("pi registry descriptor", () => {
     expect(integration?.registered).toBe(false);
     expect(integration?.detail).toBe("not found in pi settings");
     expect(integration?.hint).toContain("rolebox sync pi");
-    expect(integration?.hint).toContain(settingsPath());
+    expect(integration?.hint).toContain(shortenPath(settingsPath()));
   });
 
   it("reports invalid JSON as unregistered with a fix hint without throwing", () => {

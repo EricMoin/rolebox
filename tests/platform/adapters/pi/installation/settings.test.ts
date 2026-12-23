@@ -694,7 +694,7 @@ describe("registerPiExtension", () => {
     });
     const forceOriginal = readFileSync(forcePath, "utf-8");
     expect(() => registerPiExtension(forceDir, ENTRY_PATH)).toThrow(/force-exclude pattern/);
-    expect(() => registerPiExtension(forceDir, ENTRY_PATH)).toThrow(`-${ENTRY_PATH}`);
+    expect(() => registerPiExtension(forceDir, ENTRY_PATH)).toThrow(JSON.stringify(`-${ENTRY_PATH}`));
     expect(readFileSync(forcePath, "utf-8")).toBe(forceOriginal);
   });
 

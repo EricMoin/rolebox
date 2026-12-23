@@ -13,6 +13,8 @@ import { parseObservedSelector, validateObservedConditions } from "../../src/ben
 // source module, so this cross-document acceptance check lives under
 // tests/integration.
 const repository = fileURLToPath(new URL("../../", import.meta.url));
+const readDocument = (path: string): Promise<string> =>
+  readFile(path, "utf8").then((text) => text.replace(/\r\n?/g, "\n"));
 const presetDialect = await loadPresetDialect().then(() => true, () => false);
 const documents = [
   "docs/benchmarks.md",
@@ -25,7 +27,7 @@ interface Fence { language: string; body: string }
 
 function fences(text: string): Fence[] {
   const result: Fence[] = [];
-  for (const match of text.matchAll(/^```(\w*)\n([\s\S]*?)^```$/gm)) {
+  for (const match of text.replace(/\r\n?/g, "\n").matchAll(/^```(\w*)\n([\s\S]*?)^```$/gm)) {
     result.push({ language: match[1]!.toLowerCase(), body: match[2]! });
   }
   return result;
@@ -42,7 +44,7 @@ function githubSlug(heading: string): string {
 
 /** Normalize whitespace and split a document into blank-line separated blocks. */
 function paragraphsOf(text: string): string[] {
-  return text
+  return text.replace(/\r\n?/g, "\n")
     .split(/\n\s*\n/)
     .map((paragraph) => paragraph.replace(/\s+/g, " ").trim())
     .filter(Boolean);
@@ -62,14 +64,14 @@ function clauseContaining(text: string, marker: string): string {
 }
 
 async function anchors(path: string): Promise<Set<string>> {
-  const text = await readFile(path, "utf8");
+  const text = (await readDocument(path)).replace(/\r\n?/g, "\n");
   return new Set([...text.matchAll(/^#{1,6}\s+(.+)$/gm)].map((match) => githubSlug(match[1]!)));
 }
 
 describe("benchmark judge-role documentation", () => {
   it("parses every documented YAML, JSON and JSONL example", async () => {
     for (const document of documents) {
-      const text = await readFile(resolve(repository, document), "utf8");
+      const text = await readDocument(resolve(repository, document));
       for (const [index, fence] of fences(text).entries()) {
         const label = `${document} fence ${index + 1} (${fence.language || "plain"})`;
         if (fence.language === "yaml") {
@@ -92,7 +94,7 @@ describe("benchmark judge-role documentation", () => {
   });
 
   it("documents the judge role and agent preset configuration", async () => {
-    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const benchmarks = await readDocument(resolve(repository, "docs/benchmarks.md"));
     const suiteExample = fences(benchmarks).filter((fence) => fence.language === "yaml")
       .map((fence) => loadYaml(fence.body, { schema: JSON_SCHEMA }))
       .find((value) => value !== null && typeof value === "object" && "judge" in value) as {
@@ -108,31 +110,31 @@ describe("benchmark judge-role documentation", () => {
     expect(benchmarks).toContain("presets.expectPromptContains");
     expect(benchmarks).not.toContain("DSH native agent presets are not used by the judge");
 
-    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    const orchestration = await readDocument(resolve(repository, "skills/rolebox-config/references/orchestration.md"));
     expect(orchestration).toContain("### Judge roles");
     for (const phrase of ["judge.role", "judge.roles", "\"role\":\"strict-judge\"", "judge.preset", "presets.local"]) {
       expect(orchestration).toContain(phrase);
     }
 
-    const changelog = await readFile(resolve(repository, "CHANGELOG.md"), "utf8");
+    const changelog = await readDocument(resolve(repository, "CHANGELOG.md"));
     expect(changelog).toContain("docs/benchmarks.md#judge-roles");
     expect(changelog).toContain("docs/benchmarks.md#agent-presets");
     expect(changelog).toContain("skills/rolebox-config/references/orchestration.md");
 
-    const infrastructure = await readFile(resolve(repository, "docs/benchmark-infrastructure-design.md"), "utf8");
+    const infrastructure = await readDocument(resolve(repository, "docs/benchmark-infrastructure-design.md"));
     expect(infrastructure).toContain("dsh-agent-preset-registry");
     expect(infrastructure).toContain("meta.agentPreset");
     // The obsolete "presets are not supported" limitation must not survive in
     // any document that describes the current contract.
     for (const document of documents) {
-      const text = await readFile(resolve(repository, document), "utf8");
+      const text = await readDocument(resolve(repository, document));
       expect(text, document).not.toMatch(/agent preset[^.\n]*not supported/i);
       expect(text, document).not.toContain("DSH native agent presets are not used");
     }
   });
 
   it.skipIf(!presetDialect)("parses the documented preset declaration into a frozen definition", async () => {
-    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const benchmarks = await readDocument(resolve(repository, "docs/benchmarks.md"));
     const declaration = fences(benchmarks).find((fence) =>
       fence.language === "yaml" && fence.body.includes("@deepseek-ai/dsh-agent-preset"));
     expect(declaration, "the documented Loader declaration fence").toBeDefined();
@@ -156,7 +158,7 @@ describe("benchmark judge-role documentation", () => {
   });
 
   it("documents the P0 final-reply, topology and judge-evidence contract with valid examples", async () => {
-    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const benchmarks = await readDocument(resolve(repository, "docs/benchmarks.md"));
     for (const phrase of [
       "result.finalReply", "finalReply", "explicit `turn`", "stopWhen",
       "`[RECOVERY]`", "MISSING <path>", "OMITTED <path>", "judgeEvidence",
@@ -180,7 +182,7 @@ describe("benchmark judge-role documentation", () => {
       expect(example.judgeEvidence!.summaryMaxChars!).toBeLessThanOrEqual(65_536);
     }
 
-    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    const orchestration = await readDocument(resolve(repository, "skills/rolebox-config/references/orchestration.md"));
     expect(orchestration).toContain("### Final reply, topology and judge workspace evidence");
     for (const phrase of [
       "result.finalReply", "explicit `turn`", "stopWhen", "judgeEvidence",
@@ -194,12 +196,12 @@ describe("benchmark judge-role documentation", () => {
       expect(Array.isArray(example.judgeEvidence?.includePaths)).toBe(true);
     }
 
-    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    const cli = await readDocument(resolve(repository, "docs/cli.md"));
     for (const phrase of ["judgeEvidence", "semanticsVersion", "0500/0400/0000", "finalReply"]) {
       expect(cli, `docs/cli.md -> ${phrase}`).toContain(phrase);
     }
 
-    const changelog = await readFile(resolve(repository, "CHANGELOG.md"), "utf8");
+    const changelog = await readDocument(resolve(repository, "CHANGELOG.md"));
     const entry = paragraphsOf(changelog).find(paragraph => paragraph.includes("docs/benchmarks.md#judge-workspace-evidence"));
     expect(entry).toBeDefined();
     const links = [...entry!.matchAll(/\]\(([^)\s]+)\)/g)].map(match => match[1]!);
@@ -222,7 +224,7 @@ describe("benchmark judge-role documentation", () => {
   });
 
   it("documents trial-level concurrency, failure isolation and the digest consequence", async () => {
-    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const benchmarks = await readDocument(resolve(repository, "docs/benchmarks.md"));
     expect(benchmarks).toContain("### Concurrency and cancellation");
     for (const phrase of [
       "run.concurrency",
@@ -253,14 +255,14 @@ describe("benchmark judge-role documentation", () => {
     expect(localFailures).toHaveLength(1);
     expect(localFailures[0]).not.toContain("grader exception");
 
-    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    const cli = await readDocument(resolve(repository, "docs/cli.md"));
     expect(cli).toContain("no `--concurrency` flag");
     expect(cli).toContain("trial-local infrastructure failures");
     expect(cli).toContain("runs with a different concurrency are incompatible");
     // The CLI narrative keeps the grader exception on the abort path as well.
     expect(cli).toContain("a thrown grader exception cannot confirm its own teardown and aborts the same way");
 
-    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    const orchestration = await readDocument(resolve(repository, "skills/rolebox-config/references/orchestration.md"));
     expect(orchestration).toContain("### Concurrency and failure isolation");
     for (const phrase of [
       "not a role-level or provider",
@@ -272,14 +274,14 @@ describe("benchmark judge-role documentation", () => {
     }
     expect(orchestration).toContain("a thrown grader exception cannot confirm");
 
-    const infrastructure = await readFile(resolve(repository, "docs/benchmark-infrastructure-design.md"), "utf8");
+    const infrastructure = await readDocument(resolve(repository, "docs/benchmark-infrastructure-design.md"));
     expect(infrastructure).toContain("并发按 trial");
     expect(infrastructure).toContain("计入 suite digest");
 
     // The changelog entry must point at both concurrency sections. CHANGELOG.md
     // is not part of `documents` (its fenced blocks are release notes, not
     // configuration examples), so resolve the entry's own links here.
-    const changelog = await readFile(resolve(repository, "CHANGELOG.md"), "utf8");
+    const changelog = await readDocument(resolve(repository, "CHANGELOG.md"));
     const changelogEntry = paragraphsOf(changelog).find(paragraph =>
       paragraph.includes("docs/benchmarks.md#concurrency-and-cancellation"));
     expect(changelogEntry).toBeDefined();
@@ -301,7 +303,7 @@ describe("benchmark judge-role documentation", () => {
   });
 
   it("separates trial-local creation failures from post-episode capture and cleanup failures", async () => {
-    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const benchmarks = await readDocument(resolve(repository, "docs/benchmarks.md"));
     const localFailureParagraphs = paragraphsOf(benchmarks)
       .filter(paragraph => paragraph.includes("trial-local infrastructure failure")
         && paragraph.includes("temporary-directory creation"));
@@ -345,7 +347,7 @@ describe("benchmark judge-role documentation", () => {
       },
     ];
     for (const { document, creation, postEpisode } of documentsWithSplitNarrative) {
-      const text = await readFile(resolve(repository, document), "utf8");
+      const text = await readDocument(resolve(repository, document));
       const paragraphs = paragraphsOf(text);
       const creationParagraphs = paragraphs.filter(paragraph => paragraph.includes(creation));
       expect(creationParagraphs, `${document}: ${creation}`).toHaveLength(1);
@@ -365,7 +367,7 @@ describe("benchmark judge-role documentation", () => {
   });
 
   it("scopes scoring-preventing trial failures apart from an already scored cleanup failure", async () => {
-    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const benchmarks = await readDocument(resolve(repository, "docs/benchmarks.md"));
     const scopeParagraphs = paragraphsOf(benchmarks).filter(paragraph =>
       paragraph.includes("trial-local infrastructure failures that prevent scoring"));
     expect(scopeParagraphs).toHaveLength(1);
@@ -380,7 +382,7 @@ describe("benchmark judge-role documentation", () => {
     // The blanket "trial-local failures are incomplete" wording is gone.
     expect(benchmarks).not.toContain("as well as trial-local");
 
-    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    const cli = await readDocument(resolve(repository, "docs/cli.md"));
     const cliParagraphs = paragraphsOf(cli);
     const runParagraphs = cliParagraphs.filter(paragraph =>
       paragraph.includes("Local trial failures that prevent scoring"));
@@ -407,7 +409,7 @@ describe("benchmark judge-role documentation", () => {
     expect(watchCleanup).toContain("does not stop the watcher");
     expect(cli).not.toContain("trial-local infrastructure failures and concurrency cancellation");
 
-    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    const orchestration = await readDocument(resolve(repository, "skills/rolebox-config/references/orchestration.md"));
     const cleanupParagraphs = paragraphsOf(orchestration).filter(paragraph =>
       paragraph.includes("cleanup failure after an already scored `task_failure` or `task_timeout`"));
     expect(cleanupParagraphs).toHaveLength(1);
@@ -418,7 +420,7 @@ describe("benchmark judge-role documentation", () => {
   });
 
   it("scopes the unconfigured interaction keys around the preset ask-tool diagnostic", async () => {
-    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    const cli = await readDocument(resolve(repository, "docs/cli.md"));
     const paragraph = paragraphsOf(cli).find(entry =>
       entry.includes("a suite without an `interaction` block"));
     expect(paragraph).toBeDefined();
@@ -436,7 +438,7 @@ describe("benchmark judge-role documentation", () => {
   it("resolves every local documentation link and heading anchor", async () => {
     for (const document of documents) {
       const source = resolve(repository, document);
-      const text = await readFile(source, "utf8");
+      const text = await readDocument(source);
       for (const match of text.matchAll(/\]\(([^)\s]+)\)/g)) {
         const link = match[1]!;
         if (/^(?:https?:|mailto:)/.test(link)) continue;
@@ -451,7 +453,7 @@ describe("benchmark judge-role documentation", () => {
   });
 
   it("documents P1.6/P1.7 budgets, partial evidence, heartbeat and resume with valid examples", async () => {
-    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const benchmarks = await readDocument(resolve(repository, "docs/benchmarks.md"));
     for (const heading of [
       "### Run budgets",
       "### Partial artifacts and incremental usage",
@@ -484,7 +486,7 @@ describe("benchmark judge-role documentation", () => {
     expect(benchmarks).not.toMatch(/does not provide[^.]*\b(budgets|artifact preservation|heartbeat|resume)\b/i);
     expect(benchmarks).toContain("bench run --resume` continues");
 
-    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    const cli = await readDocument(resolve(repository, "docs/cli.md"));
     for (const phrase of [
       "--resume", "reusedTrials", "rerunTrials", "unstartedTrials", "budgetBlocked",
       "run.stallTimeoutMs", "budget_exceeded", "budget_unknown", "result.progress",
@@ -494,7 +496,7 @@ describe("benchmark judge-role documentation", () => {
     }
     expect(cli).not.toContain("Watch has no cumulative cost budget");
 
-    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    const orchestration = await readDocument(resolve(repository, "skills/rolebox-config/references/orchestration.md"));
     expect(orchestration).toContain("### Run budgets, partial evidence, heartbeat and resume");
     for (const phrase of [
       "run.budget", "run.stallTimeoutMs", "interruptionReason", "budget_exceeded", "budget_unknown",
@@ -511,12 +513,12 @@ describe("benchmark judge-role documentation", () => {
     expect(skillBudgetFences.length).toBeGreaterThan(0);
     expect(skillBudgetFences[0]!.budget).toMatchObject({ wallMs: 900_000, inputTokens: 500_000, outputTokens: 100_000, costUsd: 5 });
 
-    const infrastructure = await readFile(resolve(repository, "docs/benchmark-infrastructure-design.md"), "utf8");
+    const infrastructure = await readDocument(resolve(repository, "docs/benchmark-infrastructure-design.md"));
     for (const phrase of ["P1-6/P1-7", "run.budget", "run.stallTimeoutMs", "progress.json", "workspace.capture", "costUsd: null", "replaceTrial", "terminationConfirmed: false"]) {
       expect(infrastructure, `docs/benchmark-infrastructure-design.md -> ${phrase}`).toContain(phrase);
     }
 
-    const changelog = await readFile(resolve(repository, "CHANGELOG.md"), "utf8");
+    const changelog = await readDocument(resolve(repository, "CHANGELOG.md"));
     const entry = paragraphsOf(changelog).find((paragraph) => paragraph.includes("docs/benchmarks.md#run-budgets"));
     expect(entry).toBeDefined();
     const links = [...entry!.matchAll(/\]\(([^)\s]+)\)/g)].map((match) => match[1]!);
@@ -540,7 +542,7 @@ describe("benchmark judge-role documentation", () => {
 
 
   it("documents trace observations, where assertions and the judge trace summary with valid examples", async () => {
-    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const benchmarks = await readDocument(resolve(repository, "docs/benchmarks.md"));
     expect(benchmarks).toContain("### Trace observations and query assertions");
     for (const phrase of [
       "Observation version 3", "`sessions`", "`fileEvents`", "`trace`", "`where`",
@@ -553,7 +555,7 @@ describe("benchmark judge-role documentation", () => {
     }
     const whereExamples: Array<Record<string, any>> = [];
     for (const [document, minimum] of [["docs/benchmarks.md", 5], ["skills/rolebox-config/references/orchestration.md", 5]] as const) {
-      const text = await readFile(resolve(repository, document), "utf8");
+      const text = await readDocument(resolve(repository, document));
       let count = 0;
       for (const fence of fences(text).filter(entry => entry.language === "jsonl" && entry.body.includes('"where"'))) {
         for (const line of fence.body.split("\n")) {
@@ -602,17 +604,17 @@ describe("benchmark judge-role documentation", () => {
     expect(whereExamples.some(example => example.where.some((condition: any) => condition.field === "final" && condition.equals === false))).toBe(true);
     expect(whereExamples.some(example => example.where.some((condition: any) => condition.field === "independent" && condition.equals === true))).toBe(true);
 
-    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    const orchestration = await readDocument(resolve(repository, "skills/rolebox-config/references/orchestration.md"));
     expect(orchestration).toContain("### Trace observations, query assertions and judge trace summary");
     for (const phrase of ["`sessions`", "`fileEvents`", "`trace`", "truncation", "`trace.sources.fsObserved`", "finalReads", "`final`", "stale read"]) {
       expect(orchestration, `orchestration.md -> ${phrase}`).toContain(phrase);
     }
-    const infrastructure = await readFile(resolve(repository, "docs/benchmark-infrastructure-design.md"), "utf8");
+    const infrastructure = await readDocument(resolve(repository, "docs/benchmark-infrastructure-design.md"));
     for (const phrase of ["observations v3", "traceSummary", "`where`", "fs/observed", "equalsTarget", "finalReads", "`final`"]) {
       expect(infrastructure, `infrastructure design -> ${phrase}`).toContain(phrase);
     }
 
-    const changelog = await readFile(resolve(repository, "CHANGELOG.md"), "utf8");
+    const changelog = await readDocument(resolve(repository, "CHANGELOG.md"));
     const entry = paragraphsOf(changelog).find(paragraph =>
       paragraph.includes("docs/benchmarks.md#trace-observations-and-query-assertions"));
     expect(entry).toBeDefined();

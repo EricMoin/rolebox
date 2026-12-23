@@ -16,7 +16,7 @@ import { dump } from "js-yaml";
 const FIXED_DATE = "2020-01-01T00:00:00 +0000";
 const GIT_ENV: Record<string, string> = {
   GIT_CONFIG_NOSYSTEM: "1",
-  GIT_CONFIG_GLOBAL: devNull,
+  GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : devNull,
   GIT_TERMINAL_PROMPT: "0",
   GIT_AUTHOR_NAME: "Rolebox Fixture",
   GIT_AUTHOR_EMAIL: "fixture@example.invalid",

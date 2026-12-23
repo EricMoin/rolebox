@@ -15,7 +15,7 @@
  */
 
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { canonicalJson, sha256Hex } from "../digest.ts";
@@ -72,8 +72,13 @@ export async function readMaterializedPreset(
   const path = join(presetsDirectory, `${preset.id}.json`);
   let file: Awaited<ReturnType<typeof open>>;
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  } catch {
+    const entry = await lstat(path);
+    if (entry.isSymbolicLink() || !entry.isFile()) {
+      throw new BenchmarkHostError("infra_error", "The materialized preset definition is not a bounded regular file.");
+    }
+    file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if (error instanceof BenchmarkHostError) throw error;
     throw new BenchmarkHostError("infra_error", "The materialized preset definition could not be read.");
   }
   try {

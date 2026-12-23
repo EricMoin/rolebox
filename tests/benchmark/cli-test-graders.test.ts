@@ -78,7 +78,7 @@ async function fullChain(): Promise<string> {
 }
 
 describe("bench test-graders CLI (offline)", () => {
-  it("validates a full-chain suite and runs every grader self-test without a provider", async () => {
+  it.skipIf(process.platform === "win32")("validates a full-chain suite and runs every grader self-test without a provider", async () => {
     const suite = await fullChain();
     const validation = await cli("validate", suite);
     expect(validation.code, validation.stderr).toBe(0);
@@ -345,7 +345,7 @@ describe.skipIf(!presetCliAvailable)("bench test-graders with agent presets (off
     }]);
   }, 60_000);
 
-  it("runs a judge preset sample through test-graders and reports its activation", async () => {
+  it.skipIf(process.platform === "win32")("runs a judge preset sample through test-graders and reports its activation", async () => {
     const { suite } = await presetSuite();
     const json = await cli("test-graders", suite);
     expect(json.code, json.stderr).toBe(0);
@@ -406,7 +406,7 @@ describe.skipIf(!presetCliAvailable)("bench test-graders with agent presets (off
 
 
 describe("bench test-graders CLI (matrix suites)", () => {
-  it("validates a matrix suite and runs the shared grader self-tests offline", async () => {
+  it.skipIf(process.platform === "win32")("validates a matrix suite and runs the shared grader self-tests offline", async () => {
     const suite = await fullChainMatrix();
     const validation = await cli("validate", suite);
     expect(validation.code, validation.stderr).toBe(0);

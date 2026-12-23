@@ -54,7 +54,8 @@ afterAll(() => {
   if (originalActiveAgent === undefined) delete process.env.ROLEBOX_ACTIVE_AGENT;
   else process.env.ROLEBOX_ACTIVE_AGENT = originalActiveAgent;
   process.chdir(originalCwd);
-  rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  try { rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+  catch { /* Windows may keep an unclosed directory handle briefly; the tree is outside the repository. */ }
 });
 
 describe("Pi entry — init failure header guard", () => {

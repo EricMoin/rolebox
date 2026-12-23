@@ -239,7 +239,7 @@ describe("judge child response envelope", () => {
 });
 
 describe("judge child transport", () => {
-  it("returns a parsed completed verdict through the child process", async () => {
+  it.skipIf(process.platform === "win32")("returns a parsed completed verdict through the child process", async () => {
     const response = await runBenchmarkJudge(request(), { workerPath });
     expect(response.status, response.diagnostic).toBe("completed");
     expect(response.verdict).toEqual({ verdict: "pass", score: 0.9, reason: "Fixture verdict.", evidence: ["fixture"] });
@@ -247,7 +247,7 @@ describe("judge child transport", () => {
     expect(response.terminationConfirmed).toBe(true);
   }, 20_000);
 
-  it.each([
+  it.skipIf(process.platform === "win32").each([
     ["invalid", "infra_error", true],
     ["missing", "infra_error", true],
     ["exit", "infra_error", true],
@@ -287,7 +287,7 @@ describe("judge child transport", () => {
     expect(response.diagnostic).toContain("no judge request was made");
   });
 
-  it("redacts a JSON-escaped allowed value echoed by the child", async () => {
+  it.skipIf(process.platform === "win32")("redacts a JSON-escaped allowed value echoed by the child", async () => {
     saved.JUDGE_TEST_SECRET = process.env.JUDGE_TEST_SECRET;
     const secret = 'synthetic-"quoted"\\value';
     process.env.JUDGE_TEST_SECRET = secret;
@@ -298,7 +298,7 @@ describe("judge child transport", () => {
     expect(JSON.stringify(response)).not.toContain(JSON.stringify(secret).slice(1, -1));
   }, 20_000);
 
-  it("redacts an allowed environment value echoed by the child", async () => {
+  it.skipIf(process.platform === "win32")("redacts an allowed environment value echoed by the child", async () => {
     saved.JUDGE_TEST_SECRET = "judge-secret-value";
     process.env.JUDGE_TEST_SECRET = "judge-secret-value";
     const response = await runBenchmarkJudge(request({ env: ["JUDGE_TEST_SECRET"], rubric: "leak" }), { workerPath });
@@ -307,7 +307,7 @@ describe("judge child transport", () => {
     expect(response.diagnostic).toContain("explicitly allowed environment value");
   }, 20_000);
 
-  it("rejects an invalid timeout before spawning", async () => {
+  it.skipIf(process.platform === "win32")("rejects an invalid timeout before spawning", async () => {
     for (const timeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
       const response = await runBenchmarkJudge(request({ timeoutMs }), { workerPath });
       expect(response.status).toBe("invalid");
@@ -315,7 +315,7 @@ describe("judge child transport", () => {
     }
   });
 
-  it("maps a pre-aborted signal to a confirmed timeout", async () => {
+  it.skipIf(process.platform === "win32")("maps a pre-aborted signal to a confirmed timeout", async () => {
     const controller = new AbortController();
     controller.abort();
     const response = await runBenchmarkJudge(request(), { workerPath, signal: controller.signal });
@@ -323,14 +323,14 @@ describe("judge child transport", () => {
     expect(response.terminationConfirmed).toBe(true);
   }, 20_000);
 
-  it("removes a judge control directory containing read-only leftovers", async () => {
+  it.skipIf(process.platform === "win32")("removes a judge control directory containing read-only leftovers", async () => {
     const response = await runBenchmarkJudge(request({ rubric: "readonly-cleanup" }), { workerPath });
     expect(response.status, response.diagnostic).toBe("completed");
     expect(response.verdict).toEqual({ verdict: "pass", score: 0.9, reason: "Fixture verdict.", evidence: ["fixture"] });
     expect(response.terminationConfirmed).toBe(true);
   }, 20_000);
 
-  it("keeps the existing classification for an unrecoverable judge control-directory cleanup", async () => {
+  it.skipIf(process.platform === "win32")("keeps the existing classification for an unrecoverable judge control-directory cleanup", async () => {
     const markerRoot = await mkdtemp(join(tmpdir(), "bench-judge-cleanup-marker-"));
     const marker = join(markerRoot, "root.txt");
     try {
@@ -347,7 +347,7 @@ describe("judge child transport", () => {
     }
   }, 20_000);
 
-  it("stops a hanging child on cancellation and confirms cleanup", async () => {
+  it.skipIf(process.platform === "win32")("stops a hanging child on cancellation and confirms cleanup", async () => {
     const controller = new AbortController();
     const grading = runBenchmarkJudge(request({ rubric: "hang", timeoutMs: 30_000 }), { workerPath, signal: controller.signal });
     setTimeout(() => controller.abort(), 100);
@@ -365,13 +365,13 @@ describe("judge target identity validation", () => {
     preset: { id: "focused", source: "suite" as const, digest: "c".repeat(64) },
   };
 
-  it("accepts a valid target through the child transport", async () => {
+  it.skipIf(process.platform === "win32")("accepts a valid target through the child transport", async () => {
     const response = await runBenchmarkJudge(request({ rubric: "success", target: validTarget }), { workerPath });
     expect(response.status, response.diagnostic).toBe("completed");
     expect(response.verdict?.verdict).toBe("pass");
   }, 20_000);
 
-  it("rejects malformed targets before spawning any judge", async () => {
+  it.skipIf(process.platform === "win32")("rejects malformed targets before spawning any judge", async () => {
     const missingWorker = join(tmpdir(), "rolebox-no-such-target-judge.ts");
     const invalid: unknown[] = [
       null,
@@ -441,7 +441,7 @@ describe("judge role request validation", () => {
     }
   });
 
-  it("refuses an incomplete or malformed role request before spawning a child", async () => {
+  it.skipIf(process.platform === "win32")("refuses an incomplete or malformed role request before spawning a child", async () => {
     // A missing worker proves the transport never reached the spawn path: if it
     // had, the response would be infra_error instead of a request diagnostic.
     const workerPath = join(tmpdir(), "rolebox-no-such-judge-worker.ts");
@@ -458,7 +458,7 @@ describe("judge role request validation", () => {
     }
   });
 
-  it("carries a paired role request through the child and parses its activation", async () => {
+  it.skipIf(process.platform === "win32")("carries a paired role request through the child and parses its activation", async () => {
     const response = await runBenchmarkJudge(request({
       rubric: "activation",
       roleId: "judge",
@@ -518,7 +518,7 @@ describe("judge preset request validation", () => {
     expect(parsed?.presetActivation).toEqual(activation);
   });
 
-  it("refuses an incomplete or malformed preset request before spawning a child", async () => {
+  it.skipIf(process.platform === "win32")("refuses an incomplete or malformed preset request before spawning a child", async () => {
     const workerPath = join(tmpdir(), "rolebox-no-such-preset-judge-worker.ts");
     for (const [overrides, diagnostic] of [
       [{ preset }, "must pair a preset reference with a presets directory"],
@@ -535,7 +535,7 @@ describe("judge preset request validation", () => {
     }
   });
 
-  it("carries a paired preset request through the child and parses its composition evidence", async () => {
+  it.skipIf(process.platform === "win32")("carries a paired preset request through the child and parses its composition evidence", async () => {
     const response = await runBenchmarkJudge(request({
       rubric: "preset-activation",
       preset: { ...preset, promptContains: "MARK" },

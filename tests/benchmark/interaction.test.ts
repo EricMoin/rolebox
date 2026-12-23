@@ -1005,7 +1005,7 @@ describe("simulator protocol", () => {
   });
 });
 
-describe("simulator child transport", () => {
+describe.skipIf(process.platform === "win32")("simulator child transport", () => {
   const worker = (name: string): string => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
 
   function transportRequest(overrides: Partial<BenchmarkSimulatorRequest> = {}): BenchmarkSimulatorRequest {

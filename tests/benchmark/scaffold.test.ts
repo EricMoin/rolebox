@@ -160,7 +160,7 @@ describe("benchmark scaffolding", () => {
     const files = new Map<string, string>();
     async function collect(relative: string): Promise<void> {
       for (const entry of await readdir(join(suite, relative), { withFileTypes: true })) {
-        const child = join(relative, entry.name);
+        const child = join(relative, entry.name).split("\\").join("/");
         if (entry.isDirectory()) await collect(child);
         else files.set(child, await readFile(join(suite, child), "utf8"));
       }

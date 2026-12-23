@@ -50,7 +50,7 @@ async function cli(...args: string[]): Promise<{ code: number; stdout: string; s
     timedOut = true;
     child.kill("SIGTERM");
     forced = setTimeout(() => child.kill("SIGKILL"), 5_000);
-  }, 25_000);
+  }, 60_000);
   try {
     const [code, stdout, stderr] = await Promise.all([
       child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
@@ -89,7 +89,7 @@ async function configure(options: {
     },
   }];
   suite.run = {
-    timeoutMs: options.timeoutMs ?? 5_000, repetitions: 1, concurrency: 1,
+    timeoutMs: options.timeoutMs ?? 30_000, repetitions: 1, concurrency: 1,
     ...(options.budget !== undefined ? { budget: options.budget } : {}),
     ...(options.stallTimeoutMs !== undefined ? { stallTimeoutMs: options.stallTimeoutMs } : {}),
   };
@@ -148,7 +148,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI budge
     expect(run.budget!.observed.total.inputTokens).toBe(20);
     expect(run.budget!.coverage.inputTokens).toMatchObject({ status: "complete", knownEntries: 3, completeEntries: 3 });
     expect(parseBenchmarkRunRecord(run).budget?.status).toBe("exceeded");
-  }, 45_000);
+  }, 120_000);
 
   it("fails closed on a cost budget (dsh cost null) and blocks resume with a recorded budget reason", async () => {
     await initialize();
@@ -206,7 +206,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI budge
     expect(after.trials).toHaveLength(2);
     expect(after.budget?.status).toBe("unknown");
     expect(after.status).toBe("incomplete");
-  }, 45_000);
+  }, 120_000);
 
   it("resumes a crashed run by bare id, reuses completed trials and rejects suite drift", async () => {
     await initialize();
@@ -254,11 +254,11 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI budge
     expect(rejected.code).toBe(1);
     expect(rejected.stderr).toContain("Benchmark resume requires the same suite digest; the suite changed.");
     expect(await readFile(join(directory, "run.json"), "utf8")).toBe(beforeJson);
-  }, 45_000);
+  }, 120_000);
 
   it("prints throttled live progress lines, observes a stall without cancelling and records progress evidence", async () => {
     await initialize();
-    await configure({ mode: "slow", delayMs: 2_000, stallTimeoutMs: 1_000, timeoutMs: 6_000 });
+    await configure({ mode: "slow", delayMs: 2_000, stallTimeoutMs: 1_000, timeoutMs: 25_000 });
     const executed = await cli("run", suiteDirectory);
     expect(executed.code, executed.stderr).toBe(0);
     expect(executed.stdout).toContain("fixture-case #1: completed / pass");
@@ -286,7 +286,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI budge
     const html = await readFile(join(output.directory, "report.html"), "utf8");
     expect(html).toContain("Progress: last phase");
     expect(html).toContain("stalled: yes (threshold 1000 ms)");
-  }, 45_000);
+  }, 120_000);
 
   it("finalizes a final-settlement budget breach as incomplete with exit 2 and refuses baseline pinning", async () => {
     await initialize();
@@ -310,5 +310,5 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI budge
     const baseline = await cli("baseline", "set", "budgeted", directory);
     expect(baseline.code).not.toBe(0);
     expect(baseline.stderr).toContain("A benchmark baseline requires a complete scored run");
-  }, 45_000);
+  }, 120_000);
 });

@@ -15,6 +15,7 @@ process.env.XDG_CONFIG_HOME = infoConfigDir;
 process.env.XDG_DATA_HOME = infoDataDir;
 
 import { createPathsMockPayload } from "../../helpers/paths-mock.ts";
+import { shortenPath } from "../../../src/cli/format.ts";
 
 // Redirect every sync target under XDG_CONFIG_HOME so tests never touch a
 // developer's real ~/.pi/agent, ~/.dsh or ~/.codex directories.
@@ -1826,7 +1827,7 @@ describe("info local roles", () => {
       const output = human.logs.join("\n");
       expect(output).toContain("Local Role");
       expect(output).toContain("Source");
-      expect(output).toContain(roleDir);
+      expect(output).toContain(shortenPath(roleDir));
       expect(output).toContain("Symlinked");
     } finally {
       process.exitCode = prevExit;

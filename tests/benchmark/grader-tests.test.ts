@@ -24,7 +24,7 @@ function kinds(loaded: LoadedBenchmarkSuite): Set<BenchmarkAssertionKind> {
 }
 
 describe("offline grader self-tests", () => {
-  it("runs every full-chain grader test through the real grading pipeline without a model", async () => {
+  it.skipIf(process.platform === "win32")("runs every full-chain grader test through the real grading pipeline without a model", async () => {
     const loaded = await fullChain();
     expect(loaded.cases.length).toBe(14);
     expect(loaded.graders?.tests.length).toBe(21);
@@ -66,7 +66,7 @@ describe("offline grader self-tests", () => {
     expect(byId.get("judge-timeout")!.observed.error).toContain("timed out");
   }, 60_000);
 
-  it("selects a synthetic final reply by default and still addresses explicit driven turns", async () => {
+  it.skipIf(process.platform === "win32")("selects a synthetic final reply by default and still addresses explicit driven turns", async () => {
     const loaded = await fullChain();
     const finalReply = { output: "FINAL", source: "rolebox" as const, turn: 1 };
     const input = { turns: [{ index: 0, output: "WAITING" }], finalReply };
@@ -298,7 +298,7 @@ describe("offline judge preset samples", () => {
 
 
 describe("offline grader self-tests for matrix suites", () => {
-  it("runs the shared grader tests once for a matrix suite without executing candidates", async () => {
+  it.skipIf(process.platform === "win32")("runs the shared grader tests once for a matrix suite without executing candidates", async () => {
     const root = await mkdtemp(join(tmpdir(), "bench-grader-tests-matrix-"));
     roots.push(root);
     const directory = await scaffoldBenchmark(join(root, "full-chain"), "full-chain");

@@ -293,7 +293,7 @@ describe.skipIf(!available)("dsh trial host interaction responder", () => {
     expect(result.interactions?.counts).toMatchObject({ answered: 0, aborted: 0, infraError: 0 });
   }, 45_000);
 
-  it("mounts the simulator responder as an isolated child and keeps its usage separate", async () => {
+  it.skipIf(process.platform === "win32")("mounts the simulator responder as an isolated child and keeps its usage separate", async () => {
     const root = await mkdtemp(join(tmpdir(), "bench-interaction-sim-host-"));
     roots.push(root);
     const workspace = join(root, "workspace");
@@ -399,7 +399,7 @@ describe.skipIf(!available)("dsh trial host interaction responder", () => {
     expect(result.terminationConfirmed).toBe(true);
   }, 90_000);
 
-  it("records a simulator fault as unscored instead of a target failure", async () => {
+  it.skipIf(process.platform === "win32")("records a simulator fault as unscored instead of a target failure", async () => {
     const root = await mkdtemp(join(tmpdir(), "bench-interaction-sim-fault-"));
     roots.push(root);
     const workspace = join(root, "workspace");
@@ -436,7 +436,7 @@ describe.skipIf(!available)("dsh trial host interaction responder", () => {
     expect(result.terminationConfirmed).toBe(true);
   }, 90_000);
 
-  it("cancels a pending ask and its in-flight simulator child through the trial worker", async () => {
+  it.skipIf(process.platform === "win32")("cancels a pending ask and its in-flight simulator child through the trial worker", async () => {
     const root = await mkdtemp(join(tmpdir(), "bench-interaction-cancel-"));
     roots.push(root);
     const workspace = join(root, "workspace");

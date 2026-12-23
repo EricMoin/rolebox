@@ -274,11 +274,14 @@ describe("benchmark partial workspace snapshots", () => {
   it("drops secret-named and secret-content files (including JSON-escaped forms) before saving anything", async () => {
     const secret = 'fixture-"quoted"\\secret';
     const escaped = JSON.stringify(secret).slice(1, -1);
+    const pathSecret = process.platform === "win32" ? "fixture~quoted~secret" : secret;
     await write("safe.txt", "public");
     await write("credential.txt", `token=${secret}`);
     await write("json-escaped.json", `{"token":"${escaped}"}`);
-    await write(`name-${secret}.txt`, "path leak");
-    const partial = await snapshotBenchmarkFilesPartial(source, { secretValues: [secret] });
+    await write(`name-${pathSecret}.txt`, "path leak");
+    const partial = await snapshotBenchmarkFilesPartial(source, {
+      secretValues: pathSecret === secret ? [secret] : [secret, pathSecret],
+    });
     expect(partial.snapshot.files.map((file) => file.path)).toEqual(["safe.txt"]);
     expect(partial.capture).toMatchObject({
       completeness: "partial", files: 1, bytes: 6, omittedFiles: 3, reason: "secret_redacted",
@@ -288,6 +291,7 @@ describe("benchmark partial workspace snapshots", () => {
     expect(partial.capture.omittedPaths ?? []).not.toContain("json-escaped.json");
     expect(JSON.stringify(partial)).not.toContain(secret);
     expect(JSON.stringify(partial)).not.toContain(escaped);
+    expect(JSON.stringify(partial)).not.toContain(pathSecret);
     const materialized = join(directory, "clean");
     await materializeBenchmarkFiles(partial.snapshot, materialized);
     expect((await snapshotBenchmarkFiles(materialized)).files.map((file) => file.path)).toEqual(["safe.txt"]);

@@ -87,12 +87,15 @@ describe.skipIf(!live)("DSH monitor browser layout", () => {
     // marker rather than assuming spacing or quote style.
     const marker = host.indexOf("ConversationRoot.module.css");
     if (marker === -1) throw new Error("Conversation stylesheet marker not found");
+    // 0.3.x emits a CSS-module map entry: `"<file>.module.css":{text:context=>`...`}`.
+    const inlineCss = /=>\s*(`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*")/.exec(host.slice(marker));
+    // Older bundles declared `const css$N=...;` immediately before the marker.
     const cssDeclarations = [
       ...host.slice(0, marker).matchAll(
         /const css\$\d+\s*=\s*(`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*")\s*;/g,
       ),
     ];
-    const cssLiteral = cssDeclarations.at(-1)?.[1];
+    const cssLiteral = inlineCss?.[1] ?? cssDeclarations.at(-1)?.[1];
     if (!cssLiteral) throw new Error("Conversation stylesheet not found");
     hostCss = new Function(`return ${cssLiteral};`)() as string;
     prefix = /\.([\w]+)_root\{/.exec(hostCss)![1]!;

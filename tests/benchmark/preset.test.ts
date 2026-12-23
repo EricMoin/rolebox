@@ -800,7 +800,8 @@ whenDialect("agent preset run-start verification and materialization", () => {
     await materializeBenchmarkPresets(presets, directory);
     const file = join(directory, "focused.json");
     expect(await readFile(file, "utf8")).toBe(`${canonicalJson(presets[0]!.definition)}\n`);
-    expect((await stat(file)).mode & 0o777).toBe(0o400);
+    if (process.platform === "win32") expect((await stat(file)).mode & 0o222).toBe(0);
+    else expect((await stat(file)).mode & 0o777).toBe(0o400);
     await expect(materializeBenchmarkPresets(presets, directory)).rejects.toMatchObject({ code: "EEXIST" });
     await rm(directory, { recursive: true, force: true });
     await materializeBenchmarkPresets([], directory);
@@ -883,7 +884,9 @@ whenDialect("simulator preset selection", () => {
     await materializeBenchmarkPresets(selected, join(root, "snapshot"));
     const materialized = JSON.parse(await readFile(join(root, "snapshot", "focused.json"), "utf8"));
     expect(materialized).toEqual(presets.find((preset) => preset.id === "focused")!.definition);
-    expect((await stat(join(root, "snapshot", "focused.json"))).mode & 0o777).toBe(0o400);
+    const mode = (await stat(join(root, "snapshot", "focused.json"))).mode;
+    if (process.platform === "win32") expect(mode & 0o222).toBe(0);
+    else expect(mode & 0o777).toBe(0o400);
   });
 });
 

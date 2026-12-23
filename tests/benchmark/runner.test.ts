@@ -941,7 +941,8 @@ describe.skipIf(!presetRuntimeAvailable)("benchmark run agent presets", () => {
     ]);
     expect(plan.presets.expectPromptContains).toEqual({ focused: "Use the read tool" });
     const snapshot = await stat(join(result.directory, "snapshot", "presets", "focused.json"));
-    expect(snapshot.mode & 0o777).toBe(0o400);
+    if (process.platform === "win32") expect(snapshot.mode & 0o222).toBe(0);
+    else expect(snapshot.mode & 0o777).toBe(0o400);
     expect(JSON.stringify(result.record)).not.toContain("focused.patch.yml");
     expect(JSON.stringify(plan)).not.toContain("focused.patch.yml");
   });

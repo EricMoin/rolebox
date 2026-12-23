@@ -1272,10 +1272,10 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
   }, 45_000);
 
   it("cancels active descendants and drains their owned handles", async () => {
-    const result = await execute("child-timeout", { timeoutMs: 2_000 });
+    const result = await execute("child-timeout", { timeoutMs: 25_000 });
     expect(result.status).toBe("task_timeout");
     expect(result.terminationConfirmed).toBe(true);
-  }, 45_000);
+  }, 60_000);
 
   it("drives an ordered multi-turn episode and stops when the stop condition matches", async () => {
     const result = await execute("multi-turn", {

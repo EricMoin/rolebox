@@ -5,12 +5,9 @@
  * CLI command modules), so lazy-loading tests observe real ESM resolution.
  */
 import { existsSync, readFileSync, rmSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { spawnProcessSync } from "../../scripts/node-process.ts";
 
-export const MODULE_LOAD_HOOK = fileURLToPath(
-  new URL("../cli/fixtures/module-load-hook.ts", import.meta.url),
-);
+export const MODULE_LOAD_HOOK = new URL("../cli/fixtures/module-load-hook.ts", import.meta.url).href;
 
 export interface ModuleLoadProbeResult {
   readonly result: ReturnType<typeof spawnProcessSync>;

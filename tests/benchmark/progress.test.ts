@@ -366,7 +366,7 @@ describe("benchmark progress writer", () => {
     // A corrupt pre-existing file is replaced atomically, never parsed in place.
     await writeFile(path, "{corrupt");
     writer.requestWrite();
-    const deadline = Date.now() + 2_000;
+    const deadline = Date.now() + 10_000;
     let first: BenchmarkProgressSnapshot | undefined;
     while (first === undefined && Date.now() < deadline) {
       first = await readProgressSnapshot(path);

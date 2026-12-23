@@ -37,7 +37,7 @@ function markdownFilesIn(directory: string): string[] {
     for (const entry of readdirSync(current, { withFileTypes: true })) {
       const path = join(current, entry.name);
       if (entry.isDirectory()) walk(path);
-      else if (entry.name.endsWith(".md")) files.push(relative(repository, path));
+      else if (entry.name.endsWith(".md")) files.push(relative(repository, path).split("\\").join("/"));
     }
   };
   walk(resolve(repository, directory));
@@ -54,6 +54,7 @@ interface Fence {
 
 /** Fenced code blocks in the closed ```lang ... ``` form used by these docs. */
 function fences(text: string): Fence[] {
+  text = text.replace(/\r\n?/g, "\n");
   return [...text.matchAll(/^```(\w*)\n([\s\S]*?)^```$/gm)].map((match) => ({
     language: (match[1] ?? "").toLowerCase(),
     body: match[2] ?? "",
@@ -62,7 +63,7 @@ function fences(text: string): Fence[] {
 
 /** Remove fenced code blocks so examples are not mistaken for document links. */
 function stripFencedBlocks(text: string): string {
-  const lines = text.split("\n");
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const kept: string[] = [];
   let marker: string | undefined;
   for (const line of lines) {
@@ -100,7 +101,7 @@ const anchorCache = new Map<string, Set<string>>();
 function anchors(path: string): Set<string> {
   const cached = anchorCache.get(path);
   if (cached !== undefined) return cached;
-  const text = readFileSync(path, "utf8");
+  const text = readFileSync(path, "utf8").replace(/\r\n?/g, "\n");
   const found = new Set(
     [...stripFencedBlocks(text).matchAll(/^#{1,6}\s+(.+)$/gm)].map((match) => githubSlug(match[1] ?? "")),
   );
@@ -182,7 +183,7 @@ describe("CLI docs and skill reference examples", () => {
 });
 
 describe("batch-9 CLI documentation contracts", () => {
-  const doc = (path: string): string => readFileSync(resolve(repository, path), "utf8");
+  const doc = (path: string): string => readFileSync(resolve(repository, path), "utf8").replace(/\r\n?/g, "\n");
 
   it("documents logs --log-file, source mutual exclusion and single-file JSON in docs and skills", () => {
     const cli = doc("docs/cli.md");

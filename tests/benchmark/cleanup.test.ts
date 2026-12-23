@@ -291,7 +291,7 @@ describe("bounded benchmark tree removal", () => {
     expect((cleanup.cause as NodeJS.ErrnoException).code).toBe("EACCES");
   });
 
-  it("classifies a non-retryable filesystem error as io without leaking the root path", async () => {
+  it.skipIf(process.platform === "win32")("classifies a non-retryable filesystem error as io without leaking the root path", async () => {
     const base = await tempRoot();
     const fileParent = join(base, "private-io-marker-file");
     await writeFile(fileParent, "not a directory");

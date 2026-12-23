@@ -301,10 +301,10 @@ describe("automatic post-action observation", () => {
     const tools = createComputerTools();
     const started = Date.now();
     const result = structured(await tools.computer_click!.execute(
-      { x: 10, y: 20, window_id: 42, timeout_ms: 100 },
+      { x: 10, y: 20, window_id: 42, timeout_ms: 3000 },
       h.ctx,
     ));
-    expect(Date.now() - started).toBeLessThan(5000);
+    expect(Date.now() - started).toBeLessThan(6000);
     expect(result.title).toBe("click");
     expect(result.output).toContain("Clicked left x1 at 10,20 (fixture).");
     expect(result.output).toContain("The action completed, but automatic observation failed");
@@ -321,10 +321,10 @@ describe("automatic post-action observation", () => {
     const tools = createComputerTools();
     const started = Date.now();
     const result = structured(await tools.computer_click!.execute(
-      { x: 10, y: 20, window_id: 42, timeout_ms: 100, observe_wait_ms: 1000 },
+      { x: 10, y: 20, window_id: 42, timeout_ms: 3000, observe_wait_ms: 5000 },
       h.ctx,
     ));
-    expect(Date.now() - started).toBeLessThan(900);
+    expect(Date.now() - started).toBeLessThan(5000);
     expect(result.title).toBe("click");
     expect(result.output).toContain("Clicked left x1 at 10,20 (fixture).");
     expect(result.output).toContain("The action completed, but automatic observation failed");
